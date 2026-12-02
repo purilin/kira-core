@@ -4,6 +4,7 @@ pub struct Paths {
     pub config: PathBuf,
     pub database: PathBuf,
     pub logs: PathBuf,
+    pub workspace: PathBuf,
     pub explicit: bool,
 }
 
@@ -42,6 +43,7 @@ impl Paths {
         Ok(Self {
             config,
             database: data.join("core.sqlite3"),
+            workspace: data.join("workspace"),
             logs,
             explicit,
         })
@@ -51,6 +53,9 @@ impl Paths {
         let base = self.config.parent().expect("absolute config path");
         if let Some(path) = &config.storage.path {
             self.database = absolute(path.clone(), base);
+        }
+        if let Some(path) = &config.workspace.directory {
+            self.workspace = absolute(path.clone(), base);
         }
         if let Some(path) = &config.logging.directory {
             self.logs = absolute(path.clone(), base);

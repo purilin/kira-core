@@ -5,6 +5,7 @@ mod platforms;
 mod plugins;
 mod tool_runtime;
 mod worker;
+mod workspace;
 
 use chat_core::config::{Config, TEMPLATE};
 use paths::Paths;
@@ -65,10 +66,11 @@ async fn run() -> AppResult<()> {
                 paths.apply_config(&parse(&paths.config, &read(&paths.config)?)?);
             }
             println!(
-                "config={}\ndatabase={}\nlogs={}",
+                "config={}\ndatabase={}\nlogs={}\nworkspace={}",
                 paths.config.display(),
                 paths.database.display(),
-                paths.logs.display()
+                paths.logs.display(),
+                paths.workspace.display()
             );
         }
         ["config", "init"] => {
@@ -174,7 +176,18 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     let (updates, settings) = tokio::sync::watch::channel(config.clone());
     let platforms = platforms::PlatformSessions::default();
     let plugins = Arc::new(plugins::registry(&config)?);
-    let tools = tool_runtime::ToolRuntime::new(inbox.clone(), platforms.clone(), plugins.clone());
+    let workspace = config
+        .workspace
+        .enabled
+        .then(|| workspace::Workspace::open(&paths.workspace))
+        .transpose()?
+        .map(Arc::new);
+    let tools = tool_runtime::ToolRuntime::new(
+        inbox.clone(),
+        platforms.clone(),
+        plugins.clone(),
+        workspace,
+    );
     let router = gateway::router(inbox.clone(), platforms, plugins);
     let worker = worker::run(inbox, tools, settings);
     tokio::pin!(worker);
@@ -232,6 +245,7 @@ fn requires_restart(old: &Config, new: &Config) -> bool {
     old.plugins != new.plugins
         || old.server.listen != new.server.listen
         || old.storage.path != new.storage.path
+        || old.workspace != new.workspace
         || old.logging.directory != new.logging.directory
         || old.logging.keep_daily_files != new.logging.keep_daily_files
 }

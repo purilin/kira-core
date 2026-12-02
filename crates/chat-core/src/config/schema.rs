@@ -14,6 +14,7 @@ pub struct Config {
     pub server: Server,
     pub logging: Logging,
     pub storage: Storage,
+    pub workspace: Workspace,
     pub attention: Attention,
     pub turn: Turn,
     pub plugins: BTreeMap<String, toml::Table>,
@@ -29,6 +30,7 @@ impl Default for Config {
             server: Server::default(),
             logging: Logging::default(),
             storage: Storage::default(),
+            workspace: Workspace::default(),
             attention: Attention::default(),
             turn: Turn::default(),
             plugins: BTreeMap::new(),
@@ -130,6 +132,22 @@ impl Default for Logging {
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
     pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Workspace {
+    pub enabled: bool,
+    pub directory: Option<PathBuf>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            directory: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

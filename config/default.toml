@@ -50,6 +50,12 @@ max_visible_tools = 6
 # 留空使用标准数据目录。相对路径以配置文件所在目录为基准，需要重启。
 # path = "core.sqlite3"
 
+[workspace]
+# 各平台和会话共享。修改后重启生效。
+enabled = true
+# 默认使用系统本地数据目录的 chatd/workspace。
+# directory = "workspace"
+
 [logging]
 # 默认为元数据日志，level 可在线更新。
 level = "info"

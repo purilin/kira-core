@@ -1,6 +1,6 @@
 //! Build the per-conversation tool catalog and route authorized actions to local or platform tools.
 
-use crate::{digest, platforms::PlatformSessions};
+use crate::{digest, platforms::PlatformSessions, workspace::Workspace};
 use chat_core::{
     catalog::{Catalog, CatalogTool, PlatformActivity, Scope, matches_schema},
     context::HistoryItem,
@@ -16,6 +16,7 @@ pub(crate) struct ToolRuntime {
     inbox: Inbox,
     platforms: PlatformSessions,
     plugins: Arc<PluginRegistry>,
+    workspace: Option<Arc<Workspace>>,
 }
 
 impl ToolRuntime {
@@ -23,11 +24,13 @@ impl ToolRuntime {
         inbox: Inbox,
         platforms: PlatformSessions,
         plugins: Arc<PluginRegistry>,
+        workspace: Option<Arc<Workspace>>,
     ) -> Self {
         Self {
             inbox,
             platforms,
             plugins,
+            workspace,
         }
     }
 
@@ -38,6 +41,13 @@ impl ToolRuntime {
             .all(|plugin| plugin.before_tool(&action))
         {
             ActionStatus::Rejected
+        } else if action.client_id == Workspace::TARGET {
+            let Some(workspace) = self.workspace.clone() else {
+                return ActionStatus::Rejected;
+            };
+            tokio::task::spawn_blocking(move || workspace.execute(&action))
+                .await
+                .unwrap_or(ActionStatus::Rejected)
         } else if let Some(plugin_id) = action.client_id.strip_prefix("plugin:") {
             self.call_plugin(plugin_id, &action)
                 .unwrap_or(ActionStatus::Rejected)
@@ -100,6 +110,18 @@ impl CatalogProvider for ToolRuntime {
                 });
             }
         }
+        if self.workspace.is_some() {
+            let target = Scope {
+                client_id: Workspace::TARGET.into(),
+                ..scope.clone()
+            };
+            tools.extend(Workspace::specs().into_iter().map(|spec| CatalogTool {
+                model_name: tool_name("local", &target, &spec.id),
+                platform: "workspace".into(),
+                target: target.clone(),
+                spec,
+            }));
+        }
         tools.retain(|tool| {
             self.plugins
                 .iter()
@@ -111,6 +133,7 @@ impl CatalogProvider for ToolRuntime {
             let target = &tool.target;
             if target.client_id == scope.client_id
                 || target.client_id.starts_with("plugin:")
+                || target.client_id == Workspace::TARGET
                 || targets.contains(&target)
             {
                 continue;
@@ -182,7 +205,7 @@ mod tests {
             .unwrap();
         let config = Config::parse("[plugins.text]\nenabled = true").unwrap();
         let plugins = Arc::new(crate::plugins::registry(&config).unwrap());
-        let runtime = ToolRuntime::new(inbox, PlatformSessions::default(), plugins);
+        let runtime = ToolRuntime::new(inbox, PlatformSessions::default(), plugins, None);
         let origin = Scope {
             client_id: "adapter".into(),
             account: "a".into(),
