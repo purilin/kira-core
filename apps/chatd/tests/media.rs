@@ -72,7 +72,7 @@ impl Chatd {
             ""
         };
         std::fs::write(&path, format!(
-            "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='media.sqlite3'\n[logging]\ndirectory='logs'\n[attention]\nbackground_check_interval_secs=1\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n{modalities}\n"
+            "[server]\nlisten='127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath='media.sqlite3'\n[logging]\ndirectory='logs'\n[attention]\nbackground_check_interval_secs=1\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n{modalities}\n"
         ))
         .unwrap();
         let command = || {

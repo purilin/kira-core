@@ -164,6 +164,12 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     paths.apply_config(&config);
     let inbox = connect_inbox(&paths).await?;
     inbox.recover_actions().await?;
+    let workspace = config
+        .workspace
+        .enabled
+        .then(|| workspace::Workspace::open(&paths.workspace))
+        .transpose()?
+        .map(Arc::new);
     let logging = logging::Logging::start(&paths.logs, &config.logging)?;
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     println!("listening={}", listener.local_addr()?);
@@ -176,12 +182,6 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     let (updates, settings) = tokio::sync::watch::channel(config.clone());
     let platforms = platforms::PlatformSessions::default();
     let plugins = Arc::new(plugins::registry(&config)?);
-    let workspace = config
-        .workspace
-        .enabled
-        .then(|| workspace::Workspace::open(&paths.workspace))
-        .transpose()?
-        .map(Arc::new);
     let tools = tool_runtime::ToolRuntime::new(
         inbox.clone(),
         platforms.clone(),

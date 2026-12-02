@@ -61,3 +61,13 @@ Core 按平台、目标账号、目标会话、类别和查询词筛选已授权
 运行 `chatd config example` 查看完整模板。在 `[persona]` 修改 system_prompt，后续回合使用新值。日志以 `turn_id`、`step_no`、`action_id` 关联模型返回、实际 WS 派发和平台回执。
 
 原生工具在宿主编译时通过 Rust `PluginRegistry` 注册。可以用 `[plugins.text]`、`enabled = true` 启用本地文本长度示例，修改该表后重启。插件提供入站注意力提示、上下文补充、候选过滤、调用前检查和结果观察。
+
+## 上传共享文件
+
+支持文件发送的适配器可在 hello 的 `tools` 中加入 `file.upload`。Kira 通过 `tools_find` 查找 `workspace.upload` 时，Core 会检查当前会话的适配器是否支持上传。
+
+```json
+{"type":"action","action_id":75,"account":"bot","conversation":"team","tool":"file.upload","arguments":{"filename":"report.txt","size_bytes":15,"download_path":"/v1/files/11b9b49c-be09-42a0-b6c7-fdf4709ebe63"}}
+```
+
+适配器用连接时的 Bearer 令牌，向同一网关发起 HTTP(S) GET，读取文件后上传到动作指定的会话。成功后发送对应 `action_id` 的 `result`。每次动作最多读取 32 MiB，适配器有 120 秒完成下载与平台确认。票据可以在动作结束前重取，动作结束、过期或连接替换后失效。回执丢失时适配器可用 `action_id` 核对已发送的结果。

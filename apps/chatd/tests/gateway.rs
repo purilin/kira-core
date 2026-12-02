@@ -15,7 +15,7 @@ impl Drop for Server {
 fn authenticated_websocket_preserves_receipts_across_session_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "[server]\nlisten = '127.0.0.1:0'\n[storage]\npath = 'state.sqlite3'\n[logging]\ndirectory = 'logs'\n").unwrap();
+    std::fs::write(&path, "[server]\nlisten = '127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath = 'state.sqlite3'\n[logging]\ndirectory = 'logs'\n").unwrap();
     let command = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chatd"));
         cmd.arg("--config").arg(&path);
@@ -97,7 +97,13 @@ async fn one_completion_dispatches_three_sends() {
     use tungstenite::{Message, client::IntoClientRequest};
 
     async fn complete(Json(request): Json<Value>) -> Json<Value> {
-        assert_eq!(request["tools"][0]["function"]["name"], "message_send");
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "message_send")
+        );
         let messages = request["messages"].to_string();
         assert!(messages.contains("专用测试人格"));
         if messages.contains("which was second") {
@@ -135,7 +141,7 @@ async fn one_completion_dispatches_three_sends() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, format!(
-        "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n[persona]\nsystem_prompt='专用测试人格'\n"
+        "[server]\nlisten='127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n[persona]\nsystem_prompt='专用测试人格'\n"
     )).unwrap();
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_chatd"));
@@ -334,7 +340,7 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, format!(
-        "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{address}/v1'\n[plugins.text]\nenabled=true\n"
+        "[server]\nlisten='127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{address}/v1'\n[plugins.text]\nenabled=true\n"
     )).unwrap();
     let chatd = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_chatd"));

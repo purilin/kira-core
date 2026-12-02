@@ -17,7 +17,17 @@ use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, mpsc, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+pub(crate) struct UploadFile {
+    pub(crate) name: String,
+    pub(crate) bytes: axum::body::Bytes,
+}
+
+pub(crate) const FILE_UPLOAD: &str = "file.upload";
+pub(crate) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub(crate) struct Dispatch {
+    pub(crate) upload: Option<UploadFile>,
+    pub(crate) deadline: Instant,
     pub(crate) action: Action,
     pub(crate) completion: oneshot::Sender<ActionStatus>,
 }
@@ -27,6 +37,7 @@ pub(crate) struct Session {
     pub(crate) replaced: oneshot::Sender<()>,
     pub(crate) actions: mpsc::Sender<Dispatch>,
     pub(crate) media: Option<mpsc::Sender<MediaDispatch>>,
+    pub(crate) file_upload: bool,
     pub(crate) label: String,
     pub(crate) accounts: HashSet<String>,
     pub(crate) capabilities: HashMap<String, ToolSpec>,
@@ -98,7 +109,25 @@ impl PlatformSessions {
         (platforms, tools)
     }
 
-    pub(crate) async fn dispatch(&self, action: Action) -> ActionStatus {
+    pub(crate) async fn supports_upload(&self, scope: &Scope) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(&scope.client_id)
+            .is_some_and(|session| session.file_upload && session.accounts.contains(&scope.account))
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        action: Action,
+        upload: Option<UploadFile>,
+    ) -> ActionStatus {
+        let timeout = if upload.is_some() {
+            UPLOAD_TIMEOUT
+        } else {
+            Duration::from_secs(5)
+        };
+        let deadline = Instant::now() + timeout;
         let sessions = self.sessions.lock().await;
         let Some(session) = sessions.get(&action.client_id) else {
             return ActionStatus::Rejected;
@@ -106,13 +135,18 @@ impl PlatformSessions {
         let (completion, result) = oneshot::channel();
         if session
             .actions
-            .try_send(Dispatch { action, completion })
+            .try_send(Dispatch {
+                action,
+                upload,
+                completion,
+                deadline,
+            })
             .is_err()
         {
             return ActionStatus::Rejected;
         }
         drop(sessions);
-        match tokio::time::timeout(Duration::from_secs(5), result).await {
+        match tokio::time::timeout_at(deadline, result).await {
             Ok(Ok(status)) => status,
             _ => ActionStatus::Unknown,
         }

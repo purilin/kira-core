@@ -33,6 +33,35 @@ impl Workspace {
         Ok(Self(fs::open(path, DIRECTORY, Mode::empty())?))
     }
 
+    pub(crate) const UPLOAD: &str = "workspace.upload";
+
+    pub(crate) fn upload_spec() -> ToolSpec {
+        ToolSpec {
+            id: Self::UPLOAD.into(), category: "files".into(), effect: EffectKind::Write,
+            description: "Upload a file from the shared workspace to the current conversation.".into(),
+            usage: "Use a relative path. Confirm that a prior write succeeded before uploading the same path.".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string","maxLength":1024}},"required":["path"],"additionalProperties":false}),
+            output_schema: json!({"type":"object"}),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, path: &str) -> io::Result<crate::platforms::UploadFile> {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let (name, file) = self.open_file(path)?;
+        if file.metadata()?.len() > LIMIT {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(crate::platforms::UploadFile {
+            name,
+            bytes: bytes.into(),
+        })
+    }
+
     pub(crate) fn specs() -> Vec<ToolSpec> {
         let path = json!({"type":"string","maxLength":1024});
         let encoding = json!({"type":"string","enum":["utf8","base64"]});

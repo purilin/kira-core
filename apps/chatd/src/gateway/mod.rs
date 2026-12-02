@@ -1,7 +1,9 @@
+mod files;
+
 use crate::{
     digest,
     platforms::{
-        Dispatch, PlatformSessions, Session,
+        Dispatch, FILE_UPLOAD, PlatformSessions, Session,
         media::{MAX_CHUNK_BYTES, MediaDispatch, Upload},
     },
 };
@@ -38,6 +40,7 @@ struct Gateway {
     inbox: Inbox,
     platforms: PlatformSessions,
     plugins: Arc<PluginRegistry>,
+    downloads: files::Downloads,
 }
 
 pub(crate) fn router(
@@ -47,10 +50,12 @@ pub(crate) fn router(
 ) -> Router {
     Router::new()
         .route("/v1/connect", get(connect))
+        .route("/v1/files/{id}", get(files::download))
         .with_state(Gateway {
             inbox,
             platforms,
             plugins,
+            downloads: files::Downloads::default(),
         })
 }
 
@@ -102,16 +107,20 @@ struct MediaCapabilities {
     fetch: bool,
 }
 
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
 async fn connect(
     State(gateway): State<Gateway>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let Some(token) = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    else {
+    let Some(token) = bearer(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let digest = digest(token);
@@ -129,6 +138,12 @@ async fn send(socket: &mut WebSocket, payload: Value) -> bool {
         .send(Message::Text(payload.to_string().into()))
         .await
         .is_ok()
+}
+
+struct PendingResult {
+    sender: oneshot::Sender<ActionStatus>,
+    schema: Option<Value>,
+    _ticket: Option<files::Ticket>,
 }
 
 async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, digest: String) {
@@ -151,7 +166,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if capabilities.len() > 64
         || capabilities.iter().any(|spec| {
             !spec.is_valid()
-                || spec.id == "message.send"
+                || matches!(spec.id.as_str(), "message.send" | FILE_UPLOAD)
                 || available.insert(spec.id.clone(), spec.clone()).is_some()
         })
     {
@@ -170,7 +185,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
     let (media_requests, mut pending_media) = mpsc::channel::<MediaDispatch>(MAX_IMAGES_PER_TURN);
     let mut uploads = HashMap::<Uuid, Upload>::new();
-    let mut results: HashMap<i64, (oneshot::Sender<ActionStatus>, Option<Value>)> = HashMap::new();
+    let mut results = HashMap::<i64, PendingResult>::new();
     gateway
         .platforms
         .register(
@@ -180,6 +195,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 replaced: sender,
                 actions,
                 media: media.fetch.then_some(media_requests),
+                file_upload: tools.contains(FILE_UPLOAD),
                 label,
                 accounts: accounts.clone(),
                 capabilities: available.clone(),
@@ -201,6 +217,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             Duration::from_secs(15),
         );
         loop {
+            results.retain(|_, result| !result.sender.is_closed());
             uploads.retain(|_, upload| !upload.completion.is_closed());
             let next_deadline = uploads.values().map(|upload| upload.deadline).min();
             tokio::select! {
@@ -221,7 +238,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     }
                 }
                 outbound = pending_actions.recv() => {
-                    let Some(Dispatch { action, completion }) = outbound else { break };
+                    let Some(Dispatch { action, completion, upload, deadline }) = outbound else { break };
                     if completion.is_closed() { continue; }
                     if !accounts.contains(&action.account)
                         || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
@@ -229,7 +246,18 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         let _ = completion.send(ActionStatus::Rejected);
                         continue;
                     }
-                    let (tool, arguments, result_schema) = if let Some(tool) = action.tool.as_deref() {
+                    let mut ticket = None;
+                    let (tool, arguments, result_schema) = if let Some(upload) = upload {
+                        if !tools.contains(FILE_UPLOAD) || action.origin.as_ref() != Some(&action.target()) {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        }
+                        let length = upload.bytes.len();
+                        let issued = gateway.downloads.issue(client.clone(), session, deadline, upload.bytes);
+                        let arguments = json!({"filename":upload.name,"size_bytes":length,"download_path":issued.path()});
+                        ticket = Some(issued);
+                        (FILE_UPLOAD, arguments, None)
+                    } else if let Some(tool) = action.tool.as_deref() {
                         let Some((spec, origin, arguments)) = available.get(tool)
                             .zip(action.origin.as_ref()).zip(action.arguments)
                             .map(|((spec, origin), args)| (spec, origin, args)) else {
@@ -257,8 +285,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         break;
                     }
                     tracing::info!(event = "action.dispatched", action_id = id, tool);
-                    results.retain(|_, (sender, _)| !sender.is_closed());
-                    results.insert(id, (completion, result_schema));
+                    results.insert(id, PendingResult { sender: completion, schema: result_schema, _ticket: ticket });
                 }
                 outbound = pending_media.recv(), if media.fetch => {
                     let Some(dispatch) = outbound else { break };
@@ -291,7 +318,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str(&text) {
                             Ok(Frame::Result { action_id, ok, data, error }) => {
-                                if let Some((result, schema)) = results.remove(&action_id) {
+                                if let Some(PendingResult { sender: result, schema, _ticket }) = results.remove(&action_id) {
+                                    drop(_ticket);
                                     if gateway.platforms.current(&client, session).await.is_none() {
                                         let _ = result.send(ActionStatus::Unknown);
                                         continue;

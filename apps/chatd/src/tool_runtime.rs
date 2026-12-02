@@ -34,7 +34,7 @@ impl ToolRuntime {
         }
     }
 
-    pub(crate) async fn dispatch(&self, action: Action) -> ActionStatus {
+    pub(crate) async fn dispatch(&self, mut action: Action) -> ActionStatus {
         if !self
             .plugins
             .iter()
@@ -45,6 +45,37 @@ impl ToolRuntime {
             let Some(workspace) = self.workspace.clone() else {
                 return ActionStatus::Rejected;
             };
+            if action.tool.as_deref() == Some(Workspace::UPLOAD) {
+                let Some(origin) = action.origin.as_ref() else {
+                    return ActionStatus::Rejected;
+                };
+                let spec = Workspace::upload_spec();
+                let Some(args) = action
+                    .arguments
+                    .as_ref()
+                    .filter(|args| matches_schema(args, &spec.input_schema))
+                else {
+                    return ActionStatus::Rejected;
+                };
+                if action.effect != Some(spec.effect)
+                    || !self.platforms.supports_upload(origin).await
+                {
+                    return ActionStatus::Rejected;
+                }
+                let path = args["path"].as_str().expect("validated path").to_owned();
+                let upload =
+                    match tokio::task::spawn_blocking(move || workspace.snapshot(&path)).await {
+                        Ok(Ok(upload)) => upload,
+                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                            return ActionStatus::RejectedWith(json!({"code":"too_large"}));
+                        }
+                        _ => return ActionStatus::RejectedWith(json!({"code":"file_unavailable"})),
+                    };
+                action.client_id.clone_from(&origin.client_id);
+                action.account.clone_from(&origin.account);
+                action.conversation.clone_from(&origin.conversation);
+                return self.platforms.dispatch(action, Some(upload)).await;
+            }
             tokio::task::spawn_blocking(move || workspace.execute(&action))
                 .await
                 .unwrap_or(ActionStatus::Rejected)
@@ -52,7 +83,7 @@ impl ToolRuntime {
             self.call_plugin(plugin_id, &action)
                 .unwrap_or(ActionStatus::Rejected)
         } else {
-            self.platforms.dispatch(action).await
+            self.platforms.dispatch(action, None).await
         }
     }
 
@@ -115,7 +146,11 @@ impl CatalogProvider for ToolRuntime {
                 client_id: Workspace::TARGET.into(),
                 ..scope.clone()
             };
-            tools.extend(Workspace::specs().into_iter().map(|spec| CatalogTool {
+            let mut specs = Workspace::specs();
+            if self.platforms.supports_upload(scope).await {
+                specs.push(Workspace::upload_spec());
+            }
+            tools.extend(specs.into_iter().map(|spec| CatalogTool {
                 model_name: tool_name("local", &target, &spec.id),
                 platform: "workspace".into(),
                 target: target.clone(),

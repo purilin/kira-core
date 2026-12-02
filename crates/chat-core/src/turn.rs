@@ -283,7 +283,7 @@ where
         history: &recent,
     };
     let catalog = catalog_for.for_scope(&origin).await?;
-    let mut selection = resume_selection(&catalog, exchanges.last());
+    let mut selection = resume_selection(&catalog, &exchanges);
     let mut remaining = settings
         .0
         .max_tool_calls
@@ -501,8 +501,6 @@ where
         });
         if !next_selection.is_empty() {
             selection = next_selection;
-        } else {
-            selection.clear();
         }
     }
     if !exchanges.is_empty() {
@@ -522,10 +520,18 @@ where
     Ok(outcome)
 }
 
-fn resume_selection(catalog: &Catalog, exchange: Option<&ToolExchange>) -> Vec<CatalogTool> {
-    let Some(exchange) = exchange else {
-        return Vec::new();
-    };
+fn resume_selection(catalog: &Catalog, exchanges: &[ToolExchange]) -> Vec<CatalogTool> {
+    exchanges
+        .iter()
+        .rev()
+        .find_map(|exchange| {
+            let selected = selection_from_exchange(catalog, exchange);
+            (!selected.is_empty()).then_some(selected)
+        })
+        .unwrap_or_default()
+}
+
+fn selection_from_exchange(catalog: &Catalog, exchange: &ToolExchange) -> Vec<CatalogTool> {
     let mut selected = Vec::new();
     for (call, result) in exchange.calls.iter().zip(&exchange.results) {
         if call.name != "tools_find" {

@@ -72,6 +72,20 @@ impl Inbox {
         )
         .execute(&mut *txn)
         .await?;
+        sqlx::query(
+            "UPDATE actions AS a SET status = 'skipped_predecessor'
+             WHERE a.status = 'pending' AND json_extract(a.payload, '$.client_id') = 'host:workspace'
+               AND json_extract(a.payload, '$.tool') = 'workspace.upload'
+               AND (SELECT p.status FROM actions p WHERE p.event_seq = a.event_seq
+                   AND (p.step_no, p.ordinal) < (a.step_no, a.ordinal)
+                   AND json_extract(p.payload, '$.client_id') = 'host:workspace'
+                   AND json_extract(p.payload, '$.tool') = 'workspace.write'
+                   AND json_extract(p.payload, '$.arguments.path') = json_extract(a.payload, '$.arguments.path')
+                   ORDER BY p.step_no DESC, p.ordinal DESC LIMIT 1)
+                   NOT IN ('succeeded', 'pending', 'in_flight')",
+        )
+        .execute(&mut *txn)
+        .await?;
         Self::sync_action_results(&mut txn).await?;
         let row: Option<(i64, i64, i64, String)> = sqlx::query_as(
             "UPDATE actions SET status = 'in_flight' WHERE action_id = (
