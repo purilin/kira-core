@@ -2,6 +2,8 @@
 
 适配器连接 `/v1/connect`，HTTP 握手附 `Authorization: Bearer <token>`。通过 `chatd clients issue <label>` 签发令牌。连接后客户端先发 hello，再等待 hello_ack。平台凭据由适配器管理，模型凭据由 chatd 的 `OPENAI_API_KEY` 提供。
 
+图文消息的事件格式、按需取图和主模型接入见 [多模态接入设计](multimodal-protocol.md)。
+
 ## 接收和会话节奏
 
 现有握手和动作格式继续可用：
