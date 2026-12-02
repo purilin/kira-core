@@ -2,7 +2,7 @@ mod request;
 
 use chat_core::{
     catalog::offer_tools,
-    config::{DEFAULT_PERSONA, Model},
+    config::{DEFAULT_PERSONA, ImageReadMode, Model},
     context::TurnContext,
     event::Event,
     model::{ModelDriver, ModelRequest, ModelStep, RequestedCall},
@@ -20,6 +20,7 @@ pub struct RigDriver {
     model: DynModel<Completion>,
     preamble: String,
     supports_images: bool,
+    image_read_mode: ImageReadMode,
 }
 
 impl RigDriver {
@@ -28,6 +29,7 @@ impl RigDriver {
             model,
             preamble: format!("{HOST_PROMPT}\n\n{DEFAULT_PERSONA}"),
             supports_images: false,
+            image_read_mode: ImageReadMode::default(),
         }
     }
 
@@ -67,11 +69,16 @@ impl RigDriver {
         }
         let mut driver = Self::new(model.erase());
         driver.supports_images = supports_images;
+        driver.image_read_mode = settings.image_read_mode;
         Ok(driver)
     }
 }
 
 impl ModelDriver for RigDriver {
+    fn opens_images_on_demand(&self) -> bool {
+        self.supports_images && self.image_read_mode == ImageReadMode::OnDemand
+    }
+
     fn supports_images(&self) -> bool {
         self.supports_images
     }

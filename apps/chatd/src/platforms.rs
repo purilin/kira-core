@@ -1,5 +1,6 @@
 //! Online platform capabilities and the channel to each active client session.
 
+pub(crate) mod image_cache;
 pub(crate) mod media;
 
 use chat_core::{

@@ -169,8 +169,12 @@ impl Inbox {
 
     pub(crate) async fn continuation(&self) -> Result<Option<Continuation>, sqlx::Error> {
         let row: Option<(i64, i64, i64, bool)> = sqlx::query_as(
-            "SELECT turn_id, next_step, attempts, proactive FROM turn_continuations ORDER BY turn_id LIMIT 1",
-        ).fetch_optional(&self.0).await?;
+            "SELECT turn_id, next_step, attempts, proactive FROM turn_continuations AS t
+             WHERE NOT EXISTS (SELECT 1 FROM actions a WHERE a.event_seq = t.turn_id
+                AND a.status IN ('pending', 'in_flight')) ORDER BY turn_id LIMIT 1",
+        )
+        .fetch_optional(&self.0)
+        .await?;
         let Some((id, next_step, attempts, proactive)) = row else {
             return Ok(None);
         };

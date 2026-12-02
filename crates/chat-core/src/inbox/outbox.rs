@@ -17,6 +17,7 @@ impl Inbox {
 
     pub(crate) async fn claim_action(
         &self,
+        attention: &crate::config::Attention,
     ) -> Result<Option<(i64, i64, i64, Action)>, sqlx::Error> {
         let pending: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM actions WHERE status = 'pending')")
@@ -87,14 +88,58 @@ impl Inbox {
         .execute(&mut *txn)
         .await?;
         Self::sync_action_results(&mut txn).await?;
+        let legacy =
+            attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
+        if attention.pace_replies {
+            sqlx::query(
+                "UPDATE actions AS a SET status = 'superseded'
+                 FROM events trigger
+                 WHERE a.event_seq = trigger.seq AND a.status = 'pending'
+                   AND json_extract(a.payload, '$.tool') IS NULL
+                   AND json_extract(trigger.payload, '$.kind') = 'message'
+                   AND COALESCE(json_extract(trigger.payload, '$.delivery'),
+                                CASE WHEN ?1 THEN 'conversational' END) = 'conversational'
+                   AND EXISTS (SELECT 1 FROM pending_events q JOIN events newer ON newer.seq = q.seq
+                     WHERE newer.client_id = trigger.client_id AND newer.account = trigger.account
+                       AND json_extract(newer.payload, '$.conversation') = json_extract(trigger.payload, '$.conversation')
+                       AND json_extract(newer.payload, '$.actor') = json_extract(trigger.payload, '$.actor')
+                       AND json_extract(newer.payload, '$.kind') = 'message'
+                       AND COALESCE(json_extract(newer.payload, '$.delivery'),
+                                    CASE WHEN ?1 THEN 'conversational' END) = 'conversational'
+                       AND newer.seq > (SELECT max(event_seq) FROM turn_events WHERE turn_id = a.event_seq))
+",
+            ).bind(legacy).execute(&mut *txn).await?;
+            Self::sync_action_results(&mut txn).await?;
+        }
         let row: Option<(i64, i64, i64, String)> = sqlx::query_as(
             "UPDATE actions SET status = 'in_flight' WHERE action_id = (
-                SELECT a.action_id FROM actions a
+                SELECT a.action_id FROM actions a JOIN events trigger ON trigger.seq = a.event_seq
                 WHERE a.status = 'pending' AND NOT EXISTS (
                     SELECT 1 FROM actions p WHERE p.event_seq = a.event_seq AND p.step_no = a.step_no
                       AND p.ordinal < a.ordinal AND p.status IN ('pending', 'in_flight'))
+                AND (NOT ?1 OR json_extract(a.payload, '$.tool') IS NOT NULL
+                    OR json_extract(trigger.payload, '$.kind') != 'message'
+                    OR COALESCE(json_extract(trigger.payload, '$.delivery'),
+                                CASE WHEN ?2 THEN 'conversational' ELSE 'immediate' END) != 'conversational'
+                    OR (NOT EXISTS (
+                        SELECT 1 FROM actions queued
+                        WHERE queued.action_id < a.action_id AND queued.status IN ('pending', 'in_flight')
+                          AND json_extract(queued.payload, '$.tool') IS NULL
+                          AND json_extract(queued.payload, '$.client_id') = trigger.client_id
+                          AND json_extract(queued.payload, '$.account') = trigger.account
+                          AND json_extract(queued.payload, '$.conversation') = json_extract(trigger.payload, '$.conversation')
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM actions prior
+                        WHERE prior.status = 'succeeded' AND json_extract(prior.payload, '$.tool') IS NULL
+                          AND json_extract(prior.payload, '$.client_id') = trigger.client_id
+                          AND json_extract(prior.payload, '$.account') = trigger.account
+                          AND json_extract(prior.payload, '$.conversation') = json_extract(trigger.payload, '$.conversation')
+                          AND prior.completed_ms + min(2500, 800 + 30 * length(json_extract(a.payload, '$.text')))
+                                > CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                    )))
                 ORDER BY a.action_id LIMIT 1
             ) RETURNING event_seq, step_no, ordinal, json_set(payload, '$.action_id', action_id)")
+            .bind(attention.pace_replies).bind(legacy)
             .fetch_optional(&mut *txn).await?;
         let parsed = row
             .map(|(turn_id, step, ordinal, payload)| {
@@ -107,13 +152,14 @@ impl Inbox {
         Ok(parsed)
     }
 
-    pub(crate) async fn record_action(
-        &self,
-        id: i64,
-        status: &ActionStatus,
-    ) -> Result<(), sqlx::Error> {
+    pub(crate) async fn has_open_actions(&self, turn: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM actions WHERE event_seq = ? AND status IN ('pending', 'in_flight'))")
+            .bind(turn).fetch_one(&self.0).await
+    }
+
+    pub async fn record_action(&self, id: i64, status: &ActionStatus) -> Result<(), sqlx::Error> {
         let mut txn = self.0.begin().await?;
-        sqlx::query("UPDATE actions SET status = ?, result_data = ? WHERE action_id = ? AND status = 'in_flight'")
+        sqlx::query("UPDATE actions SET status = ?, result_data = ?, completed_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE action_id = ? AND status = 'in_flight'")
             .bind(status.as_str())
             .bind(status.data().map(Value::to_string))
             .bind(id)

@@ -344,3 +344,44 @@ async fn a_failed_first_provider_request_does_not_repeat_on_each_tick() {
         .unwrap();
     assert_eq!(usage, 1);
 }
+
+#[tokio::test]
+async fn history_search_filters_and_paginates_within_one_conversation() {
+    use chat_core::{catalog::Scope, inbox::HistoryQuery};
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("history.db")).await.unwrap();
+    let publish = |room: &str, id: &str, kind: &str, related: Option<&str>, text: &str| {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "account":"bot", "conversation":room, "external_event_id":id, "kind":kind,
+            "actor":"alice", "relates_to":related, "content":{"text":text}
+        }))
+        .unwrap();
+        let inbox = inbox.clone();
+        async move { inbox.publish("adapter", &event).await.unwrap() }
+    };
+    publish("one", "1", "message", None, "中文第一条").await;
+    publish("one", "2", "message", None, "中文第二条").await;
+    publish("one", "3", "message", None, "中文撤回").await;
+    publish("one", "4", "message.retract", Some("3"), "").await;
+    publish("other", "5", "message", None, "中文别的会话").await;
+    publish("one", "6", "message", None, "中文原文").await;
+    publish("one", "7", "message.retract", Some("6"), "").await;
+    publish("one", "8", "message.edit", Some("6"), "中文撤回后编辑").await;
+
+    let scope = Scope {
+        client_id: "adapter".into(),
+        account: "bot".into(),
+        conversation: "one".into(),
+    };
+    let mut filters = HistoryQuery {
+        query: Some("中文".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let first = inbox.search_history(&scope, &filters).await.unwrap();
+    assert_eq!(first["entries"][0]["text"], "中文第二条");
+    filters.before = Some(first["next_before"].as_str().unwrap().into());
+    let second = inbox.search_history(&scope, &filters).await.unwrap();
+    assert_eq!(second["entries"][0]["text"], "中文第一条");
+    assert!(second["next_before"].is_null());
+}

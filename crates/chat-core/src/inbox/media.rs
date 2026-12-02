@@ -85,3 +85,28 @@ impl Inbox {
         .await
     }
 }
+
+impl Inbox {
+    pub(crate) async fn media_source(
+        &self,
+        scope: &Scope,
+        seq: i64,
+        through: i64,
+    ) -> Result<Option<PendingEvent>, sqlx::Error> {
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE seq = ?1 AND seq <= ?2
+              AND client_id = ?3 AND account = ?4 AND payload ->> '$.conversation' = ?5
+              AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources WHERE seq = ?1)",
+        )
+        .bind(seq)
+        .bind(through)
+        .bind(&scope.client_id)
+        .bind(&scope.account)
+        .bind(&scope.conversation)
+        .fetch_optional(&self.0)
+        .await?;
+        payload
+            .map(|payload| Self::decode_pending(seq, scope.client_id.clone(), &payload))
+            .transpose()
+    }
+}

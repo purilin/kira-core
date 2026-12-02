@@ -4,7 +4,7 @@ use crate::{
     config::{Attention, Budget, Turn},
     context::{HistoryItem, TurnContext},
     inbox::Inbox,
-    media::{ImageRequest, ImageSource, ImageStatus, TurnMedia},
+    media::{ImageRequest, ImageSource, ImageStatus, OpenImages, TurnMedia, parse_image_id},
     model::{ModelRequest, ToolExchange, context_metadata},
 };
 // Compatibility with drivers that import the model contract from turn.
@@ -95,6 +95,8 @@ pub enum ActionStatus {
     Rejected,
     RejectedWith(Value),
     Unknown,
+    /// A host task will record the final result asynchronously.
+    Deferred,
 }
 
 impl ActionStatus {
@@ -112,6 +114,7 @@ impl ActionStatus {
             Self::Succeeded | Self::SucceededWith(_) => "succeeded",
             Self::Rejected | Self::RejectedWith(_) => "rejected",
             Self::Unknown => "unknown",
+            Self::Deferred => "in_flight",
         }
     }
 
@@ -133,6 +136,12 @@ pub trait CatalogProvider {
         _request: &ImageRequest,
     ) -> impl Future<Output = Result<Vec<u8>, ImageStatus>> + Send {
         std::future::ready(Err(ImageStatus::Unavailable))
+    }
+    fn open_image(
+        &self,
+        request: &ImageRequest,
+    ) -> impl Future<Output = Result<Vec<u8>, ImageStatus>> + Send {
+        self.fetch_image(request)
     }
     fn after_tool(&self, _id: i64, _result: &ActionStatus) {}
     fn finished(&self, _scope: &Scope, _turn_id: i64, _outcome: &TurnOutcome) {}
@@ -220,7 +229,7 @@ where
     Fut: Future<Output = ActionStatus>,
 {
     let (day, proactive_due) = schedule;
-    if drain_outbox(inbox, catalog_for, &mut dispatch).await? {
+    if drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await? {
         return Ok(TurnOutcome::ActionRecorded);
     }
     let (pending, batch, proactive, mut exchanges, mut attempts) =
@@ -290,6 +299,8 @@ where
         .saturating_sub(exchanges.iter().map(|step| step.calls.len()).sum::<usize>());
     let mut sent = false;
     let mut prepared = false;
+    let on_demand = driver.opens_images_on_demand();
+    let mut opened = OpenImages::default();
     let mut media = None;
 
     while attempts < settings.0.max_model_calls && remaining > 0 {
@@ -319,7 +330,21 @@ where
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        if !prepared {
+        if on_demand {
+            media = Some(
+                opened
+                    .prepare(
+                        inbox,
+                        catalog_for,
+                        &origin,
+                        &batch,
+                        context_metadata(&context, &catalog.platforms, &catalog.activity),
+                        &mut exchanges,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+        } else if !prepared {
             let saved = if step_no > 0 {
                 Some(
                     inbox
@@ -343,11 +368,43 @@ where
             .map_err(|e| e.to_string())?;
             prepared = true;
         }
-        let offered = offer_tools(
+        let limit = settings.0.max_visible_tools;
+        let offer_image = on_demand
+            && limit >= 3
+            && (batch.iter().any(|item| {
+                if item.event.conversation_options.relates_to.is_some() {
+                    return true;
+                }
+                item.event.content["parts"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"))
+            }) || recent.iter().any(|item| {
+                item.role == "participant"
+                    && item.content["content"]["parts"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"))
+            }) || exchanges.iter().any(|exchange| {
+                exchange
+                    .calls
+                    .iter()
+                    .any(|call| matches!(call.name.as_str(), "history_search" | "image_open"))
+            }));
+        let mut offered = offer_tools(
             &selection,
-            settings.0.max_visible_tools,
-            !catalog.tools.is_empty() && (settings.0.max_visible_tools > 1 || exchanges.is_empty()),
+            limit - usize::from(offer_image),
+            !catalog.tools.is_empty() && (limit > 1 || exchanges.is_empty()),
         );
+        if offer_image {
+            if !offered.iter().any(|tool| tool.name == "message_send") {
+                offered.pop();
+                offered.extend(offer_tools(&[], 1, false));
+            }
+            offered.push(crate::catalog::OfferedTool {
+                name: "image_open".into(),
+                description: "Open an image by ID from the current conversation or history_search. Use this only when visual information is relevant.".into(),
+                schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
+            });
+        }
         if step_no > 0
             && media
                 .as_ref()
@@ -487,9 +544,16 @@ where
             )
             .await
             .map_err(|e| e.to_string())?;
-        sent |= drain_outbox(inbox, catalog_for, &mut dispatch).await?;
+        sent |= drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await?;
         if !continue_turn {
             break;
+        }
+        if inbox
+            .has_open_actions(pending.seq)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(TurnOutcome::ActionRecorded);
         }
         let results = inbox
             .tool_results(pending.seq, step_no as i64)
@@ -625,6 +689,15 @@ fn builtin_effect(call: &RequestedCall) -> Effect {
             .map_or(Effect::Skip("invalid_arguments"), |text| {
                 Effect::Send(text.to_owned())
             }),
+        "image_open" => args
+            .as_object()
+            .filter(|args| args.len() == 1)
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| id.len() <= 40 && parse_image_id(id).is_some())
+            .map_or(Effect::Skip("invalid_arguments"), |id| {
+                Effect::Found(json!({"id":id,"image_status":"requested"}))
+            }),
         "attention_watch" => serde_json::from_value::<Watch>(args.clone())
             .ok()
             .filter(|watch| {
@@ -644,6 +717,7 @@ fn builtin_effect(call: &RequestedCall) -> Effect {
 async fn drain_outbox<F, Fut>(
     inbox: &Inbox,
     runtime: &impl CatalogProvider,
+    attention: &Attention,
     dispatch: &mut F,
 ) -> Result<bool, String>
 where
@@ -651,11 +725,17 @@ where
     Fut: Future<Output = ActionStatus>,
 {
     let mut sent = false;
-    while let Some((turn_id, step_no, ordinal, action)) =
-        inbox.claim_action().await.map_err(|e| e.to_string())?
+    while let Some((turn_id, step_no, ordinal, action)) = inbox
+        .claim_action(attention)
+        .await
+        .map_err(|e| e.to_string())?
     {
         let action_id = action.action_id;
         let result = dispatch(action).await;
+        if matches!(result, ActionStatus::Deferred) {
+            sent = true;
+            continue;
+        }
         inbox
             .record_action(action_id, &result)
             .await

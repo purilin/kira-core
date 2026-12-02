@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 use std::future::Future;
 
 pub trait ModelDriver {
+    fn opens_images_on_demand(&self) -> bool {
+        false
+    }
+
     fn supports_images(&self) -> bool {
         false
     }
@@ -86,10 +90,16 @@ pub(crate) fn context_metadata(
         .iter()
         .map(|item| {
             let mut entry = json!(item);
-            if item.role == "participant"
-                && let Some(content) = item.content.get("content").and_then(history_content)
-            {
-                entry["content"]["content"] = content;
+            if item.role == "participant" {
+                if let Some(mut content) = item.content.get("content").and_then(history_content) {
+                    if let Some(seq) = item.content["source_seq"].as_i64() {
+                        crate::media::add_image_ids(&mut content, &item.content["content"], seq);
+                    }
+                    entry["content"]["content"] = content;
+                }
+                if let Some(event) = entry["content"].as_object_mut() {
+                    event.remove("source_seq");
+                }
             }
             entry
         })

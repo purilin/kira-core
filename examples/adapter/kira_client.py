@@ -1,0 +1,146 @@
+"""Reference v1 client. Install aiohttp and supply the platform callbacks."""
+import asyncio
+import base64
+import json
+import struct
+import uuid
+from urllib.parse import urlsplit
+
+from aiohttp import ClientSession, ClientTimeout
+
+
+def event_key(conversation: str, native_event_id: str) -> str:
+    """Use the same encoding for an event, its retries, and future references."""
+    identity = json.dumps([conversation, native_event_id], ensure_ascii=False, separators=(",", ":"))
+    encoded = base64.urlsafe_b64encode(identity.encode("utf-8")).decode("ascii")
+    return "v1:" + encoded.rstrip("=")
+
+
+def chat_message(account, conversation, native_id, actor, parts, *, direct=False,
+                 mentioned=False, reply_to=None):
+    event = dict(type="event", account=account, conversation=conversation,
+                 external_event_id=event_key(conversation, native_id), actor=actor,
+                 kind="message", delivery="conversational",
+                 conversation_kind="direct" if direct else "group",
+                 hint="interactive" if direct or mentioned else "background",
+                 content={"parts": parts})
+    if reply_to is not None:
+        event["relates_to"] = event_key(conversation, reply_to)
+    return event
+
+
+def interaction(account, conversation, native_id, actor, kind, content):
+    return dict(type="event", account=account, conversation=conversation,
+                external_event_id=event_key(conversation, native_id), actor=actor,
+                kind=kind, delivery="immediate", hint="wake", content=content)
+
+
+class PlatformRejected(Exception):
+    """The platform explicitly rejected the action and did not publish it."""
+
+
+class KiraClient:
+    def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, upload_file=None):
+        endpoint = urlsplit(base_url)
+        if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.path not in ("", "/"):
+            raise ValueError("base_url must be the HTTP(S) gateway origin")
+        self.base_url = f"{endpoint.scheme}://{endpoint.netloc}"
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.accounts = list(accounts)
+        self.send_message = send_message
+        self.resolve_image = resolve_image
+        self.upload_file = upload_file
+
+    async def run(self, events, on_receipt=None):
+        """Run one connection. Supply an async iterator of stable-ID event frames."""
+        tools = ["message.send"]
+        if self.upload_file:
+            tools.append("file.upload")
+        async with ClientSession(headers=self.headers) as http:
+            async with http.ws_connect(self.base_url + "/v1/connect") as socket:
+                await socket.send_json(dict(type="hello", version=1, accounts=self.accounts,
+                                            tools=tools, media={"fetch": self.resolve_image is not None}))
+                ack = await asyncio.wait_for(socket.receive_json(), 10)
+                if ack.get("type") != "hello_ack":
+                    raise ConnectionError(f"Handshake failed: {ack.get('code')}")
+
+                async def publish():
+                    async for event in events:
+                        await socket.send_json(event)
+
+                tasks = {asyncio.create_task(publish())}
+
+                def reap(task):
+                    tasks.discard(task)
+                    if not task.cancelled() and task.exception():
+                        asyncio.create_task(socket.close())
+
+                try:
+                    async for frame in socket:
+                        if frame.type.name != "TEXT":
+                            continue
+                        item = json.loads(frame.data)
+                        kind = item.get("type")
+                        if kind == "receipt" and on_receipt:
+                            await on_receipt(item)
+                        elif kind == "error":
+                            raise ConnectionError(f"Gateway error: {item.get('code')}")
+                        elif kind in ("action", "media.request"):
+                            operation = (self._action(http, socket, item) if kind == "action"
+                                         else self._media(socket, item, ack.get("media")))
+                            task = asyncio.create_task(operation)
+                            tasks.add(task)
+                            task.add_done_callback(reap)
+                finally:
+                    pending = tuple(tasks)
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _media(self, socket, request, limits):
+        if not self.resolve_image or not limits:
+            return
+        request_id = request["request_id"]
+        try:
+            mime, data = await self.resolve_image(request)
+        except FileNotFoundError:
+            await socket.send_json(dict(type="media.error", request_id=request_id, code="expired"))
+            return
+        except Exception:
+            await socket.send_json(dict(type="media.error", request_id=request_id, code="unavailable"))
+            return
+        if len(data) > min(limits["max_image_bytes"], request["max_bytes"]):
+            await socket.send_json(dict(type="media.error", request_id=request_id, code="too_large"))
+            return
+        await socket.send_json(dict(type="media.begin", request_id=request_id, mime=mime, size_bytes=len(data)))
+        prefix = uuid.UUID(request_id).bytes
+        chunk = limits["max_chunk_bytes"]
+        for number, offset in enumerate(range(0, len(data), chunk)):
+            await socket.send_bytes(prefix + struct.pack(">I", number) + data[offset:offset + chunk])
+        await socket.send_json(dict(type="media.end", request_id=request_id))
+
+    async def _action(self, http, socket, action):
+        args = action["arguments"]
+        action_id = action["action_id"]
+        try:
+            if action["tool"] == "message.send":
+                await self.send_message(action["account"], action["conversation"], args["text"], action_id)
+            elif action["tool"] == "file.upload" and self.upload_file:
+                path = args["download_path"]
+                ticket = uuid.UUID(path.removeprefix("/v1/files/"))
+                if path != f"/v1/files/{ticket}":
+                    raise PlatformRejected("unexpected file download path")
+                async with http.get(self.base_url + path, allow_redirects=False, timeout=ClientTimeout(total=110)) as response:
+                    if response.status != 200 or response.content_length != args["size_bytes"]:
+                        raise PlatformRejected("download unavailable or content length did not match")
+                    await self.upload_file(action["account"], action["conversation"], args["filename"],
+                                           response.content, action_id)
+            else:
+                raise PlatformRejected("unsupported tool")
+        except PlatformRejected:
+            await socket.send_json(dict(type="result", action_id=action_id, ok=False))
+        except Exception:
+            # An interrupted platform call may already have published the action.
+            return
+        else:
+            await socket.send_json(dict(type="result", action_id=action_id, ok=True))

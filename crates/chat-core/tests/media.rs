@@ -183,3 +183,102 @@ async fn ordered_text_takes_precedence_for_pending_action_cancellation() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn on_demand_image_can_be_opened_in_a_follow_up_message() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Model {
+        step: AtomicUsize,
+        fetched: AtomicUsize,
+    }
+
+    impl CatalogProvider for Model {
+        async fn for_scope(&self, _: &Scope) -> Result<Catalog, String> {
+            Ok(Catalog::default())
+        }
+        async fn fetch_image(&self, request: &ImageRequest) -> Result<Vec<u8>, ImageStatus> {
+            assert_eq!(request.media_ref, "photo-data");
+            self.fetched.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![42])
+        }
+    }
+
+    impl ModelDriver for Model {
+        fn supports_images(&self) -> bool {
+            true
+        }
+        fn opens_images_on_demand(&self) -> bool {
+            true
+        }
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+            let parts = request.media_input.unwrap();
+            let image_count = parts
+                .iter()
+                .filter(|part| matches!(part, InputPart::Image { .. }))
+                .count();
+            match self.step.fetch_add(1, Ordering::SeqCst) {
+                0 => assert_eq!(image_count, 0),
+                1 => {
+                    assert_eq!(image_count, 0);
+                    assert!(request.tools.iter().any(|tool| tool.name == "image_open"));
+                    assert!(parts.iter().any(
+                        |part| matches!(part, InputPart::Text(text) if text.contains("img_1_0"))
+                    ));
+                    return Ok(ModelStep {
+                        calls: vec![RequestedCall {
+                            id: Some("open".into()),
+                            name: "image_open".into(),
+                            arguments: Some(json!({"id":"img_1_0"})),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                2 => {
+                    assert_eq!(image_count, 1);
+                    assert_eq!(
+                        request.exchanges[0].results[0]["data"]["image_status"],
+                        "ready"
+                    );
+                }
+                _ => panic!("unexpected model call"),
+            }
+            Ok(ModelStep::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("state.db")).await.unwrap();
+    let model = Model::default();
+    for (id, content) in [
+        (
+            "photo",
+            json!({"parts":[{"type":"image","mime":"image/png","media_ref":"photo-data"}]}),
+        ),
+        ("question", json!({"text":"What is in the image?"})),
+    ] {
+        let event = serde_json::from_value(json!({
+            "account":"bot","conversation":"direct","external_event_id":id,
+            "kind":"message","actor":"alice","hint":"wake","content":content
+        }))
+        .unwrap();
+        inbox.publish("adapter", &event).await.unwrap();
+        run_with_catalog(
+            &inbox,
+            &model,
+            &Budget::default(),
+            (&Turn::default(), &Attention::default()),
+            ("2026-01-01", false),
+            &model,
+            |_| async { panic!("unexpected dispatch") },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(model.fetched.load(Ordering::SeqCst), 1);
+    assert_eq!(model.step.load(Ordering::SeqCst), 3);
+}

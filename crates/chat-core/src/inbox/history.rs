@@ -9,7 +9,7 @@ impl Inbox {
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "WITH scoped_events AS (
-                SELECT te.rowid AS position, te.turn_id, e.payload
+                SELECT te.rowid AS position, te.turn_id, json_set(e.payload, '$.source_seq', e.seq) AS payload
                 FROM events e JOIN turn_events te ON te.event_seq = e.seq
                 WHERE e.client_id = ?1 AND e.account = ?2 AND json_extract(e.payload, '$.conversation') = ?3
                   AND te.turn_id != ?4
@@ -67,5 +67,147 @@ impl Inbox {
         }
         history.reverse();
         Ok(history)
+    }
+}
+
+/// Search only the caller's conversation. The cursor sorts newest messages first.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryQuery {
+    pub query: Option<String>,
+    pub actor: Option<String>,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub attachments_only: bool,
+    pub limit: Option<u32>,
+    pub before: Option<String>,
+}
+
+impl Inbox {
+    pub async fn search_history(
+        &self,
+        scope: &crate::catalog::Scope,
+        filters: &HistoryQuery,
+    ) -> Result<Value, sqlx::Error> {
+        let (before_seq, before_action) = match &filters.before {
+            Some(cursor) => cursor
+                .split_once(':')
+                .and_then(|(seq, action)| {
+                    Some((seq.parse::<i64>().ok()?, action.parse::<i64>().ok()?))
+                })
+                .filter(|(seq, action)| *seq > 0 && *action >= 0)
+                .ok_or_else(|| sqlx::Error::Protocol("invalid_history_cursor".into()))?,
+            None => (i64::MAX, i64::MAX),
+        };
+        let limit = filters.limit.unwrap_or(8).clamp(1, 20);
+        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "WITH scoped AS (
+               SELECT seq, external_id, received_ms, payload FROM events
+               WHERE client_id = ?1 AND account = ?2
+                 AND payload ->> '$.conversation' = ?3
+             ), timeline AS (
+               SELECT e.seq, 0 AS action, e.received_ms, e.payload
+               FROM scoped e
+               WHERE e.payload ->> '$.kind' IN ('message', 'message.edit')
+                 AND (e.payload ->> '$.kind' != 'message.edit' OR EXISTS (
+                   SELECT 1 FROM scoped original WHERE original.external_id = e.payload ->> '$.relates_to'
+                     AND original.seq < e.seq AND original.payload ->> '$.kind' = 'message'
+                 ))
+                 AND NOT EXISTS (
+                   SELECT 1 FROM scoped retract
+                   WHERE e.payload ->> '$.kind' = 'message.edit'
+                     AND retract.payload ->> '$.kind' = 'message.retract'
+                     AND retract.payload ->> '$.relates_to' = e.payload ->> '$.relates_to'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM scoped newer WHERE newer.seq > e.seq
+                     AND newer.payload ->> '$.kind' IN ('message.edit', 'message.retract')
+                     AND (newer.payload ->> '$.relates_to' = e.external_id
+                       OR (e.payload ->> '$.kind' = 'message.edit'
+                         AND newer.payload ->> '$.relates_to' = e.payload ->> '$.relates_to'))
+                 )
+               UNION ALL
+               SELECT e.seq, a.action_id, COALESCE(a.completed_ms, e.received_ms),
+                   json_object('actor','assistant','confirmed',a.completed_ms IS NOT NULL,'content',json_object('text',a.payload ->> '$.text'))
+               FROM actions a JOIN scoped e ON e.seq = a.event_seq
+               WHERE a.status = 'succeeded' AND a.payload ->> '$.tool' IS NULL
+             )
+             SELECT seq, action, received_ms, payload FROM timeline
+             WHERE (seq, action) < (?4, ?5)
+               AND (?6 IS NULL OR payload ->> '$.actor' = ?6)
+               AND (?7 IS NULL OR received_ms >= ?7)
+               AND (?8 IS NULL OR received_ms <= ?8)
+               AND (NOT ?9 OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
+                    WHERE CASE WHEN part.type = 'object' THEN part.value ->> 'type' END = 'image'))
+               AND (?10 IS NULL OR instr(COALESCE(payload ->> '$.content.text',''), ?10) > 0
+                   OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
+                    WHERE instr(CASE WHEN part.type = 'object' THEN
+                       CASE WHEN part.value ->> 'type' = 'text' THEN part.value ->> 'text' END
+                    END, ?10) > 0))
+             ORDER BY seq DESC, action DESC LIMIT ?11"
+        )
+        .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
+        .bind(before_seq).bind(before_action)
+        .bind(&filters.actor).bind(filters.from_ms).bind(filters.to_ms)
+        .bind(filters.attachments_only).bind(&filters.query).bind(limit + 1)
+        .fetch_all(&self.0).await?;
+
+        let mut entries = Vec::new();
+        let mut cursor = None;
+        let mut remaining = 15 * 1024;
+        let mut more = false;
+        for (seq, action, received_ms, payload) in rows {
+            if entries.len() == limit as usize {
+                more = true;
+                break;
+            }
+            let payload: Value = serde_json::from_str(&payload)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            let content = &payload["content"];
+            let mut text_parts = Vec::new();
+            let mut images = Vec::new();
+            if let Some(parts) = content["parts"].as_array() {
+                for (index, part) in parts
+                    .iter()
+                    .take(crate::media::MAX_PARTS_PER_EVENT)
+                    .enumerate()
+                {
+                    match part["type"].as_str() {
+                        Some("text") => text_parts
+                            .extend(part["text"].as_str().filter(|t| !t.trim().is_empty())),
+                        Some("image") => images.push(
+                            serde_json::json!({"id": format!("img_{seq}_{index}"), "type":"image"}),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            let text = if text_parts.is_empty() {
+                content["text"].as_str().unwrap_or_default().to_owned()
+            } else {
+                text_parts.join("\n")
+            };
+            let text_end = text.floor_char_boundary(text.len().min(1024));
+            let actor = payload["actor"].as_str().unwrap_or_default();
+            let event_id = payload["external_event_id"].as_str().unwrap_or_default();
+            let entry = serde_json::json!({
+                "actor": &actor[..actor.floor_char_boundary(actor.len().min(256))],
+                "time_ms": received_ms,
+                "time_source": if action == 0 { "received" } else if payload["confirmed"] == 1 {"confirmed"} else { "turn_trigger" },
+                "id": if action == 0 { format!("event_{seq}") } else { format!("action_{action}") },
+                "external_event_id": (event_id.len() <= 256 && action == 0).then_some(event_id),
+                "text": &text[..text_end], "text_truncated": text.len() > text_end,
+                "attachments": images
+            });
+            let size = entry.to_string().len() + 1;
+            if size > remaining {
+                more = true;
+                break;
+            }
+            remaining -= size;
+            cursor = Some(format!("{seq}:{action}"));
+            entries.push(entry);
+        }
+        Ok(serde_json::json!({"entries":entries,"next_before":cursor.filter(|_| more)}))
     }
 }

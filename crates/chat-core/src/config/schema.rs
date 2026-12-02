@@ -59,6 +59,15 @@ pub struct Model {
     pub name: String,
     pub base_url: Option<String>,
     pub input_modalities: Vec<String>,
+    pub image_read_mode: ImageReadMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageReadMode {
+    #[default]
+    OnDemand,
+    Inline,
 }
 
 impl Model {
@@ -74,6 +83,7 @@ impl Default for Model {
             name: String::new(),
             base_url: None,
             input_modalities: vec!["text".into()],
+            image_read_mode: ImageReadMode::default(),
         }
     }
 }
@@ -156,6 +166,7 @@ pub struct Attention {
     pub policy: String,
     pub background_check_interval_secs: u64,
     pub direct_quiet_ms: u32,
+    pub pace_replies: bool,
     pub group_quiet_ms: u32,
     pub max_batch_wait_ms: u32,
     pub legacy_message_delivery: LegacyDelivery,
@@ -167,6 +178,7 @@ impl Default for Attention {
             policy: "attention-default".into(),
             background_check_interval_secs: 300,
             direct_quiet_ms: 1500,
+            pace_replies: true,
             group_quiet_ms: 3000,
             max_batch_wait_ms: 6000,
             legacy_message_delivery: LegacyDelivery::AsHint,

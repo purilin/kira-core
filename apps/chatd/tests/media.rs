@@ -44,11 +44,31 @@ impl Drop for Chatd {
 
 impl Chatd {
     async fn start(allow_images: bool, offer_fetch: bool) -> (Self, Value) {
+        Self::start_with_mode(allow_images, offer_fetch, "inline").await
+    }
+
+    async fn start_with_mode(allow_images: bool, offer_fetch: bool, mode: &str) -> (Self, Value) {
         async fn completion(
             State(requests): State<mpsc::UnboundedSender<Value>>,
             Json(body): Json<Value>,
         ) -> Json<Value> {
+            let messages = body["messages"].to_string();
+            let should_open = messages.contains("what is in the earlier photo")
+                && !messages.contains("opened_image");
+            let wait = messages.contains("photo-without-reply")
+                && !messages.contains("what is in the earlier photo");
             requests.send(body).unwrap();
+            if should_open || wait {
+                let mut message = json!({"role":"assistant","content":""});
+                if should_open {
+                    message["tool_calls"] = json!([{"id":"open-image","type":"function",
+                        "function":{"name":"image_open","arguments":json!({"id":"img_1_0"}).to_string()}}]);
+                }
+                return Json(
+                    json!({"id":"on-demand","object":"chat.completion","created":1,"model":"mock-model",
+                    "choices":[{"index":0,"finish_reason":if should_open {"tool_calls"} else {"stop"},"message":message}]}),
+                );
+            }
             Json(json!({
                 "id":"first-completion","object":"chat.completion","created":1,"model":"mock-model",
                 "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
@@ -72,7 +92,7 @@ impl Chatd {
             ""
         };
         std::fs::write(&path, format!(
-            "[server]\nlisten='127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath='media.sqlite3'\n[logging]\ndirectory='logs'\n[attention]\nbackground_check_interval_secs=1\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n{modalities}\n"
+            "[server]\nlisten='127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath='media.sqlite3'\n[logging]\ndirectory='logs'\n[attention]\nbackground_check_interval_secs=1\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\nimage_read_mode='{mode}'\n{modalities}\n"
         ))
         .unwrap();
         let command = || {
@@ -498,4 +518,34 @@ async fn logs_active_image_configuration_and_reloads_it_in_place() {
     let requested = find_log("media.requested").await;
     assert_eq!(requested["request_id"], fetch[0]["request_id"]);
     assert!(!requested.to_string().contains("second"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_image_is_only_sent_after_the_model_opens_it() {
+    let (mut host, _) = Chatd::start_with_mode(true, true, "on_demand").await;
+    host.publish(message(
+        "photo-without-reply",
+        "room",
+        "wake",
+        vec![image_part("original")],
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(4), host.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!first.to_string().contains("image_url"));
+    host.publish(message(
+        "follow-up",
+        "room",
+        "wake",
+        vec![json!({"type":"text","text":"what is in the earlier photo"})],
+    ));
+    let fetch = host.media_requests(1);
+    assert_eq!(fetch[0]["external_event_id"], "photo-without-reply");
+    let second = host.requests.try_recv().unwrap();
+    assert!(!second.to_string().contains("image_url"));
+    assert!(second.to_string().contains("img_1_0"));
+    send_image(&mut host.socket, &fetch[0], RED_PNG);
+    let next = host.finish_action();
+    assert_eq!(image_urls(user_parts(&next)), [RED_DATA_URL]);
 }

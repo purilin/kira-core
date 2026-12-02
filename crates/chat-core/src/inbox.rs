@@ -2,6 +2,7 @@
 mod batches;
 mod clients;
 mod history;
+pub use history::HistoryQuery;
 mod media;
 mod outbox;
 mod turns;
@@ -42,7 +43,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 6 {
+        if version > 7 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -89,6 +90,16 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
             sqlx::query("PRAGMA user_version = 6")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 7 {
+            sqlx::raw_sql(include_str!(
+                "../migrations/0007_action_completion_time.sql"
+            ))
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query("PRAGMA user_version = 7")
                 .execute(&mut *transaction)
                 .await?;
         }

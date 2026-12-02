@@ -2,9 +2,11 @@
 
 use crate::{digest, platforms::PlatformSessions, workspace::Workspace};
 use chat_core::{
-    catalog::{Catalog, CatalogTool, PlatformActivity, Scope, matches_schema},
+    catalog::{
+        Catalog, CatalogTool, EffectKind, PlatformActivity, Scope, ToolSpec, matches_schema,
+    },
     context::HistoryItem,
-    inbox::Inbox,
+    inbox::{HistoryQuery, Inbox},
     media::{ImageRequest, ImageStatus},
     plugin::PluginRegistry,
     turn::{Action, ActionStatus, CatalogProvider, TurnOutcome},
@@ -17,6 +19,8 @@ pub(crate) struct ToolRuntime {
     platforms: PlatformSessions,
     plugins: Arc<PluginRegistry>,
     workspace: Option<Arc<Workspace>>,
+    image_cache: std::sync::Mutex<crate::platforms::image_cache::ImageCache>,
+    upload_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl ToolRuntime {
@@ -31,6 +35,8 @@ impl ToolRuntime {
             platforms,
             plugins,
             workspace,
+            image_cache: Default::default(),
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 
@@ -41,6 +47,29 @@ impl ToolRuntime {
             .all(|plugin| plugin.before_tool(&action))
         {
             ActionStatus::Rejected
+        } else if action.client_id == "host:history" {
+            let Some(origin) = &action.origin else {
+                return ActionStatus::Rejected;
+            };
+            let spec = history_spec();
+            let Some(args) = action
+                .arguments
+                .filter(|args| matches_schema(args, &spec.input_schema))
+            else {
+                return ActionStatus::Rejected;
+            };
+            if action.tool.as_deref() != Some("history_search")
+                || action.effect != Some(EffectKind::Read)
+            {
+                return ActionStatus::Rejected;
+            }
+            let Ok(filters) = serde_json::from_value::<HistoryQuery>(args) else {
+                return ActionStatus::Rejected;
+            };
+            match self.inbox.search_history(origin, &filters).await {
+                Ok(data) => ActionStatus::checked_output(data, &spec.output_schema),
+                Err(_) => ActionStatus::RejectedWith(json!({"code":"history_search_failed"})),
+            }
         } else if action.client_id == Workspace::TARGET {
             let Some(workspace) = self.workspace.clone() else {
                 return ActionStatus::Rejected;
@@ -62,6 +91,9 @@ impl ToolRuntime {
                 {
                     return ActionStatus::Rejected;
                 }
+                let Ok(permit) = self.upload_slots.clone().try_acquire_owned() else {
+                    return ActionStatus::RejectedWith(json!({"code":"upload_busy"}));
+                };
                 let path = args["path"].as_str().expect("validated path").to_owned();
                 let upload =
                     match tokio::task::spawn_blocking(move || workspace.snapshot(&path)).await {
@@ -74,7 +106,23 @@ impl ToolRuntime {
                 action.client_id.clone_from(&origin.client_id);
                 action.account.clone_from(&origin.account);
                 action.conversation.clone_from(&origin.conversation);
-                return self.platforms.dispatch(action, Some(upload)).await;
+                let platforms = self.platforms.clone();
+                let inbox = self.inbox.clone();
+                let plugins = self.plugins.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let id = action.action_id;
+                    let result = platforms.dispatch(action, Some(upload)).await;
+                    if let Err(error) = inbox.record_action(id, &result).await {
+                        tracing::error!(event = "file.upload_record_failed", action_id = id, %error);
+                    } else {
+                        for plugin in plugins.iter() {
+                            plugins.observe(plugin, || plugin.after_tool(id, &result));
+                        }
+                        tracing::info!(event = "file.upload_completed", action_id = id);
+                    }
+                });
+                return ActionStatus::Deferred;
             }
             tokio::task::spawn_blocking(move || workspace.execute(&action))
                 .await
@@ -111,6 +159,18 @@ impl CatalogProvider for ToolRuntime {
         self.platforms.fetch_image(request).await
     }
 
+    async fn open_image(&self, request: &ImageRequest) -> Result<Vec<u8>, ImageStatus> {
+        if let Some(data) = self.image_cache.lock().expect("image cache").get(request) {
+            return Ok(data);
+        }
+        let data = self.platforms.fetch_image(request).await?;
+        self.image_cache
+            .lock()
+            .expect("image cache")
+            .insert(request.clone(), data.clone());
+        Ok(data)
+    }
+
     async fn for_scope(&self, scope: &Scope) -> Result<Catalog, String> {
         let grants = self
             .inbox
@@ -127,6 +187,15 @@ impl CatalogProvider for ToolRuntime {
                 spec: cap.spec,
             })
             .collect();
+        tools.push(CatalogTool {
+            model_name: "history_search".into(),
+            platform: "history".into(),
+            target: Scope {
+                client_id: "host:history".into(),
+                ..scope.clone()
+            },
+            spec: history_spec(),
+        });
         for plugin in self.plugins.iter() {
             for spec in plugin.tools() {
                 let target = Scope {
@@ -168,7 +237,10 @@ impl CatalogProvider for ToolRuntime {
             let target = &tool.target;
             if target.client_id == scope.client_id
                 || target.client_id.starts_with("plugin:")
-                || target.client_id == Workspace::TARGET
+                || matches!(
+                    target.client_id.as_str(),
+                    Workspace::TARGET | "host:history"
+                )
                 || targets.contains(&target)
             {
                 continue;
@@ -222,6 +294,28 @@ impl CatalogProvider for ToolRuntime {
     }
 }
 
+fn history_spec() -> ToolSpec {
+    ToolSpec {
+        id: "history_search".into(),
+        category: "history".into(),
+        description: "Search messages and attachment IDs in the current conversation.".into(),
+        usage:
+            "Omit filters for recent messages. Reuse next_before as before to get older results."
+                .into(),
+        effect: EffectKind::Read,
+        input_schema: json!({"type":"object","properties":{
+            "query":{"type":"string","maxLength":256},
+            "actor":{"type":"string","maxLength":256},
+            "from_ms":{"type":"integer","minimum":0},
+            "to_ms":{"type":"integer","minimum":0},
+            "attachments_only":{"type":"boolean"},
+            "limit":{"type":"integer","minimum":1,"maximum":20},
+            "before":{"type":"string","maxLength":48}
+        },"additionalProperties":false}),
+        output_schema: json!({"type":"object"}),
+    }
+}
+
 fn tool_name(namespace: &str, scope: &Scope, id: &str) -> String {
     let key = json!([scope.client_id, scope.account, scope.conversation, id]).to_string();
     format!("{namespace}_{}", &digest(&key)[..24])
@@ -248,9 +342,11 @@ mod tests {
         };
         let catalog = runtime.for_scope(&origin).await.unwrap();
         assert!(catalog.platforms.is_empty());
-        let [tool] = catalog.tools.as_slice() else {
-            panic!("expected the text tool")
-        };
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|tool| tool.spec.id == "text.length")
+            .unwrap();
         assert_eq!(tool.spec.id, "text.length");
         let action = |args| Action {
             action_id: 1,

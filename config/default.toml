@@ -9,6 +9,8 @@ name = ""
 # base_url = "https://api.deepseek.com"
 # 实际端点支持图文和工具调用时可添加 "image"。
 input_modalities = ["text"]
+# on_demand 由模型打开附件，inline 随本轮输入传入原图。
+image_read_mode = "on_demand"
 
 [persona]
 # 可编辑的核心人格，下一轮生效。
@@ -35,6 +37,8 @@ policy = "attention-default"
 background_check_interval_secs = 300
 # 合批等待以毫秒计，从末条消息开始计静默，从首条开始计算等待上限。
 direct_quiet_ms = 1500
+# 为同一会话中的连续聊天回复留出发送间隔。
+pace_replies = true
 group_quiet_ms = 3000
 max_batch_wait_ms = 6000
 # 如果旧客户端将普通聊天都标为 wake，可改为 "conversational"。

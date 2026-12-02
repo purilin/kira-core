@@ -195,7 +195,7 @@ async fn one_completion_dispatches_three_sends() {
             .unwrap()
             .contains("hello_ack")
     );
-    socket.send(Message::Text(r#"{"type":"event","account":"a","conversation":"room","external_event_id":"1","kind":"message","actor":"test","hint":"wake","content":{}}"#.into())).unwrap();
+    socket.send(Message::Text(r#"{"type":"event","account":"a","conversation":"room","external_event_id":"1","kind":"message","actor":"test","hint":"wake","delivery":"conversational","conversation_kind":"direct","content":{}}"#.into())).unwrap();
     assert!(
         socket
             .read()
@@ -205,14 +205,22 @@ async fn one_completion_dispatches_three_sends() {
             .contains("receipt")
     );
     let mut ids = std::collections::HashSet::new();
+    let mut last_ack = None;
     for part in 1..=3 {
         let action: Value =
             serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+        if let Some(sent) = last_ack {
+            assert!(
+                std::time::Instant::now().duration_since(sent)
+                    >= std::time::Duration::from_millis(800)
+            );
+        }
         assert_eq!(action["type"], "action");
         assert_eq!(action["tool"], "message.send");
         assert_eq!(action["conversation"], "room");
         assert_eq!(action["arguments"]["text"], format!("part-{part}"));
         assert!(ids.insert(action["action_id"].as_i64().unwrap()));
+        last_ack = Some(std::time::Instant::now());
         socket
             .send(Message::Text(
                 json!({"type":"result","action_id": action["action_id"], "ok":true})
@@ -221,7 +229,7 @@ async fn one_completion_dispatches_three_sends() {
             ))
             .unwrap();
     }
-    socket.send(Message::Text(r#"{"type":"event","account":"a","conversation":"room","external_event_id":"2","kind":"message","actor":"test","hint":"wake","content":{"text":"which was second"}}"#.into())).unwrap();
+    socket.send(Message::Text(r#"{"type":"event","account":"a","conversation":"room","external_event_id":"2","kind":"message","actor":"test","hint":"wake","delivery":"conversational","conversation_kind":"direct","content":{"text":"which was second"}}"#.into())).unwrap();
     assert!(
         socket
             .read()

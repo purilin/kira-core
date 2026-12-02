@@ -31,7 +31,7 @@ impl ImageMime {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImageRequest {
     pub scope: Scope,
     pub external_event_id: String,
@@ -114,6 +114,9 @@ fn image_request(
     index: usize,
     part: &Value,
 ) -> Result<ImageRequest, ImageStatus> {
+    if part["type"] != "image" {
+        return Err(ImageStatus::Invalid);
+    }
     let mime = match part["mime"].as_str() {
         Some("image/png") => ImageMime::Png,
         Some("image/jpeg") => ImageMime::Jpeg,
@@ -380,4 +383,150 @@ fn image_placeholder(status: ImageStatus) -> InputPart {
 
 fn log_skipped(seq: i64, reason: &str) {
     tracing::info!(event = "media.skipped", source_event_seq = seq, reason);
+}
+
+pub(crate) fn add_image_ids(formatted: &mut Value, raw: &Value, seq: i64) {
+    let Some(parts) = formatted.get_mut("parts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(raw_parts) = raw["parts"].as_array() else {
+        return;
+    };
+    let indices = raw_parts
+        .iter()
+        .take(MAX_PARTS_PER_EVENT)
+        .enumerate()
+        .filter_map(|(i, part)| (part["type"] == "image").then_some(i));
+    for (part, index) in parts
+        .iter_mut()
+        .filter(|p| p["type"] == "image")
+        .zip(indices)
+    {
+        part["id"] = json!(format!("img_{seq}_{index}"));
+    }
+}
+
+pub(crate) fn parse_image_id(id: &str) -> Option<(i64, i64)> {
+    let (seq, index) = id.strip_prefix("img_")?.split_once('_')?;
+    let (seq, index) = (seq.parse().ok()?, index.parse().ok()?);
+    (seq > 0 && (0..MAX_PARTS_PER_EVENT as i64).contains(&index)).then_some((seq, index))
+}
+
+type OpenedImage = Result<(ImageMime, Vec<u8>), ImageStatus>;
+
+#[derive(Default)]
+pub(crate) struct OpenImages {
+    images: BTreeMap<(i64, i64), OpenedImage>,
+}
+
+impl OpenImages {
+    pub(crate) async fn prepare(
+        &mut self,
+        inbox: &Inbox,
+        runtime: &impl CatalogProvider,
+        scope: &Scope,
+        batch: &[PendingEvent],
+        mut metadata: Value,
+        exchanges: &mut [crate::model::ToolExchange],
+    ) -> Result<TurnMedia, sqlx::Error> {
+        let through = batch.last().map_or(0, |event| event.seq);
+        metadata["unread_events"] = json!(
+            batch
+                .iter()
+                .map(|item| {
+                    let mut value = crate::model::event_for_prompt(&item.event);
+                    add_image_ids(&mut value["content"], &item.event.content, item.seq);
+                    value
+                })
+                .collect::<Vec<_>>()
+        );
+        let mut quoted = Vec::new();
+        for item in batch {
+            if item.event.kind == "message"
+                && let Some(target) = item.event.conversation_options.relates_to.as_deref()
+                && let Some(source) = inbox.referenced_media(scope, target, item.seq).await?
+                && !inbox.image_source_invalidated(source.seq).await?
+            {
+                let mut value = crate::model::event_for_prompt(&source.event);
+                add_image_ids(&mut value["content"], &source.event.content, source.seq);
+                quoted.push(value);
+            }
+        }
+        if !quoted.is_empty() {
+            metadata["quoted_images"] = json!(quoted);
+        }
+        let mut output = vec![InputPart::Text(metadata.to_string())];
+        let mut sources = Vec::new();
+        let deadline = Instant::now() + IMAGE_TIMEOUT;
+        for exchange in exchanges {
+            for (call, result) in exchange.calls.iter().zip(&mut exchange.results) {
+                if call.name != "image_open"
+                    || !matches!(result["status"].as_str(), Some("succeeded" | "unavailable"))
+                {
+                    continue;
+                }
+                let Some((id, key)) = call
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args["id"].as_str())
+                    .and_then(|id| parse_image_id(id).map(|key| (id, key)))
+                else {
+                    continue;
+                };
+                if !self.images.contains_key(&key) && self.images.len() < MAX_IMAGES_PER_TURN {
+                    let downloaded = match inbox.media_source(scope, key.0, through).await? {
+                        Some(source) => match image_request(
+                            scope,
+                            &source.event,
+                            key.1 as usize,
+                            &source.event.content["parts"][key.1 as usize],
+                        ) {
+                            Ok(request) => {
+                                match timeout_at(deadline, runtime.open_image(&request)).await {
+                                    Ok(Ok(bytes)) if bytes.len() <= MAX_IMAGE_BYTES => {
+                                        Ok((request.mime, bytes))
+                                    }
+                                    Ok(Ok(_)) => Err(ImageStatus::TooLarge),
+                                    Ok(Err(status)) => Err(status),
+                                    Err(_) => Err(ImageStatus::Timeout),
+                                }
+                            }
+                            Err(status) => Err(status),
+                        },
+                        None => Err(ImageStatus::Unavailable),
+                    };
+                    self.images.insert(key, downloaded);
+                }
+                let status = match self.images.get(&key) {
+                    Some(Ok((mime, bytes))) if !inbox.image_source_invalidated(key.0).await? => {
+                        if !sources
+                            .iter()
+                            .any(|source: &ImageSource| source.key() == key)
+                        {
+                            output.push(InputPart::Text(json!({"opened_image":id}).to_string()));
+                            output.push(InputPart::Image {
+                                mime: *mime,
+                                bytes: bytes.clone(),
+                            });
+                            sources.push(ImageSource {
+                                seq: key.0,
+                                part_index: key.1,
+                                used: true,
+                            });
+                        }
+                        "ready"
+                    }
+                    Some(Err(status)) => status.as_str(),
+                    Some(Ok(_)) => "unavailable",
+                    None => "not_selected",
+                };
+                *result = json!({"status": if status == "ready" { "succeeded" } else { "unavailable" },
+                    "data":{"id":id,"image_status":status}});
+            }
+        }
+        Ok(TurnMedia {
+            parts: output,
+            sources,
+        })
+    }
 }
