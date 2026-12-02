@@ -1,29 +1,76 @@
 use crate::{
     attention::{Candidate, Decision, DefaultAttention},
-    config::Budget,
+    catalog::{Catalog, CatalogTool, Scope, matches_schema, offer_tools},
+    config::{Attention, Budget, Turn},
+    context::{HistoryItem, ModelRequest, ToolExchange, TurnContext},
     inbox::{Event, Inbox},
 };
-use std::future::Future;
+use serde_json::{Value, json};
+use std::{collections::HashMap, future::Future};
 
 pub trait ModelDriver {
     fn step(&self, event: &Event) -> impl Future<Output = Result<ModelStep, String>> + Send;
 
     fn step_with_context(
         &self,
-        event: &Event,
-        _recent: &[Event],
+        context: &TurnContext<'_>,
     ) -> impl Future<Output = Result<ModelStep, String>> + Send {
-        self.step(event)
+        self.step(context.trigger)
+    }
+    fn complete(
+        &self,
+        request: &ModelRequest<'_>,
+    ) -> impl Future<Output = Result<ModelStep, String>> + Send {
+        self.step_with_context(request.context)
     }
 }
 
 #[derive(Default)]
 pub struct ModelStep {
     pub text: String,
-    pub reply: Option<String>,
-    pub watch: Option<Watch>,
+    pub calls: Vec<RequestedCall>,
+    pub incomplete: bool,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct RequestedCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: Option<serde_json::Value>,
+}
+
+pub(crate) struct StepCommit {
+    pub step_no: i64,
+    pub proactive: bool,
+    pub keep_focus: bool,
+    pub continue_turn: bool,
+    pub provider_failed: bool,
+}
+
+pub(crate) struct ToolDecision<'a> {
+    pub request: &'a RequestedCall,
+    pub effect: Effect,
+}
+
+pub(crate) enum Effect {
+    Send(String),
+    External(Box<(CatalogTool, Value)>),
+    Found(Value),
+    Watch(Watch),
+    Skip(&'static str),
+}
+
+impl Effect {
+    pub(crate) fn status(&self) -> &'static str {
+        match self {
+            Self::Send(_) | Self::External(_) => "pending",
+            Self::Found(_) => "succeeded",
+            Self::Watch(_) => "succeeded",
+            Self::Skip(reason) => reason,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,30 +86,74 @@ pub enum TurnOutcome {
 pub struct Watch {
     pub actor: String,
     pub seconds: u32,
+    pub event_kind: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Action {
     pub action_id: i64,
     pub client_id: String,
     pub account: String,
     pub conversation: String,
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<Value>,
+    #[serde(default)]
+    pub origin: Option<Scope>,
+    #[serde(default)]
+    pub effect: Option<crate::catalog::EffectKind>,
+}
+
+impl Action {
+    pub fn target(&self) -> Scope {
+        Scope {
+            client_id: self.client_id.clone(),
+            account: self.account.clone(),
+            conversation: self.conversation.clone(),
+        }
+    }
 }
 
 pub enum ActionStatus {
     Succeeded,
+    SucceededWith(Value),
     Rejected,
+    RejectedWith(Value),
     Unknown,
 }
 
 impl ActionStatus {
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
-            Self::Succeeded => "succeeded",
-            Self::Rejected => "rejected",
+            Self::Succeeded | Self::SucceededWith(_) => "succeeded",
+            Self::Rejected | Self::RejectedWith(_) => "rejected",
             Self::Unknown => "unknown",
         }
+    }
+
+    pub(crate) fn data(&self) -> Option<&Value> {
+        match self {
+            Self::SucceededWith(value) | Self::RejectedWith(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+pub trait CatalogProvider {
+    fn for_scope(&self, _scope: &Scope) -> impl Future<Output = Result<Catalog, String>> + Send;
+    fn extend_context(&self, _scope: &Scope) -> Vec<HistoryItem> {
+        Vec::new()
+    }
+    fn after_tool(&self, _id: i64, _result: &ActionStatus) {}
+    fn finished(&self, _scope: &Scope, _turn_id: i64, _outcome: &TurnOutcome) {}
+}
+
+impl CatalogProvider for Catalog {
+    async fn for_scope(&self, _scope: &Scope) -> Result<Catalog, String> {
+        Ok(self.clone())
     }
 }
 
@@ -88,74 +179,456 @@ pub async fn run_with_dispatch<F, Fut>(
     dispatch: F,
 ) -> Result<TurnOutcome, String>
 where
-    F: FnOnce(Action) -> Fut,
+    F: FnMut(Action) -> Fut,
     Fut: Future<Output = ActionStatus>,
 {
-    let proactive_due = proactive_due && budget.proactive_cloud_calls_per_day > 0;
-    let Some((pending, focused, watched)) = inbox
-        .next_for_turn(proactive_due)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(TurnOutcome::Idle);
-    };
-    let decision = DefaultAttention::decide(
-        Candidate {
-            hint: pending.event.hint,
-            watched,
-            focused,
-        },
+    run_configured(
+        inbox,
+        driver,
+        budget,
+        (&Turn::default(), &Attention::default()),
+        day,
         proactive_due,
-    );
-    if decision == Decision::Wait {
-        return Ok(TurnOutcome::Idle);
+        dispatch,
+    )
+    .await
+}
+
+pub async fn run_configured<F, Fut>(
+    inbox: &Inbox,
+    driver: &impl ModelDriver,
+    budget: &Budget,
+    settings: (&Turn, &Attention),
+    day: &str,
+    proactive_due: bool,
+    dispatch: F,
+) -> Result<TurnOutcome, String>
+where
+    F: FnMut(Action) -> Fut,
+    Fut: Future<Output = ActionStatus>,
+{
+    run_with_catalog(
+        inbox,
+        driver,
+        budget,
+        settings,
+        (day, proactive_due),
+        &Catalog::default(),
+        dispatch,
+    )
+    .await
+}
+
+pub async fn run_with_catalog<F, Fut>(
+    inbox: &Inbox,
+    driver: &impl ModelDriver,
+    budget: &Budget,
+    settings: (&Turn, &Attention),
+    schedule: (&str, bool),
+    catalog_for: &impl CatalogProvider,
+    mut dispatch: F,
+) -> Result<TurnOutcome, String>
+where
+    F: FnMut(Action) -> Fut,
+    Fut: Future<Output = ActionStatus>,
+{
+    let (day, proactive_due) = schedule;
+    if drain_outbox(inbox, catalog_for, &mut dispatch).await? {
+        return Ok(TurnOutcome::ActionRecorded);
     }
-    if !inbox
-        .reserve_cloud_call(day, decision == Decision::Proactive, budget)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(TurnOutcome::BudgetExhausted);
-    }
-    let recent = inbox
+    let (pending, batch, proactive, mut exchanges, mut attempts) =
+        if let Some(active) = inbox.continuation().await.map_err(|e| e.to_string())? {
+            (
+                active.trigger,
+                active.batch,
+                active.proactive,
+                active.exchanges,
+                active.attempts,
+            )
+        } else {
+            let proactive_due = proactive_due && budget.proactive_cloud_calls_per_day > 0;
+            let Some((pending, batch, focused, watched)) = inbox
+                .next_for_turn(proactive_due, settings.1)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(TurnOutcome::Idle);
+            };
+            let decision = DefaultAttention::decide(
+                Candidate {
+                    hint: pending.event.hint,
+                    watched,
+                    focused,
+                },
+                proactive_due,
+            );
+            if decision == Decision::Wait {
+                return Ok(TurnOutcome::Idle);
+            }
+            (
+                pending,
+                batch,
+                decision == Decision::Proactive,
+                Vec::new(),
+                0,
+            )
+        };
+    let mut recent = inbox
         .recent_context(&pending)
         .await
         .map_err(|e| e.to_string())?;
-    let step = driver.step_with_context(&pending.event, &recent).await?;
-    let action = step
-        .reply
-        .filter(|text| !text.trim().is_empty() && text.len() <= 16384)
-        .map(|text| Action {
-            action_id: pending.seq,
-            client_id: pending.client_id,
-            account: pending.event.account,
-            conversation: pending.event.conversation,
-            text,
-        });
-    let watch = step.watch.filter(|watch| {
-        !watch.actor.trim().is_empty()
-            && watch.actor.len() <= 256
-            && (1..=86400).contains(&watch.seconds)
-    });
-    inbox
-        .finish_turn(
-            pending.seq,
-            step.input_tokens,
-            step.output_tokens,
-            action.as_ref(),
-            decision == Decision::Direct,
-            watch.as_ref(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(action) = action {
-        let id = action.action_id;
-        let result = dispatch(action).await;
+    let unread: Vec<_> = batch.iter().map(|entry| entry.event.clone()).collect();
+    let origin = Scope {
+        client_id: pending.client_id.clone(),
+        account: pending.event.account.clone(),
+        conversation: pending.event.conversation.clone(),
+    };
+    recent.extend(
+        catalog_for
+            .extend_context(&origin)
+            .into_iter()
+            .filter(|item| item.content.to_string().len() <= 2048)
+            .take(4),
+    );
+    let context = TurnContext {
+        trigger: &pending.event,
+        unread: &unread,
+        history: &recent,
+    };
+    let catalog = catalog_for.for_scope(&origin).await?;
+    let mut selection = resume_selection(&catalog, exchanges.last());
+    let mut remaining = settings
+        .0
+        .max_tool_calls
+        .saturating_sub(exchanges.iter().map(|step| step.calls.len()).sum::<usize>());
+    let mut sent = false;
+
+    while attempts < settings.0.max_model_calls && remaining > 0 {
+        let step_no = exchanges.len();
+        if !inbox
+            .reserve_cloud_call(day, proactive, budget)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if step_no == 0 {
+                return Ok(TurnOutcome::BudgetExhausted);
+            }
+            break;
+        }
+        attempts += 1;
+        if step_no > 0 {
+            inbox
+                .count_continuation_attempt(pending.seq)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let offered = offer_tools(
+            &selection,
+            settings.0.max_visible_tools,
+            !catalog.tools.is_empty() && (settings.0.max_visible_tools > 1 || exchanges.is_empty()),
+        );
+        let response = driver
+            .complete(&ModelRequest {
+                context: &context,
+                tools: &offered,
+                exchanges: &exchanges,
+                platforms: &catalog.platforms,
+                activity: &catalog.activity,
+            })
+            .await;
+        let step = match response {
+            Ok(step) => step,
+            Err(error) => {
+                if step_no == 0 {
+                    inbox
+                        .finish_turn(
+                            &pending,
+                            &batch,
+                            &ModelStep::default(),
+                            &[],
+                            StepCommit {
+                                step_no: step_no as i64,
+                                proactive,
+                                keep_focus: false,
+                                continue_turn: false,
+                                provider_failed: true,
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                return Err(error);
+            }
+        };
+        let mut ids = HashMap::new();
+        for call in &step.calls {
+            *ids.entry(call.id.as_deref()).or_insert(0) += 1;
+        }
+        let mut next_selection = Vec::new();
+        let decisions: Vec<_> = step
+            .calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let effect = if step.incomplete {
+                    Effect::Skip("incomplete")
+                } else if !call.id.as_deref().is_some_and(|id| !id.is_empty())
+                    || ids[&call.id.as_deref()] != 1
+                {
+                    Effect::Skip("invalid_call_id")
+                } else if index >= remaining {
+                    Effect::Skip("tool_limit")
+                } else if !offered.iter().any(|tool| tool.name == call.name) {
+                    Effect::Skip("tool_not_offered")
+                } else if call.name == "tools_find" {
+                    find_tools(
+                        call,
+                        &catalog,
+                        settings.0.max_visible_tools,
+                        &mut next_selection,
+                    )
+                } else if let Some(tool) =
+                    selection.iter().find(|tool| tool.model_name == call.name)
+                {
+                    call.arguments
+                        .as_ref()
+                        .filter(|args| {
+                            args.to_string().len() <= 16 * 1024
+                                && matches_schema(args, &tool.spec.input_schema)
+                        })
+                        .map_or(Effect::Skip("invalid_arguments"), |args| {
+                            Effect::External(Box::new((tool.clone(), args.clone())))
+                        })
+                } else {
+                    builtin_effect(call)
+                };
+                ToolDecision {
+                    request: call,
+                    effect,
+                }
+            })
+            .collect();
+        remaining = remaining.saturating_sub(decisions.len());
+        let accepted_count = decisions
+            .iter()
+            .filter(|decision| !matches!(decision.effect, Effect::Skip(_)))
+            .count();
+        let has_actions = decisions
+            .iter()
+            .any(|decision| matches!(decision.effect, Effect::Send(_) | Effect::External(_)));
+        let needs_result = decisions
+            .iter()
+            .any(|decision| matches!(decision.effect, Effect::Found(_) | Effect::External(_)));
+        tracing::info!(
+            event = "model.completed",
+            turn_id = pending.seq,
+            step_no,
+            batch_size = batch.len(),
+            requested_count = step.calls.len(),
+            accepted_count,
+            has_actions,
+            incomplete = step.incomplete
+        );
+        let continue_turn = needs_result
+            && remaining > 0
+            && attempts < settings.0.max_model_calls
+            && !step.incomplete
+            && ids
+                .iter()
+                .all(|(id, count)| id.is_some_and(|id| !id.is_empty()) && *count == 1);
         inbox
-            .record_action(id, result)
+            .finish_turn(
+                &pending,
+                &batch,
+                &step,
+                &decisions,
+                StepCommit {
+                    step_no: step_no as i64,
+                    proactive,
+                    keep_focus: !proactive,
+                    continue_turn,
+                    provider_failed: false,
+                },
+            )
             .await
             .map_err(|e| e.to_string())?;
-        return Ok(TurnOutcome::ActionRecorded);
+        sent |= drain_outbox(inbox, catalog_for, &mut dispatch).await?;
+        if !continue_turn {
+            break;
+        }
+        let results = inbox
+            .tool_results(pending.seq, step_no as i64)
+            .await
+            .map_err(|e| e.to_string())?;
+        exchanges.push(ToolExchange {
+            calls: step.calls,
+            results,
+        });
+        if !next_selection.is_empty() {
+            selection = next_selection;
+        } else {
+            selection.clear();
+        }
     }
-    Ok(TurnOutcome::Silent)
+    if !exchanges.is_empty() {
+        inbox
+            .abandon_continuation(pending.seq)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let outcome = if sent {
+        TurnOutcome::ActionRecorded
+    } else {
+        TurnOutcome::Silent
+    };
+    tracing::info!(event = "turn.completed", turn_id = pending.seq, outcome = ?outcome,
+        batch_size = batch.len());
+    catalog_for.finished(&origin, pending.seq, &outcome);
+    Ok(outcome)
+}
+
+fn resume_selection(catalog: &Catalog, exchange: Option<&ToolExchange>) -> Vec<CatalogTool> {
+    let Some(exchange) = exchange else {
+        return Vec::new();
+    };
+    let mut selected = Vec::new();
+    for (call, result) in exchange.calls.iter().zip(&exchange.results) {
+        if call.name != "tools_find" {
+            continue;
+        }
+        for item in result["data"].as_array().into_iter().flatten() {
+            if let Some(tool) = catalog
+                .tools
+                .iter()
+                .find(|tool| item["tool"] == tool.model_name)
+                && !selected
+                    .iter()
+                    .any(|existing: &CatalogTool| existing.model_name == tool.model_name)
+            {
+                selected.push(tool.clone());
+            }
+        }
+    }
+    selected
+}
+
+fn find_tools(
+    call: &RequestedCall,
+    catalog: &Catalog,
+    limit: usize,
+    selected: &mut Vec<CatalogTool>,
+) -> Effect {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Search {
+        platform: Option<String>,
+        category: Option<String>,
+        account: Option<String>,
+        conversation: Option<String>,
+        query: Option<String>,
+    }
+    let Some(search) = call
+        .arguments
+        .clone()
+        .and_then(|args| serde_json::from_value::<Search>(args).ok())
+    else {
+        return Effect::Skip("invalid_arguments");
+    };
+    if [
+        &search.platform,
+        &search.category,
+        &search.query,
+        &search.account,
+        &search.conversation,
+    ]
+    .iter()
+    .any(|field| field.as_ref().is_some_and(|value| value.len() > 256))
+    {
+        return Effect::Skip("invalid_arguments");
+    }
+    let max_candidates = if limit == 1 { 1 } else { limit - 1 };
+    let mut matches = Vec::new();
+    for tool in catalog.find(
+        search.platform.as_deref(),
+        search.category.as_deref(),
+        search.account.as_deref(),
+        search.conversation.as_deref(),
+        search.query.as_deref().unwrap_or(""),
+    ) {
+        if !selected
+            .iter()
+            .any(|existing| existing.model_name == tool.model_name)
+        {
+            if selected.len() >= max_candidates {
+                continue;
+            }
+            selected.push(tool.clone());
+        }
+        matches.push(json!({"tool":tool.model_name,"platform":tool.platform,"capability":tool.spec.id,
+            "target":{"account":tool.target.account,"conversation":tool.target.conversation},"category":tool.spec.category,"description":tool.spec.description,"usage":tool.spec.usage}));
+    }
+    Effect::Found(json!(matches))
+}
+
+fn builtin_effect(call: &RequestedCall) -> Effect {
+    let Some(args) = &call.arguments else {
+        return Effect::Skip("invalid_arguments");
+    };
+    match call.name.as_str() {
+        "message_send" => args
+            .as_object()
+            .filter(|args| args.len() == 1)
+            .and_then(|args| args.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty() && text.len() <= 16384)
+            .map_or(Effect::Skip("invalid_arguments"), |text| {
+                Effect::Send(text.to_owned())
+            }),
+        "attention_watch" => serde_json::from_value::<Watch>(args.clone())
+            .ok()
+            .filter(|watch| {
+                !watch.actor.trim().is_empty()
+                    && watch.actor.len() <= 256
+                    && (1..=86400).contains(&watch.seconds)
+                    && watch
+                        .event_kind
+                        .as_ref()
+                        .is_none_or(|kind| !kind.trim().is_empty() && kind.len() <= 128)
+            })
+            .map_or(Effect::Skip("invalid_arguments"), Effect::Watch),
+        _ => Effect::Skip("unknown_tool"),
+    }
+}
+
+async fn drain_outbox<F, Fut>(
+    inbox: &Inbox,
+    runtime: &impl CatalogProvider,
+    dispatch: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(Action) -> Fut,
+    Fut: Future<Output = ActionStatus>,
+{
+    let mut sent = false;
+    while let Some((turn_id, step_no, ordinal, action)) =
+        inbox.claim_action().await.map_err(|e| e.to_string())?
+    {
+        let action_id = action.action_id;
+        let result = dispatch(action).await;
+        inbox
+            .record_action(action_id, &result)
+            .await
+            .map_err(|e| e.to_string())?;
+        runtime.after_tool(action_id, &result);
+        tracing::info!(
+            event = "tool.completed",
+            turn_id,
+            step_no,
+            ordinal,
+            action_id,
+            status = result.as_str()
+        );
+        sent = true;
+    }
+    Ok(sent)
 }

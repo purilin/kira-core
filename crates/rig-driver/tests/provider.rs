@@ -36,11 +36,84 @@ async fn rig_reads_event_and_reports_provider_usage() {
             actor: "person".into(),
             hint: Default::default(),
             content: json!({"text":"hello"}),
+            conversation_options: Default::default(),
         })
         .await
         .unwrap();
     assert_eq!(result.text, "read");
+    assert!(result.calls.is_empty());
     assert_eq!(result.input_tokens, Some(12));
     assert_eq!(result.output_tokens, Some(2));
+    server.abort();
+}
+
+#[tokio::test]
+async fn keeps_all_calls_in_provider_order_and_marks_truncation() {
+    use axum::extract::State;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    async fn complete(State(requests): State<Arc<AtomicUsize>>) -> Json<Value> {
+        let step = requests.fetch_add(1, Ordering::SeqCst);
+        let calls = [
+            ("a", "message_send", json!({"text":"a"})),
+            ("b", "attention_watch", json!({"actor":"me","seconds":5})),
+            ("c", "message_send", json!({"text":"c"})),
+        ]
+        .into_iter()
+        .map(|(id, name, args)| {
+            json!({
+                "id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+            })
+        })
+        .collect::<Vec<_>>();
+        Json(
+            json!({"id":"response","object":"chat.completion","created":1,"model":"mock-model",
+            "choices":[{"index":0,"finish_reason": if step == 0 { "tool_calls" } else { "length" },
+                "message":{"role":"assistant","tool_calls":calls}}]}),
+        )
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(complete))
+        .with_state(requests.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = rig_core::providers::openai::OpenAIConfig::new("test-key")
+        .with_base_url(format!("http://{address}/v1"));
+    let driver = RigDriver::new(provider.client().chat("mock-model").erase());
+    let event = Event {
+        account: "account".into(),
+        conversation: "room".into(),
+        external_event_id: "1".into(),
+        kind: "message".into(),
+        actor: "me".into(),
+        hint: Default::default(),
+        content: json!({"text":"test"}),
+        conversation_options: Default::default(),
+    };
+    let step = driver.step(&event).await.unwrap();
+    assert!(!step.incomplete);
+    assert_eq!(
+        step.calls
+            .iter()
+            .map(|call| (call.id.as_deref(), call.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("a"), "message_send"),
+            (Some("b"), "attention_watch"),
+            (Some("c"), "message_send")
+        ]
+    );
+    assert_eq!(
+        step.calls[1].arguments,
+        Some(json!({"actor":"me","seconds":5}))
+    );
+    assert!(driver.step(&event).await.unwrap().incomplete);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
     server.abort();
 }

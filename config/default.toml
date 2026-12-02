@@ -1,9 +1,62 @@
+# chatd 用户配置。运行 chatd config path 查看配置、数据库和日志路径。
 config_version = 1
 
 [model]
+# 兼容 OpenAI Chat Completions 的供应商。密钥从 OPENAI_API_KEY 读取。
 provider = "openai"
+# 留空时只收件，填写后启用模型。模型设置从下一轮生效。
 name = ""
+# base_url = "https://api.deepseek.com"
+
+[persona]
+# 可编辑的核心人格，下一轮生效。
+system_prompt = """
+你叫 Kira，说话自然、直接，有自己的好奇心。
+先听清大家在聊什么。对方还在补充时可以等等；
+有人已经答好了，你也可以只听。
+记得自己说过的话。和熟人可以随意些，和刚认识的人先留点分寸。
+需要替人办事时，先看结果，再告诉对方办成了什么。
+"""
+
+[server]
+# WebSocket 服务监听地址。需要重启。
+listen = "127.0.0.1:4710"
 
 [budget]
+# 以 UTC 日计数，每个模型请求占 1 次。后台额度包含在总额内，0 表示关闭。
 total_cloud_calls_per_day = 20
 proactive_cloud_calls_per_day = 0
+
+[attention]
+# 后台查看间隔，单位为秒，下一轮生效。
+policy = "attention-default"
+background_check_interval_secs = 300
+# 合批等待以毫秒计，从末条消息开始计静默，从首条开始计算等待上限。
+direct_quiet_ms = 1500
+group_quiet_ms = 3000
+max_batch_wait_ms = 6000
+# 如果旧客户端将普通聊天都标为 wake，可改为 "conversational"。
+legacy_message_delivery = "as_hint"
+
+[turn]
+# 每轮上限，下一轮生效。
+max_model_calls = 4
+max_tool_calls = 8
+max_visible_tools = 6
+
+[storage]
+# 留空使用标准数据目录。相对路径以配置文件所在目录为基准，需要重启。
+# path = "core.sqlite3"
+
+[logging]
+# 默认为元数据日志，level 可在线更新。
+level = "info"
+content = "metadata"
+# 文件数和日志目录需要重启。
+keep_daily_files = 7
+# directory = "logs"
+
+[plugins]
+# 已编译的原生插件可在这里配置，需要重启。
+# [plugins.text]
+# enabled = true

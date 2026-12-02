@@ -1,0 +1,231 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scope {
+    pub client_id: String,
+    pub account: String,
+    pub conversation: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectKind {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub id: String,
+    pub category: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub output_schema: Value,
+    pub effect: EffectKind,
+    #[serde(default)]
+    pub usage: String,
+}
+
+impl ToolSpec {
+    pub fn is_valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 64
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !self.category.is_empty()
+            && self.category.len() <= 64
+            && !self.description.is_empty()
+            && self.description.len() <= 512
+            && self.usage.len() <= 1024
+            && self.input_schema["type"] == "object"
+            && valid_schema(&self.input_schema, 0)
+            && valid_schema(&self.output_schema, 0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CatalogTool {
+    pub model_name: String,
+    pub platform: String,
+    pub target: Scope,
+    pub spec: ToolSpec,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PlatformActivity {
+    pub platform: String,
+    pub account: String,
+    pub conversation: String,
+    pub unread: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct Catalog {
+    pub platforms: Vec<String>,
+    pub activity: Vec<PlatformActivity>,
+    pub tools: Vec<CatalogTool>,
+}
+
+impl Catalog {
+    pub fn find(
+        &self,
+        platform: Option<&str>,
+        category: Option<&str>,
+        account: Option<&str>,
+        conversation: Option<&str>,
+        query: &str,
+    ) -> impl Iterator<Item = &CatalogTool> {
+        let query = query.to_lowercase();
+        self.tools.iter().filter(move |tool| {
+            platform.is_none_or(|value| tool.platform == value)
+                && category.is_none_or(|value| tool.spec.category == value)
+                && account.is_none_or(|value| tool.target.account == value)
+                && conversation.is_none_or(|value| tool.target.conversation == value)
+                && (query.is_empty()
+                    || [&tool.spec.id, &tool.spec.description, &tool.spec.usage]
+                        .iter()
+                        .any(|value| value.to_lowercase().contains(&query)))
+        })
+    }
+}
+
+// These are the JSON Schema keywords supported by the v1 capability manifest.
+fn valid_schema(schema: &Value, depth: usize) -> bool {
+    let Some(schema) = schema.as_object() else {
+        return false;
+    };
+    if depth > 8
+        || schema.len() > 16
+        || !schema.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type"
+                    | "properties"
+                    | "required"
+                    | "items"
+                    | "additionalProperties"
+                    | "description"
+                    | "enum"
+                    | "minimum"
+                    | "maximum"
+                    | "minLength"
+                    | "maxLength"
+            )
+        })
+    {
+        return false;
+    }
+    if !matches!(
+        schema.get("type").and_then(Value::as_str),
+        Some("object" | "array" | "string" | "number" | "integer" | "boolean" | "null")
+    ) {
+        return false;
+    }
+    schema.iter().all(|(key, value)| match key.as_str() {
+        "properties" => value.as_object().is_some_and(|fields| {
+            fields.len() <= 32
+                && fields
+                    .values()
+                    .all(|schema| valid_schema(schema, depth + 1))
+        }),
+        "items" => valid_schema(value, depth + 1),
+        "required" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string)),
+        "enum" => value.as_array().is_some_and(|items| !items.is_empty()),
+        "additionalProperties" => value.is_boolean(),
+        "minimum" | "maximum" => value.is_number(),
+        "minLength" | "maxLength" => value.as_u64().is_some(),
+        "description" => value.is_string(),
+        "type" => true,
+        _ => false,
+    })
+}
+
+pub fn matches_schema(value: &Value, schema: &Value) -> bool {
+    let type_matches = match schema["type"].as_str() {
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("string") => value.is_string(),
+        Some("number") => value.is_number(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("boolean") => value.is_boolean(),
+        Some("null") => value.is_null(),
+        _ => false,
+    };
+    type_matches
+        && schema["enum"]
+            .as_array()
+            .is_none_or(|items| items.contains(value))
+        && value.as_object().is_none_or(|fields| {
+            schema["required"].as_array().is_none_or(|required| {
+                required
+                    .iter()
+                    .all(|key| key.as_str().is_some_and(|key| fields.contains_key(key)))
+            }) && fields
+                .iter()
+                .all(|(key, value)| match schema["properties"].get(key) {
+                    Some(rule) => matches_schema(value, rule),
+                    None => schema["additionalProperties"] != false,
+                })
+        })
+        && value.as_array().is_none_or(|items| {
+            schema
+                .get("items")
+                .is_none_or(|rule| items.iter().all(|item| matches_schema(item, rule)))
+        })
+        && value.as_str().is_none_or(|text| {
+            let len = text.chars().count() as u64;
+            schema["minLength"].as_u64().is_none_or(|min| len >= min)
+                && schema["maxLength"].as_u64().is_none_or(|max| len <= max)
+        })
+        && value.as_f64().is_none_or(|number| {
+            schema["minimum"].as_f64().is_none_or(|min| number >= min)
+                && schema["maximum"].as_f64().is_none_or(|max| number <= max)
+        })
+}
+
+#[derive(Clone)]
+pub struct OfferedTool {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+}
+
+pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> Vec<OfferedTool> {
+    use serde_json::json;
+    let mut tools = Vec::new();
+    if discover && (limit != 1 || selection.is_empty()) {
+        tools.push(OfferedTool {
+            name: "tools_find".into(),
+            description: "Find authorized platform and plugin tools by platform, account, conversation, category and search term. The selected tools can be called on the next step.".into(),
+            schema: json!({"type":"object","properties":{"platform":{"type":"string"},
+                "category":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}),
+        });
+    }
+    tools.extend(selection.iter().map(|tool| OfferedTool {
+        name: tool.model_name.clone(),
+        description: format!(
+            "{} ({}) {}",
+            tool.spec.description, tool.platform, tool.spec.usage
+        ),
+        schema: tool.spec.input_schema.clone(),
+    }));
+    tools.push(OfferedTool {
+        name: "message_send".into(),
+        description: "Send one message to the originating conversation. Request it once per message in the intended order.".into(),
+        schema: json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
+    });
+    tools.push(OfferedTool {
+        name: "attention_watch".into(),
+        description: "Wait for the next event from this actor in this conversation, optionally matching event_kind.".into(),
+        schema: json!({"type":"object","properties":{"actor":{"type":"string"},
+            "seconds":{"type":"integer","minimum":1,"maximum":86400},"event_kind":{"type":"string"}},
+            "required":["actor","seconds"],"additionalProperties":false}),
+    });
+    tools.truncate(limit);
+    tools
+}

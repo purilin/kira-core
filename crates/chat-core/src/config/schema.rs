@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
+pub const DEFAULT_PERSONA: &str = include_str!("../../../../config/persona.txt");
 pub const TEMPLATE: &str = include_str!("../../../../config/default.toml");
 
 #[derive(Debug, Clone, Deserialize)]
@@ -8,6 +9,7 @@ pub const TEMPLATE: &str = include_str!("../../../../config/default.toml");
 pub struct Config {
     pub config_version: u32,
     pub model: Model,
+    pub persona: Persona,
     pub budget: Budget,
     pub server: Server,
     pub logging: Logging,
@@ -22,6 +24,7 @@ impl Default for Config {
         Self {
             config_version: 1,
             model: Model::default(),
+            persona: Persona::default(),
             budget: Budget::default(),
             server: Server::default(),
             logging: Logging::default(),
@@ -29,6 +32,20 @@ impl Default for Config {
             attention: Attention::default(),
             turn: Turn::default(),
             plugins: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Persona {
+    pub system_prompt: String,
+}
+
+impl Default for Persona {
+    fn default() -> Self {
+        Self {
+            system_prompt: DEFAULT_PERSONA.to_owned(),
         }
     }
 }
@@ -112,6 +129,10 @@ pub struct Storage {
 pub struct Attention {
     pub policy: String,
     pub background_check_interval_secs: u64,
+    pub direct_quiet_ms: u32,
+    pub group_quiet_ms: u32,
+    pub max_batch_wait_ms: u32,
+    pub legacy_message_delivery: LegacyDelivery,
 }
 
 impl Default for Attention {
@@ -119,8 +140,19 @@ impl Default for Attention {
         Self {
             policy: "attention-default".into(),
             background_check_interval_secs: 300,
+            direct_quiet_ms: 1500,
+            group_quiet_ms: 3000,
+            max_batch_wait_ms: 6000,
+            legacy_message_delivery: LegacyDelivery::AsHint,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyDelivery {
+    AsHint,
+    Conversational,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,12 +204,26 @@ impl Config {
         if config.logging.keep_daily_files == 0 {
             return Err("logging.keep_daily_files: expected a positive file count".into());
         }
-        if config.model.provider.trim().is_empty() {
-            return Err("model.provider: expected a provider name".into());
+        if config.persona.system_prompt.trim().is_empty() {
+            return Err("persona.system_prompt: expected a nonempty prompt".into());
+        }
+        if config.model.provider != "openai" {
+            return Err("model.provider: expected openai".into());
+        }
+        if config.attention.policy != "attention-default" {
+            return Err("attention.policy: expected attention-default".into());
         }
         if config.attention.background_check_interval_secs == 0 {
             return Err(
                 "attention.background_check_interval_secs: expected a positive interval".into(),
+            );
+        }
+        if config.attention.max_batch_wait_ms == 0
+            || config.attention.direct_quiet_ms > config.attention.max_batch_wait_ms
+            || config.attention.group_quiet_ms > config.attention.max_batch_wait_ms
+        {
+            return Err(
+                "attention: quiet windows must be within a positive max_batch_wait_ms".into(),
             );
         }
         if config.turn.max_model_calls == 0

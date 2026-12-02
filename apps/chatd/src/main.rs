@@ -1,6 +1,7 @@
 mod gateway;
 mod logging;
 mod paths;
+mod plugins;
 mod worker;
 
 use chat_core::config::{Config, TEMPLATE};
@@ -66,6 +67,7 @@ async fn run() -> AppResult<()> {
             initialize(&paths.config)?;
             println!("{}", paths.config.display());
         }
+        ["config", "example"] => print!("{TEMPLATE}"),
         ["config", "check"] => {
             parse(&paths.config, &read(&paths.config)?)?;
             println!("configuration is valid");
@@ -81,6 +83,39 @@ async fn run() -> AppResult<()> {
             inbox.issue(&id, label, &gateway::digest(&token)).await?;
             println!("{token}");
         }
+        [
+            "clients",
+            operation @ ("grant" | "ungrant"),
+            from,
+            from_account,
+            from_room,
+            to,
+            to_account,
+            to_room,
+            tool,
+        ] => {
+            use chat_core::catalog::Scope;
+            let inbox = open_inbox(&mut paths).await?;
+            let origin = Scope {
+                client_id: inbox
+                    .client_id(from)
+                    .await?
+                    .ok_or("unknown source client label")?,
+                account: (*from_account).into(),
+                conversation: (*from_room).into(),
+            };
+            let target = Scope {
+                client_id: inbox
+                    .client_id(to)
+                    .await?
+                    .ok_or("unknown target client label")?,
+                account: (*to_account).into(),
+                conversation: (*to_room).into(),
+            };
+            inbox
+                .set_tool_grant(&origin, &target, tool, *operation == "grant")
+                .await?;
+        }
         ["clients", "revoke", label] => {
             let inbox = open_inbox(&mut paths).await?;
             if !inbox.revoke(label).await? {
@@ -89,7 +124,7 @@ async fn run() -> AppResult<()> {
         }
         [] | ["serve"] => serve(paths).await?,
         ["--help"] | ["-h"] => println!(
-            "usage: chatd [--config PATH] [serve | config path | config init | config check | clients issue LABEL | clients revoke LABEL]"
+            "usage: chatd [--config PATH] [serve | config path | config init | config example | config check | clients issue LABEL | clients revoke LABEL | clients grant|ungrant FROM ACCOUNT ROOM TO ACCOUNT ROOM TOOL]"
         ),
         _ => return Err("unknown command; use chatd --help".into()),
     }
@@ -118,12 +153,13 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     let mut config = parse(&paths.config, &last_seen)?;
     paths.apply_config(&config);
     let inbox = connect_inbox(&paths).await?;
+    inbox.recover_actions().await?;
     let logging = logging::Logging::start(&paths.logs, &config.logging)?;
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     println!("listening={}", listener.local_addr()?);
     tracing::info!(event = "host.started", "chatd started");
     let (updates, settings) = tokio::sync::watch::channel(config.clone());
-    let gateway = gateway::Gateway::new(inbox.clone());
+    let gateway = gateway::Gateway::new(inbox.clone(), plugins::registry(&config)?);
     let worker = worker::run(inbox, gateway.clone(), settings);
     tokio::pin!(worker);
     let server = async move {
@@ -169,7 +205,8 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
 }
 
 fn requires_restart(old: &Config, new: &Config) -> bool {
-    old.server.listen != new.server.listen
+    old.plugins != new.plugins
+        || old.server.listen != new.server.listen
         || old.storage.path != new.storage.path
         || old.logging.directory != new.logging.directory
         || old.logging.keep_daily_files != new.logging.keep_daily_files

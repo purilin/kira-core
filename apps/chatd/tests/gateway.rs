@@ -65,20 +65,32 @@ fn authenticated_websocket_acknowledges_persisted_events() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_model_tool_call_sends_action_to_origin() {
+async fn one_completion_dispatches_three_sends() {
     use axum::{Json, Router, routing::post};
     use serde_json::{Value, json};
     use tungstenite::{Message, client::IntoClientRequest};
 
     async fn complete(Json(request): Json<Value>) -> Json<Value> {
         assert_eq!(request["tools"][0]["function"]["name"], "message_send");
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("专用测试人格"));
+        if messages.contains("which was second") {
+            for part in 1..=3 {
+                assert!(messages.contains(&format!("part-{part}")));
+            }
+            return Json(json!({
+                "id":"follow-up", "object":"chat.completion","created":1,"model":"mock-model",
+                "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
+                    "tool_calls":[{"id":"follow-up","type":"function","function":{"name":"message_send","arguments":json!({"text":"part-2 was second"}).to_string()}}]}}]
+            }));
+        }
         Json(json!({
             "id":"turn-1", "object":"chat.completion", "created":1, "model":"mock-model",
             "choices":[{"index":0,"finish_reason":"tool_calls","message":{
                 "role":"assistant",
-                "tool_calls":[{"id":"call-1","type":"function","function":{
-                    "name":"message_send","arguments":"{\"text\":\"confirmed\"}"
-                }}]
+                "tool_calls": (1..=3).map(|part| json!({"id":format!("call-{part}"),"type":"function","function":{
+                    "name":"message_send","arguments":json!({"text":format!("part-{part}")}).to_string()
+                }})).collect::<Vec<_>>()
             }}],
             "usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}
         }))
@@ -97,7 +109,7 @@ async fn explicit_model_tool_call_sends_action_to_origin() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, format!(
-        "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n"
+        "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n[persona]\nsystem_prompt='专用测试人格'\n"
     )).unwrap();
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_chatd"));
@@ -160,17 +172,253 @@ async fn explicit_model_tool_call_sends_action_to_origin() {
             .unwrap()
             .contains("receipt")
     );
-    let action: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(action["type"], "action");
-    assert_eq!(action["tool"], "message.send");
-    assert_eq!(action["conversation"], "room");
-    assert_eq!(action["arguments"]["text"], "confirmed");
-    socket
-        .send(Message::Text(
-            json!({"type":"result","action_id": action["action_id"], "ok":true})
-                .to_string()
-                .into(),
-        ))
-        .unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for part in 1..=3 {
+        let action: Value =
+            serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(action["type"], "action");
+        assert_eq!(action["tool"], "message.send");
+        assert_eq!(action["conversation"], "room");
+        assert_eq!(action["arguments"]["text"], format!("part-{part}"));
+        assert!(ids.insert(action["action_id"].as_i64().unwrap()));
+        socket
+            .send(Message::Text(
+                json!({"type":"result","action_id": action["action_id"], "ok":true})
+                    .to_string()
+                    .into(),
+            ))
+            .unwrap();
+    }
+    socket.send(Message::Text(r#"{"type":"event","account":"a","conversation":"room","external_event_id":"2","kind":"message","actor":"test","hint":"wake","content":{"text":"which was second"}}"#.into())).unwrap();
+    assert!(
+        socket
+            .read()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("receipt")
+    );
+    let answer: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(answer["arguments"]["text"], "part-2 was second");
     provider_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
+    use axum::{Json, Router, extract::State, routing::post};
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tungstenite::{Message, client::IntoClientRequest};
+
+    async fn complete(
+        State(step): State<Arc<AtomicUsize>>,
+        Json(request): Json<Value>,
+    ) -> Json<Value> {
+        let call = |id: &str, name: &str, args: Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
+        let messages = request["messages"].as_array().unwrap();
+        let tools = request["tools"].as_array().unwrap();
+        assert!(tools.len() <= 6);
+        let calls = match step.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert!(
+                    messages
+                        .iter()
+                        .any(|message| message.to_string().contains("target-platform"))
+                );
+                let prompt: Value = serde_json::from_str(
+                    messages
+                        .iter()
+                        .find(|message| message["role"] == "user")
+                        .unwrap()["content"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(prompt["platform_activity"][0]["unread"], 1);
+                assert!(!prompt.to_string().contains("private platform fixture"));
+                assert!(
+                    !tools
+                        .iter()
+                        .any(|tool| tool.to_string().contains("Read the poll"))
+                );
+                vec![
+                    call(
+                        "find-poll",
+                        "tools_find",
+                        json!({"platform":"target-platform","category":"poll"}),
+                    ),
+                    call("find-local", "tools_find", json!({"category":"text"})),
+                ]
+            }
+            1 => {
+                let name = |description: &str| {
+                    tools
+                        .iter()
+                        .find(|tool| {
+                            tool["function"]["description"]
+                                .as_str()
+                                .unwrap()
+                                .contains(description)
+                        })
+                        .unwrap()["function"]["name"]
+                        .as_str()
+                        .unwrap()
+                };
+                vec![
+                    call("lookup", name("Read the poll"), json!({"id":"p1"})),
+                    call("size", name("Unicode"), json!({"text":"会话"})),
+                ]
+            }
+            2 => {
+                let result = |id: &str| {
+                    let message = messages
+                        .iter()
+                        .find(|message| message["tool_call_id"] == id)
+                        .unwrap();
+                    serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
+                };
+                assert_eq!(
+                    result("lookup"),
+                    json!({"status":"succeeded","data":{"winner":"Friday"}})
+                );
+                assert_eq!(
+                    result("size"),
+                    json!({"status":"succeeded","data":{"length":2}})
+                );
+                vec![call("say", "message_send", json!({"text":"Friday (2)"}))]
+            }
+            _ => panic!("unexpected extra model request"),
+        };
+        Json(json!({
+            "id":"completion", "object":"chat.completion","created":1,"model":"mock-model",
+            "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}}]
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(complete))
+        .with_state(count.clone());
+    let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, format!(
+        "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{address}/v1'\n[plugins.text]\nenabled=true\n"
+    )).unwrap();
+    let chatd = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_chatd"));
+        command
+            .arg("--config")
+            .arg(&path)
+            .env("OPENAI_API_KEY", "fake-key");
+        command
+    };
+    let issue = |name: &str| {
+        let output = chatd().args(["clients", "issue", name]).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let origin = issue("origin");
+    let target = issue("target-platform");
+    let grant = chatd()
+        .args([
+            "clients",
+            "grant",
+            "origin",
+            "a",
+            "room",
+            "target-platform",
+            "b",
+            "poll-room",
+            "poll.get",
+        ])
+        .output()
+        .unwrap();
+    assert!(grant.status.success(), "{:?}", grant);
+    let mut server = Server(chatd().arg("serve").stdout(Stdio::piped()).spawn().unwrap());
+    let mut stdout = BufReader::new(server.0.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let url = format!(
+        "ws://{}/v1/connect",
+        line.trim().strip_prefix("listening=").unwrap()
+    );
+    let connect = |token: &str, hello: Value| {
+        let mut request = url.clone().into_client_request().unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", token.trim()).parse().unwrap(),
+        );
+        let (mut socket, _) = tungstenite::connect(request).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+                .unwrap();
+        }
+        socket
+            .send(Message::Text(hello.to_string().into()))
+            .unwrap();
+        assert!(
+            socket
+                .read()
+                .unwrap()
+                .to_text()
+                .unwrap()
+                .contains("hello_ack")
+        );
+        socket
+    };
+    let mut a = connect(
+        &origin,
+        json!({"type":"hello","version":1,"accounts":["a"],"tools":["message.send"]}),
+    );
+    let mut b = connect(
+        &target,
+        json!({"type":"hello","version":1,"accounts":["b"],
+        "capabilities":[{
+            "id":"poll.get","category":"poll","description":"Read the poll result","effect":"read",
+            "input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+            "output_schema":{"type":"object","properties":{"winner":{"type":"string"}},"required":["winner"]}
+        }]}),
+    );
+    b.send(Message::Text(json!({"type":"event","account":"b","conversation":"poll-room","external_event_id":"1",
+        "kind":"message","actor":"participant","hint":"background","content":{"text":"private platform fixture"}}).to_string().into())).unwrap();
+    assert!(b.read().unwrap().to_text().unwrap().contains("receipt"));
+    a.send(Message::Text(json!({"type":"event","account":"a","conversation":"room","external_event_id":"1",
+        "kind":"message","actor":"test","hint":"wake","content":{"text":"Check the other poll and the text length"}}).to_string().into())).unwrap();
+    assert!(a.read().unwrap().to_text().unwrap().contains("receipt"));
+    let lookup: Value = serde_json::from_str(b.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(lookup["tool"], "poll.get");
+    assert_eq!(lookup["conversation"], "poll-room");
+    assert_eq!(lookup["arguments"]["id"], "p1");
+    a.send(Message::Text(
+        json!({"type":"result","action_id":lookup["action_id"],"ok":true,
+        "data":{"winner":"wrong client"}})
+        .to_string()
+        .into(),
+    ))
+    .unwrap();
+    b.send(Message::Text(
+        json!({"type":"result","action_id":lookup["action_id"],"ok":true,
+        "data":{"winner":"Friday"}})
+        .to_string()
+        .into(),
+    ))
+    .unwrap();
+    let send: Value = serde_json::from_str(a.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(send["tool"], "message.send");
+    assert_eq!(send["arguments"]["text"], "Friday (2)");
+    a.send(Message::Text(
+        json!({"type":"result","action_id":send["action_id"],"ok":true})
+            .to_string()
+            .into(),
+    ))
+    .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    provider.abort();
 }

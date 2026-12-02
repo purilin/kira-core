@@ -77,10 +77,9 @@ async fn runner_prioritizes_explicit_wake_and_finishes_without_sending() {
             assert_eq!(request.hint, Hint::Wake);
             Ok(ModelStep {
                 text: "silent".into(),
-                reply: None,
-                watch: None,
                 input_tokens: Some(3),
                 output_tokens: Some(1),
+                ..Default::default()
             })
         }
     }
@@ -99,6 +98,7 @@ async fn runner_prioritizes_explicit_wake_and_finishes_without_sending() {
                     kind: "message".into(),
                     actor: "speaker".into(),
                     content: serde_json::json!({"text":"hello"}),
+                    conversation_options: Default::default(),
                     hint,
                 },
             )
@@ -130,7 +130,11 @@ async fn explicit_reply_is_routed_to_the_event_origin() {
     impl ModelDriver for Script {
         async fn step(&self, _: &Event) -> Result<ModelStep, String> {
             Ok(ModelStep {
-                reply: Some("confirmed".into()),
+                calls: vec![chat_core::turn::RequestedCall {
+                    id: Some("test-send".into()),
+                    name: "message_send".into(),
+                    arguments: Some(serde_json::json!({"text":"confirmed"})),
+                }],
                 ..Default::default()
             })
         }
@@ -146,6 +150,7 @@ async fn explicit_reply_is_routed_to_the_event_origin() {
         kind: "message".into(),
         actor: "speaker".into(),
         content: serde_json::json!({}),
+        conversation_options: Default::default(),
         hint: Hint::Wake,
     };
     inbox.publish("origin", &event).await.unwrap();
@@ -202,6 +207,7 @@ async fn a_focused_room_reads_followups_before_other_background_rooms() {
                     actor: "person".into(),
                     hint,
                     content: serde_json::json!({}),
+                    conversation_options: Default::default(),
                 },
             )
             .await
@@ -224,17 +230,24 @@ async fn a_focused_room_reads_followups_before_other_background_rooms() {
 async fn watch_is_matched_after_restart_without_proactive_budget() {
     use chat_core::{
         inbox::Event,
-        turn::{ModelDriver, ModelStep, TurnOutcome, Watch, run_once},
+        turn::{ModelDriver, ModelStep, RequestedCall, TurnOutcome, run_once},
     };
     struct Script;
     impl ModelDriver for Script {
         async fn step(&self, event: &Event) -> Result<ModelStep, String> {
-            assert_ne!(event.actor, "unrelated");
+            if event.hint != Hint::Wake {
+                assert_eq!(event.kind, "attachment");
+                assert_eq!(event.actor, "person");
+            }
             Ok(ModelStep {
-                watch: (event.hint == Hint::Wake).then(|| Watch {
-                    actor: "person".into(),
-                    seconds: 300,
-                }),
+                calls: (event.hint == Hint::Wake)
+                    .then(|| RequestedCall {
+                        id: Some("watch".into()),
+                        name: "attention_watch".into(),
+                        arguments: Some(serde_json::json!({"actor":"person","seconds":300,"event_kind":"attachment"})),
+                    })
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             })
         }
@@ -250,6 +263,7 @@ async fn watch_is_matched_after_restart_without_proactive_budget() {
         actor: actor.into(),
         hint,
         content: serde_json::json!({}),
+        conversation_options: Default::default(),
     };
     inbox
         .publish("a", &event("1", "operator", Hint::Wake))
@@ -275,7 +289,118 @@ async fn watch_is_matched_after_restart_without_proactive_budget() {
         run_once(&inbox, &Script, &Budget::default(), "2026-12-02", false)
             .await
             .unwrap(),
+        TurnOutcome::Idle
+    );
+    let mut attachment = event("4", "person", Hint::Background);
+    attachment.kind = "attachment".into();
+    inbox.publish("a", &attachment).await.unwrap();
+    assert_eq!(
+        run_once(&inbox, &Script, &Budget::default(), "2026-12-02", false)
+            .await
+            .unwrap(),
         TurnOutcome::Silent
     );
-    assert_eq!(inbox.pending(10).await.unwrap()[0].event.actor, "unrelated");
+    let still_pending = inbox.pending(10).await.unwrap();
+    assert_eq!(still_pending.len(), 2);
+    assert_eq!(still_pending[0].event.actor, "unrelated");
+    assert_eq!(still_pending[1].event.external_event_id, "3");
+}
+
+#[tokio::test]
+async fn conversational_batch_reads_three_events_and_suppresses_retracted_reply() {
+    use chat_core::{
+        context::TurnContext,
+        inbox::{ConversationKind, Delivery, Event},
+        turn::{ActionStatus, ModelDriver, ModelStep, RequestedCall, run_with_dispatch},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Script<'a> {
+        inbox: &'a Inbox,
+        requests: AtomicUsize,
+    }
+
+    impl ModelDriver for Script<'_> {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            panic!("the driver needs the batch")
+        }
+
+        async fn step_with_context(&self, context: &TurnContext<'_>) -> Result<ModelStep, String> {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(context.unread.len(), 3);
+            let mut retraction = context.unread[2].clone();
+            retraction.kind = "message.retract".into();
+            retraction.external_event_id = "cancel".into();
+            retraction.conversation_options.relates_to = Some("3".into());
+            self.inbox.publish("platform", &retraction).await.unwrap();
+            Ok(ModelStep {
+                calls: vec![RequestedCall {
+                    id: Some("send".into()),
+                    name: "message_send".into(),
+                    arguments: Some(serde_json::json!({"text": "obsolete"})),
+                }],
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let inbox = Inbox::open(&path).await.unwrap();
+    let driver = Script {
+        inbox: &inbox,
+        requests: AtomicUsize::new(0),
+    };
+    for part in 1..=3 {
+        inbox
+            .publish(
+                "platform",
+                &Event {
+                    account: "account".into(),
+                    conversation: "room".into(),
+                    actor: "person".into(),
+                    external_event_id: part.to_string(),
+                    hint: Hint::Interactive,
+                    kind: "message".into(),
+                    content: serde_json::json!({"text": format!("part-{part}")}),
+                    conversation_options: chat_core::inbox::ConversationOptions {
+                        conversation_kind: Some(ConversationKind::Direct),
+                        delivery: Some(Delivery::Conversational),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let budget = Budget::default();
+    let run = || {
+        run_with_dispatch(&inbox, &driver, &budget, "2026-12-02", false, |_| async {
+            panic!("the retracted draft was dispatched");
+            #[allow(unreachable_code)]
+            ActionStatus::Rejected
+        })
+    };
+    // Use an owned budget in each future so it lives throughout the call.
+    assert_eq!(driver.requests.load(Ordering::Relaxed), 0);
+    run().await.unwrap();
+    assert_eq!(driver.requests.load(Ordering::Relaxed), 0);
+    let db = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE events SET received_ms = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    run().await.unwrap();
+    assert_eq!(driver.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        inbox.pending(10).await.unwrap()[0].event.external_event_id,
+        "cancel"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM actions")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(status, "superseded");
 }

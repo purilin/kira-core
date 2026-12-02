@@ -1,0 +1,61 @@
+# Kira 平台接入
+
+适配器连接 `/v1/connect`，HTTP 握手附 `Authorization: Bearer <token>`。通过 `chatd clients issue <label>` 签发令牌。连接后客户端先发 hello，再等待 hello_ack。平台凭据由适配器管理，模型凭据由 chatd 的 `OPENAI_API_KEY` 提供。
+
+## 接收和会话节奏
+
+现有握手和动作格式继续可用：
+
+```json
+{"type":"hello","version":1,"accounts":["bot"],"tools":["message.send"]}
+```
+
+```json
+{"type":"event","account":"bot","conversation":"team","external_event_id":"42","kind":"message","actor":"alice","hint":"interactive","delivery":"conversational","conversation_kind":"group","content":{"text":"先等等，我再补一条"}}
+```
+
+`external_event_id` 在同一客户端账号内唯一。Core 持久化后返回 `receipt`。重送同一事件返回原 `seq`。适配器可以立即显示收件状态。
+
+- 普通群聊可用 `hint: "background"`。它进入本地收件箱，由焦点、关注或主动预算决定阅读时机。
+- 私聊或点到 Kira 的一般对话可用 `hint: "interactive"` 和 `delivery: "conversational"`。根据 `conversation_kind` 合并连续到达的消息。分类缺省使用群聊静默窗口。
+- 显式唤醒和按钮等可用 `hint: "wake"`、`delivery: "immediate"`。旧客户端省略 delivery 时继续按原 hint 行为处理。旧客户端把所有普通聊天标为 wake 时，可在核心配置中把 `attention.legacy_message_delivery` 改为 `"conversational"`。
+- 能上报撤回、编辑或取消的客户端可用 `message.retract`、`message.edit` 或 `interaction.cancel` 作为 kind，并在 `relates_to` 填原消息 external_event_id。Core 在派发前检查这些结构化事件。同一发言人的明确取消短语也会抑制尚未发出的回复。
+
+```json
+{"type":"action","action_id":73,"account":"bot","conversation":"team","tool":"message.send","arguments":{"text":"收到"}}
+{"type":"result","action_id":73,"ok":true}
+```
+
+`action_id` 是独立于收件 seq 的全局整数。同次决策可产生多个发送，客户端逐个执行，并用原 action_id 确认。发送工具每调用一次产生一条平台消息。若平台确认某条失败，或发送后 Core 无法确认结果，同一步后续发送会跳过。已经发出的动作以平台回执为准。
+
+## 声明平台工具
+
+账号的工具描述通过可选的 `capabilities` 提供。重连可更换清单。
+
+```json
+{"type":"hello","version":1,"accounts":["bot-b"],"capabilities":[{"id":"poll.get","category":"poll","description":"按编号读取投票结果","usage":"id 为本群投票编号","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"output_schema":{"type":"object","properties":{"winner":{"type":"string"}},"required":["winner"]},"effect":"read"}]}
+```
+
+每项工具 ID 在该客户端内唯一，允许字母、数字、点、下划线和连字符。输入 schema 为 object，输出可为任一支持类型。当前支持的 JSON Schema 子集包括 `type`、`properties`、`required`、`items`、布尔型 `additionalProperties`、`enum`、`description`、`minimum`、`maximum`、`minLength` 和 `maxLength`，支持嵌套。握手会拒绝不支持的 schema 或重复 ID。
+
+平台声明的能力需要宿主授权。原会话 `message.send` 继续用 hello.tools 的字符串声明。以下命令允许 A 的一个会话查询 B 中的特定会话，`client-a` 和 `client-b` 是发令牌时的 label：
+
+```sh
+chatd clients grant client-a bot-a room-a client-b bot-b room-b poll.get
+chatd clients ungrant client-a bot-a room-a client-b bot-b room-b poll.get
+```
+
+Core 按平台、目标账号、目标会话、类别和查询词筛选已授权能力，按回合可见工具上限加载参数定义。一次响应可以同时请求多种工具，回执依旧逐项关联：
+
+```json
+{"type":"action","action_id":74,"account":"bot-b","conversation":"room-b","tool":"poll.get","arguments":{"id":"p1"}}
+{"type":"result","action_id":74,"ok":true,"data":{"winner":"周五"}}
+```
+
+失败用 `ok: false`，可附结构化 `error`。参数及结果各限 16 KiB。与返回 schema 不符的结果会作为错误传回模型。包含查询结果的续步单独消耗一次模型调用额度。模型只请求发送和等待时直接完成本轮。已保存的查询结果可用于重启后的续轮；先前确认的查询不会因此重复派发。
+
+## 调试与原生工具
+
+运行 `chatd config example` 查看完整模板。在 `[persona]` 修改 system_prompt，后续回合使用新值。日志以 `turn_id`、`step_no`、`action_id` 关联模型返回、实际 WS 派发和平台回执。
+
+原生工具在宿主编译时通过 Rust `PluginRegistry` 注册。可以用 `[plugins.text]`、`enabled = true` 启用本地文本长度示例，修改该表后重启。插件提供入站注意力提示、上下文补充、候选过滤、调用前检查和结果观察。

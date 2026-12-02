@@ -9,6 +9,7 @@ fn event(account: &str) -> Event {
         actor: "person".into(),
         hint: Default::default(),
         content: serde_json::json!({"text": "hello"}),
+        conversation_options: Default::default(),
     }
 }
 
@@ -34,4 +35,312 @@ async fn repeated_delivery_survives_restart_without_creating_pending_work() {
         .unwrap();
     assert_ne!(first, other);
     assert_eq!(inbox.pending(10).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn upgrades_legacy_actions_and_never_retries_an_unconfirmed_send() {
+    use chat_core::{
+        config::Budget,
+        inbox::Hint,
+        turn::{ActionStatus, ModelDriver, ModelStep, RequestedCall, run_with_dispatch},
+    };
+    use std::sync::Mutex;
+
+    struct Script;
+    impl ModelDriver for Script {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            Ok(ModelStep {
+                calls: vec![
+                    (
+                        "first",
+                        "message_send",
+                        serde_json::json!({"text":"identical"}),
+                    ),
+                    (
+                        "watch",
+                        "attention_watch",
+                        serde_json::json!({"actor":"person","seconds":300}),
+                    ),
+                    (
+                        "second",
+                        "message_send",
+                        serde_json::json!({"text":"identical"}),
+                    ),
+                    ("third", "message_send", serde_json::json!({"text":"third"})),
+                ]
+                .into_iter()
+                .map(|(id, name, args)| RequestedCall {
+                    id: Some(id.into()),
+                    name: name.into(),
+                    arguments: Some(args),
+                })
+                .collect(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let legacy = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0001_inbox.sql"))
+        .execute(&legacy)
+        .await
+        .unwrap();
+    let mut event = event("a");
+    sqlx::query("INSERT INTO events VALUES (11, 'client', 'a', 'event-1', ?)")
+        .bind(serde_json::to_string(&event).unwrap())
+        .execute(&legacy)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO turns VALUES (11, 'action_recorded', NULL, NULL)")
+        .execute(&legacy)
+        .await
+        .unwrap();
+    let payload = serde_json::json!({"action_id":11,"client_id":"client","account":"a","conversation":"room","text":"legacy"});
+    sqlx::query("INSERT INTO actions VALUES (11, ?, 'succeeded')")
+        .bind(payload.to_string())
+        .execute(&legacy)
+        .await
+        .unwrap();
+    legacy.close().await;
+
+    let inbox = Inbox::open(&path).await.unwrap();
+    event.external_event_id = "event-2".into();
+    event.hint = Hint::Wake;
+    let receipt = inbox.publish("client", &event).await.unwrap();
+    let actions = Mutex::new(Vec::new());
+    let budget = Budget::default();
+    run_with_dispatch(&inbox, &Script, &budget, "2026-12-02", false, |action| {
+        let mut actions = actions.lock().unwrap();
+        actions.push((action.action_id, action.text));
+        let status = if actions.len() == 1 {
+            ActionStatus::Succeeded
+        } else {
+            ActionStatus::Unknown
+        };
+        std::future::ready(status)
+    })
+    .await
+    .unwrap();
+    let sent = actions.into_inner().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .all(|(id, text)| *id > 11 && text == "identical")
+    );
+    assert_ne!(sent[0].0, sent[1].0);
+    inbox.close().await;
+
+    let reopened = Inbox::open(&path).await.unwrap();
+    reopened.recover_actions().await.unwrap();
+    assert_eq!(reopened.publish("client", &event).await.unwrap(), receipt);
+    assert!(reopened.pending(10).await.unwrap().is_empty());
+    let db = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT action_id, status FROM actions ORDER BY action_id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (11, "succeeded".into()),
+            (sent[0].0, "succeeded".into()),
+            (sent[1].0, "unknown".into()),
+            (sent[1].0 + 1, "skipped_predecessor".into())
+        ]
+    );
+    let watched: String =
+        sqlx::query_scalar("SELECT status FROM tool_calls WHERE name='attention_watch'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(watched, "succeeded");
+    let usage: i64 = sqlx::query_scalar("SELECT total FROM cloud_usage")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(usage, 1);
+}
+
+#[tokio::test]
+async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
+    use chat_core::{
+        catalog::{Catalog, CatalogTool, EffectKind, Scope, ToolSpec},
+        config::{Attention, Budget, Turn},
+        context::ModelRequest,
+        inbox::Hint,
+        turn::{
+            ActionStatus, ModelDriver, ModelStep, RequestedCall, TurnOutcome, run_with_catalog,
+        },
+    };
+    use serde_json::{Value, json};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Script<'a>(&'a AtomicUsize);
+    impl ModelDriver for Script<'_> {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+            let invocation = self.0.fetch_add(1, Ordering::SeqCst);
+            let (id, tool, args): (&str, &str, Value) = match invocation {
+                0 => (
+                    "find",
+                    "tools_find",
+                    json!({"category":"poll","account":"b","conversation":"target"}),
+                ),
+                1 => {
+                    assert!(request.tools.iter().any(|tool| tool.name == "lookup"));
+                    ("read", "lookup", json!({}))
+                }
+                2 => return Err("fixture provider disconnected".into()),
+                3 => {
+                    assert_eq!(request.exchanges.len(), 2);
+                    assert_eq!(request.exchanges[1].calls[0].id.as_deref(), Some("read"));
+                    assert_eq!(request.exchanges[1].results[0]["data"]["winner"], "Friday");
+                    ("send", "message_send", json!({"text":"Friday"}))
+                }
+                _ => panic!("extra invocation"),
+            };
+            Ok(ModelStep {
+                calls: vec![RequestedCall {
+                    id: Some(id.into()),
+                    name: tool.into(),
+                    arguments: Some(args),
+                }],
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let trace = Mutex::new(Vec::new());
+    let calls = AtomicUsize::new(0);
+    let script = Script(&calls);
+    let make_dispatch = || {
+        |action: chat_core::turn::Action| {
+            let status = if let Some(name) = action.tool {
+                trace.lock().unwrap().push(name);
+                ActionStatus::SucceededWith(json!({"winner":"Friday"}))
+            } else {
+                trace.lock().unwrap().push(action.text);
+                ActionStatus::Succeeded
+            };
+            std::future::ready(status)
+        }
+    };
+    let catalog = Catalog {
+        tools: vec![CatalogTool {
+            model_name: "lookup".into(),
+            platform: "beta".into(),
+            target: Scope {
+                client_id: "beta".into(),
+                account: "b".into(),
+                conversation: "target".into(),
+            },
+            spec: ToolSpec {
+                id: "poll.get".into(),
+                category: "poll".into(),
+                description: "Poll results".into(),
+                input_schema: json!({"type":"object"}),
+                output_schema: json!({"type":"object"}),
+                effect: EffectKind::Read,
+                usage: String::new(),
+            },
+        }],
+        ..Default::default()
+    };
+    let budget = Budget::default();
+    let turn = Turn::default();
+    let attention = Attention::default();
+    let inbox = Inbox::open(&path).await.unwrap();
+    let mut event = event("a");
+    event.hint = Hint::Wake;
+    inbox.publish("a", &event).await.unwrap();
+    let result = run_with_catalog(
+        &inbox,
+        &script,
+        &budget,
+        (&turn, &attention),
+        ("2026-12-02", false),
+        &catalog,
+        make_dispatch(),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "fixture provider disconnected");
+    assert!(inbox.pending(10).await.unwrap().is_empty());
+    inbox.close().await;
+
+    let inbox = Inbox::open(&path).await.unwrap();
+    inbox.recover_actions().await.unwrap();
+    let result = run_with_catalog(
+        &inbox,
+        &script,
+        &budget,
+        (&turn, &attention),
+        ("2026-12-02", false),
+        &catalog,
+        make_dispatch(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, TurnOutcome::ActionRecorded);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(trace.into_inner().unwrap(), ["poll.get", "Friday"]);
+}
+
+#[tokio::test]
+async fn a_failed_first_provider_request_does_not_repeat_on_each_tick() {
+    use chat_core::{
+        config::Budget,
+        inbox::Hint,
+        turn::{ModelDriver, ModelStep, TurnOutcome, run_once},
+    };
+
+    struct Broken;
+    impl ModelDriver for Broken {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            Err("fixture provider failure".into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let inbox = Inbox::open(&path).await.unwrap();
+    let mut event = event("a");
+    event.hint = Hint::Wake;
+    inbox.publish("client", &event).await.unwrap();
+    let budget = Budget::default();
+    assert!(
+        run_once(&inbox, &Broken, &budget, "2026-12-02", false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        run_once(&inbox, &Broken, &budget, "2026-12-02", false)
+            .await
+            .unwrap(),
+        TurnOutcome::Idle
+    );
+    let db = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let usage: i64 = sqlx::query_scalar("SELECT total FROM cloud_usage")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(usage, 1);
 }
