@@ -1,0 +1,187 @@
+mod gateway;
+mod logging;
+mod paths;
+mod worker;
+
+use chat_core::config::{Config, TEMPLATE};
+use paths::Paths;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
+
+type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn initialize(path: &Path) -> AppResult<()> {
+    fs::create_dir_all(path.parent().ok_or("invalid configuration path")?)?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(TEMPLATE.as_bytes())?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn parse(path: &Path, source: &str) -> AppResult<Config> {
+    Config::parse(source).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+fn read(path: &Path) -> AppResult<String> {
+    fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+async fn run() -> AppResult<()> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let override_path = if args.peek().is_some_and(|arg| arg == "--config") {
+        args.next();
+        Some(PathBuf::from(
+            args.next().ok_or("--config requires a path")?,
+        ))
+    } else {
+        None
+    };
+    let args: Vec<_> = args.collect();
+    let command: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    let mut paths = Paths::resolve(override_path)?;
+    match command.as_slice() {
+        ["config", "path"] => {
+            if paths.config.exists() {
+                paths.apply_config(&parse(&paths.config, &read(&paths.config)?)?);
+            }
+            println!(
+                "config={}\ndatabase={}\nlogs={}",
+                paths.config.display(),
+                paths.database.display(),
+                paths.logs.display()
+            );
+        }
+        ["config", "init"] => {
+            initialize(&paths.config)?;
+            println!("{}", paths.config.display());
+        }
+        ["config", "check"] => {
+            parse(&paths.config, &read(&paths.config)?)?;
+            println!("configuration is valid");
+        }
+        ["clients", "issue", label] => {
+            let inbox = open_inbox(&mut paths).await?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let token = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            inbox.issue(&id, label, &gateway::digest(&token)).await?;
+            println!("{token}");
+        }
+        ["clients", "revoke", label] => {
+            let inbox = open_inbox(&mut paths).await?;
+            if !inbox.revoke(label).await? {
+                return Err("unknown client label".into());
+            }
+        }
+        [] | ["serve"] => serve(paths).await?,
+        ["--help"] | ["-h"] => println!(
+            "usage: chatd [--config PATH] [serve | config path | config init | config check | clients issue LABEL | clients revoke LABEL]"
+        ),
+        _ => return Err("unknown command; use chatd --help".into()),
+    }
+    Ok(())
+}
+
+async fn open_inbox(paths: &mut Paths) -> AppResult<chat_core::inbox::Inbox> {
+    if !paths.explicit && !paths.config.exists() {
+        initialize(&paths.config)?;
+    }
+    let config = parse(&paths.config, &read(&paths.config)?)?;
+    paths.apply_config(&config);
+    connect_inbox(paths).await
+}
+
+async fn connect_inbox(paths: &Paths) -> AppResult<chat_core::inbox::Inbox> {
+    fs::create_dir_all(paths.database.parent().ok_or("invalid database path")?)?;
+    Ok(chat_core::inbox::Inbox::open(&paths.database).await?)
+}
+
+async fn serve(mut paths: Paths) -> AppResult<()> {
+    if !paths.explicit && !paths.config.exists() {
+        initialize(&paths.config)?;
+    }
+    let mut last_seen = read(&paths.config)?;
+    let mut config = parse(&paths.config, &last_seen)?;
+    paths.apply_config(&config);
+    let inbox = connect_inbox(&paths).await?;
+    let logging = logging::Logging::start(&paths.logs, &config.logging)?;
+    let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
+    println!("listening={}", listener.local_addr()?);
+    tracing::info!(event = "host.started", "chatd started");
+    let (updates, settings) = tokio::sync::watch::channel(config.clone());
+    let gateway = gateway::Gateway::new(inbox.clone());
+    let worker = worker::run(inbox, gateway.clone(), settings);
+    tokio::pin!(worker);
+    let server = async move {
+        axum::serve(listener, gateway.router())
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+    };
+    tokio::pin!(server);
+    let mut timer = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            result = &mut server => return Ok(result?),
+            _ = &mut worker => return Err("model worker stopped".into()),
+            _ = timer.tick() => {}
+        }
+        let Ok(source) = read(&paths.config) else {
+            continue;
+        };
+        if source == last_seen {
+            continue;
+        }
+        last_seen = source;
+        match parse(&paths.config, &last_seen) {
+            Ok(candidate) if requires_restart(&config, &candidate) => {
+                tracing::warn!(
+                    event = "config.pending_restart",
+                    "configuration requires restart"
+                );
+            }
+            Ok(candidate) => {
+                logging.update_level(&candidate.logging.level)?;
+                config = candidate;
+                let _ = updates.send(config.clone());
+                tracing::info!(event = "config.reloaded", "configuration reloaded");
+            }
+            Err(error) => {
+                tracing::warn!(event = "config.rejected", reason = %error, "configuration rejected")
+            }
+        }
+    }
+}
+
+fn requires_restart(old: &Config, new: &Config) -> bool {
+    old.server.listen != new.server.listen
+        || old.storage.path != new.storage.path
+        || old.logging.directory != new.logging.directory
+        || old.logging.keep_daily_files != new.logging.keep_daily_files
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}

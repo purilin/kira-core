@@ -1,0 +1,9 @@
+config_version = 1
+
+[model]
+provider = "openai"
+name = ""
+
+[budget]
+total_cloud_calls_per_day = 20
+proactive_cloud_calls_per_day = 0
