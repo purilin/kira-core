@@ -49,7 +49,7 @@ impl RigDriver {
             config = config.with_base_url(url);
         }
         let mut model = config.client().chat(settings.name.clone());
-        let supports_images = settings.input_modalities.iter().any(|kind| kind == "image");
+        let supports_images = settings.images_enabled();
         if supports_images {
             // A compatible gateway can use a model alias that Rig's catalog lists as text-only.
             // Respect the operator's explicit declaration for this configured endpoint.

@@ -195,6 +195,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         });
     }
     if send(&mut socket, ack).await {
+        tracing::info!(event = "adapter.connected", client_id = %client, media_fetch = media.fetch);
         let mut timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(15),
             Duration::from_secs(15),
@@ -275,7 +276,10 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     let request_id = Uuid::new_v4();
                     let frame = dispatch.frame(request_id);
                     match tokio::time::timeout_at(dispatch.deadline, send(&mut socket, frame)).await {
-                        Ok(true) => { uploads.insert(request_id, Upload::new(dispatch)); }
+                        Ok(true) => {
+                            tracing::info!(event = "media.requested", request_id = %request_id, client_id = %client);
+                            uploads.insert(request_id, Upload::new(dispatch));
+                        }
                         Ok(false) => break,
                         Err(_) => {
                             let _ = dispatch.completion.send(Err(ImageStatus::Timeout));

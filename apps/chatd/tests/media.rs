@@ -427,3 +427,75 @@ async fn background_images_do_not_fetch_or_invoke_the_model() {
         Err(mpsc::error::TryRecvError::Empty)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_active_image_configuration_and_reloads_it_in_place() {
+    let (mut host, ack) = Chatd::start(false, true).await;
+    assert_eq!(ack["media"]["version"], 1);
+    let path = host._dir.path().join("chatd.toml");
+    host.publish(message(
+        "disabled",
+        "direct",
+        "wake",
+        vec![image_part("first")],
+    ));
+    let text_request = host.finish_action().to_string();
+    assert!(text_request.contains("[image: unsupported]"));
+    assert!(!text_request.contains("image_url"));
+
+    let logs = host._dir.path().join("logs");
+    let find_log = |event: &'static str| {
+        let logs = logs.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    for file in std::fs::read_dir(&logs).unwrap() {
+                        let contents = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                        for row in contents
+                            .lines()
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        {
+                            if row["fields"]["event"] == event {
+                                return row["fields"].clone();
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing log event {event}"))
+        }
+    };
+    let started = find_log("host.started").await;
+    assert_eq!(started["config_path"], path.to_str().unwrap());
+    assert_eq!(started["model_images"], false);
+    let skipped = find_log("media.skipped").await;
+    assert_eq!(skipped["reason"], "model_images_disabled");
+    assert!(!skipped.to_string().contains("first"));
+
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("{source}\ninput_modalities = ['text', 'image']\n"),
+    )
+    .unwrap();
+    let reloaded = find_log("config.reloaded").await;
+    assert_eq!(reloaded["config_path"], path.to_str().unwrap());
+    assert_eq!(reloaded["model_images"], true);
+    host.publish(message(
+        "enabled",
+        "direct",
+        "wake",
+        vec![image_part("second")],
+    ));
+    let fetch = host.media_requests(1);
+    send_image(&mut host.socket, &fetch[0], RED_PNG);
+    assert_eq!(
+        image_urls(user_parts(&host.finish_action())),
+        [RED_DATA_URL]
+    );
+    let requested = find_log("media.requested").await;
+    assert_eq!(requested["request_id"], fetch[0]["request_id"]);
+    assert!(!requested.to_string().contains("second"));
+}

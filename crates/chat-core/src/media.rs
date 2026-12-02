@@ -238,6 +238,12 @@ impl TurnMedia {
                 continue;
             }
             if inbox.image_source_invalidated(key.0).await? {
+                tracing::info!(
+                    event = "media.skipped",
+                    source_event_seq = key.0,
+                    part_index = key.1,
+                    reason = "source_invalidated"
+                );
                 replies.insert(key, Err(ImageStatus::Unavailable));
                 continue;
             }
@@ -336,20 +342,27 @@ impl TurnMedia {
                     }
                     Content::Image(Ok(request)) => {
                         let key = (seq, request.part_index as i64);
-                        let fallback = if images_enabled {
-                            ImageStatus::NotSelected
-                        } else {
-                            ImageStatus::Unsupported
-                        };
-                        match replies.remove(&key).unwrap_or(Err(fallback)) {
-                            Ok(bytes) => output.push(InputPart::Image {
+                        match replies.remove(&key) {
+                            Some(Ok(bytes)) => output.push(InputPart::Image {
                                 mime: request.mime,
                                 bytes,
                             }),
-                            Err(status) => output.push(image_placeholder(status)),
+                            Some(Err(status)) => output.push(image_placeholder(status)),
+                            None => {
+                                let (status, reason) = if images_enabled {
+                                    (ImageStatus::NotSelected, "not_selected")
+                                } else {
+                                    (ImageStatus::Unsupported, "model_images_disabled")
+                                };
+                                log_skipped(seq, reason);
+                                output.push(image_placeholder(status));
+                            }
                         }
                     }
-                    Content::Image(Err(status)) => output.push(image_placeholder(*status)),
+                    Content::Image(Err(status)) => {
+                        log_skipped(seq, status.as_str());
+                        output.push(image_placeholder(*status));
+                    }
                     Content::Other => output.push(InputPart::Text("[content unavailable]".into())),
                 }
             }
@@ -363,4 +376,8 @@ impl TurnMedia {
 
 fn image_placeholder(status: ImageStatus) -> InputPart {
     InputPart::Text(format!("[image: {}]", status.as_str()))
+}
+
+fn log_skipped(seq: i64, reason: &str) {
+    tracing::info!(event = "media.skipped", source_event_seq = seq, reason);
 }

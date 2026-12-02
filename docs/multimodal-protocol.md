@@ -81,7 +81,13 @@ input_modalities = ["text", "image"]
 | `chat-core` | 组装按来源和位置排序的模型输入，决定取图时机、范围及失败状态。通过与供应商无关的接口请求图片，普通工具目录无需注册取图能力。 |
 | `rig-driver` | 把正文编码为文字与真实图片内容段，为每条来源事件附上发言人和事件标识。输入放在用户消息中，后接已有的 assistant 工具调用及对应的工具回执，按原调用 ID 回放。缺失的图片使用带原因的文本占位，驱动不把平台下载信息和内部引用放进模型内容。 |
 
-## 5. 交付与验收
+## 5. 排查图片只剩占位符
+
+- 在 `host.started` 或最近的 `config.reloaded` 核对 `config_path` 与 `model_images`。生效值应为 `true`。只改 `[model].input_modalities` 可以热加载。如果同时修改了需要重启的设置，`config.pending_restart` 会分别列出当前值和请求值。
+- `adapter.connected` 中的 `media_fetch=true` 表示已协商取图。对本轮选中的有效图片，网关实际发出请求后记录 `media.requested`。未协商时会出现 `media.resolved` 的 `unavailable`，并且没有 `media.requested`。
+- `media.skipped` 的 `model_images_disabled` 表示当前模型配置只启用了文本。其他原因包括来源失效、未被本轮选中、格式不支持或元数据无效。`media.resolved` 的 `ready` 表示 Core 已收到并校验附件。日志使用默认的 `info` 级别即可查阅。
+
+## 6. 交付与验收
 
 拿到测试配置后，优先用合成短码图探测实际端点的图文与工具兼容性。本地模拟端点可以独立验证协议和请求编码。
 

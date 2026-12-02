@@ -59,6 +59,12 @@ pub struct Model {
     pub input_modalities: Vec<String>,
 }
 
+impl Model {
+    pub fn images_enabled(&self) -> bool {
+        self.input_modalities.iter().any(|kind| kind == "image")
+    }
+}
+
 impl Default for Model {
     fn default() -> Self {
         Self {

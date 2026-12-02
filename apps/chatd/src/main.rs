@@ -165,7 +165,12 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     let logging = logging::Logging::start(&paths.logs, &config.logging)?;
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     println!("listening={}", listener.local_addr()?);
-    tracing::info!(event = "host.started", "chatd started");
+    tracing::info!(
+        event = "host.started",
+        config_path = %paths.config.display(),
+        model_images = config.model.images_enabled(),
+        "chatd started"
+    );
     let (updates, settings) = tokio::sync::watch::channel(config.clone());
     let platforms = platforms::PlatformSessions::default();
     let plugins = Arc::new(plugins::registry(&config)?);
@@ -199,6 +204,9 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
             Ok(candidate) if requires_restart(&config, &candidate) => {
                 tracing::warn!(
                     event = "config.pending_restart",
+                    config_path = %paths.config.display(),
+                    model_images = config.model.images_enabled(),
+                    requested_model_images = candidate.model.images_enabled(),
                     "configuration requires restart"
                 );
             }
@@ -206,7 +214,12 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
                 logging.update_level(&candidate.logging.level)?;
                 config = candidate;
                 let _ = updates.send(config.clone());
-                tracing::info!(event = "config.reloaded", "configuration reloaded");
+                tracing::info!(
+                    event = "config.reloaded",
+                    config_path = %paths.config.display(),
+                    model_images = config.model.images_enabled(),
+                    "configuration reloaded"
+                );
             }
             Err(error) => {
                 tracing::warn!(event = "config.rejected", reason = %error, "configuration rejected")
