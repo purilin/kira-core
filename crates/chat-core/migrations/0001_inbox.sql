@@ -38,3 +38,12 @@ CREATE TABLE IF NOT EXISTS focus (
     expires_at INTEGER NOT NULL,
     after_seq INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS watches (
+    client_id TEXT NOT NULL,
+    account TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    after_seq INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (client_id, account, conversation, actor)
+);

@@ -132,23 +132,27 @@ impl Inbox {
     pub(crate) async fn next_for_turn(
         &self,
         proactive_due: bool,
-    ) -> Result<Option<(PendingEvent, bool)>, sqlx::Error> {
-        let row: Option<(i64, String, String, bool)> = sqlx::query_as(
+    ) -> Result<Option<(PendingEvent, bool, bool)>, sqlx::Error> {
+        let row: Option<(i64, String, String, bool, bool)> = sqlx::query_as(
             "WITH candidates AS (
                  SELECT e.seq, e.client_id, e.payload,
                         EXISTS(SELECT 1 FROM focus f WHERE f.client_id = e.client_id
                             AND f.account = e.account AND f.conversation = json_extract(e.payload, '$.conversation')
-                            AND f.expires_at > unixepoch() AND e.seq > f.after_seq) AS focused
+                            AND f.expires_at > unixepoch() AND e.seq > f.after_seq) AS focused,
+                        EXISTS(SELECT 1 FROM watches w WHERE w.client_id = e.client_id AND w.account = e.account
+                            AND w.conversation = json_extract(e.payload, '$.conversation')
+                            AND w.actor = json_extract(e.payload, '$.actor')
+                            AND e.seq > w.after_seq AND w.expires_at > unixepoch()) AS watched
                  FROM pending_events p JOIN events e ON p.seq = e.seq
              )
-             SELECT seq, client_id, payload, focused FROM candidates
-             WHERE ? OR focused OR json_extract(payload, '$.hint') IN ('wake', 'interactive')
+             SELECT seq, client_id, payload, focused, watched FROM candidates
+             WHERE ? OR focused OR watched OR json_extract(payload, '$.hint') IN ('wake', 'interactive')
              ORDER BY CASE WHEN json_extract(payload, '$.hint') = 'wake' THEN 0
                            WHEN json_extract(payload, '$.hint') = 'interactive' THEN 1
-                           WHEN focused THEN 2 ELSE 3 END, seq
+                           WHEN watched THEN 2 WHEN focused THEN 3 ELSE 4 END, seq
              LIMIT 1",
         ).bind(proactive_due).fetch_optional(&self.0).await?;
-        row.map(|(seq, client_id, payload, focused)| {
+        row.map(|(seq, client_id, payload, focused, watched)| {
             let event =
                 serde_json::from_str(&payload).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
             Ok((
@@ -158,6 +162,7 @@ impl Inbox {
                     event,
                 },
                 focused,
+                watched,
             ))
         })
         .transpose()
@@ -201,6 +206,7 @@ impl Inbox {
         output_tokens: Option<u64>,
         action: Option<&crate::turn::Action>,
         keep_focus: bool,
+        watch: Option<&crate::turn::Watch>,
     ) -> Result<(), sqlx::Error> {
         let mut txn = self.0.begin().await?;
         sqlx::query("INSERT INTO turns VALUES (?, ?, ?, ?)")
@@ -223,7 +229,28 @@ impl Inbox {
                 .execute(&mut *txn)
                 .await?;
         }
-        if keep_focus {
+        sqlx::query(
+            "DELETE FROM watches WHERE expires_at <= unixepoch() OR EXISTS(
+              SELECT 1 FROM events e WHERE e.seq = ? AND e.seq > watches.after_seq
+                AND e.client_id = watches.client_id AND e.account = watches.account
+                AND json_extract(e.payload, '$.conversation') = watches.conversation
+                AND json_extract(e.payload, '$.actor') = watches.actor)",
+        )
+        .bind(seq)
+        .execute(&mut *txn)
+        .await?;
+        if let Some(watch) = watch {
+            sqlx::query(
+                "INSERT INTO watches
+                 SELECT client_id, account, json_extract(payload, '$.conversation'), ?, seq, unixepoch() + ?
+                 FROM events WHERE seq = ?
+                 ON CONFLICT(client_id, account, conversation, actor) DO UPDATE SET
+                   after_seq = excluded.after_seq, expires_at = excluded.expires_at",
+            ).bind(&watch.actor).bind(watch.seconds).bind(seq).execute(&mut *txn).await?;
+            sqlx::query("DELETE FROM focus WHERE slot = 1")
+                .execute(&mut *txn)
+                .await?;
+        } else if keep_focus {
             sqlx::query(
                 "INSERT INTO focus(slot, client_id, account, conversation, expires_at, after_seq)
                  SELECT 1, client_id, account, json_extract(payload, '$.conversation'), unixepoch() + 120, seq

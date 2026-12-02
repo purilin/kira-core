@@ -78,6 +78,7 @@ async fn runner_prioritizes_explicit_wake_and_finishes_without_sending() {
             Ok(ModelStep {
                 text: "silent".into(),
                 reply: None,
+                watch: None,
                 input_tokens: Some(3),
                 output_tokens: Some(1),
             })
@@ -217,4 +218,64 @@ async fn a_focused_room_reads_followups_before_other_background_rooms() {
     let pending = inbox.pending(5).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].event.conversation, "other");
+}
+
+#[tokio::test]
+async fn watch_is_matched_after_restart_without_proactive_budget() {
+    use chat_core::{
+        inbox::Event,
+        turn::{ModelDriver, ModelStep, TurnOutcome, Watch, run_once},
+    };
+    struct Script;
+    impl ModelDriver for Script {
+        async fn step(&self, event: &Event) -> Result<ModelStep, String> {
+            assert_ne!(event.actor, "unrelated");
+            Ok(ModelStep {
+                watch: (event.hint == Hint::Wake).then(|| Watch {
+                    actor: "person".into(),
+                    seconds: 300,
+                }),
+                ..Default::default()
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let inbox = Inbox::open(&path).await.unwrap();
+    let event = |id: &str, actor: &str, hint| Event {
+        account: "a".into(),
+        conversation: "room".into(),
+        external_event_id: id.into(),
+        kind: "message".into(),
+        actor: actor.into(),
+        hint,
+        content: serde_json::json!({}),
+    };
+    inbox
+        .publish("a", &event("1", "operator", Hint::Wake))
+        .await
+        .unwrap();
+    assert_eq!(
+        run_once(&inbox, &Script, &Budget::default(), "2026-12-02", false)
+            .await
+            .unwrap(),
+        TurnOutcome::Silent
+    );
+    inbox.close().await;
+    let inbox = Inbox::open(&path).await.unwrap();
+    inbox
+        .publish("a", &event("2", "unrelated", Hint::Background))
+        .await
+        .unwrap();
+    inbox
+        .publish("a", &event("3", "person", Hint::Background))
+        .await
+        .unwrap();
+    assert_eq!(
+        run_once(&inbox, &Script, &Budget::default(), "2026-12-02", false)
+            .await
+            .unwrap(),
+        TurnOutcome::Silent
+    );
+    assert_eq!(inbox.pending(10).await.unwrap()[0].event.actor, "unrelated");
 }

@@ -21,6 +21,7 @@ pub trait ModelDriver {
 pub struct ModelStep {
     pub text: String,
     pub reply: Option<String>,
+    pub watch: Option<Watch>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
 }
@@ -31,6 +32,13 @@ pub enum TurnOutcome {
     BudgetExhausted,
     Silent,
     ActionRecorded,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Watch {
+    pub actor: String,
+    pub seconds: u32,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -84,7 +92,7 @@ where
     Fut: Future<Output = ActionStatus>,
 {
     let proactive_due = proactive_due && budget.proactive_cloud_calls_per_day > 0;
-    let Some((pending, focused)) = inbox
+    let Some((pending, focused, watched)) = inbox
         .next_for_turn(proactive_due)
         .await
         .map_err(|e| e.to_string())?
@@ -94,7 +102,7 @@ where
     let decision = DefaultAttention::decide(
         Candidate {
             hint: pending.event.hint,
-            watched: false,
+            watched,
             focused,
         },
         proactive_due,
@@ -124,6 +132,11 @@ where
             conversation: pending.event.conversation,
             text,
         });
+    let watch = step.watch.filter(|watch| {
+        !watch.actor.trim().is_empty()
+            && watch.actor.len() <= 256
+            && (1..=86400).contains(&watch.seconds)
+    });
     inbox
         .finish_turn(
             pending.seq,
@@ -131,6 +144,7 @@ where
             step.output_tokens,
             action.as_ref(),
             decision == Decision::Direct,
+            watch.as_ref(),
         )
         .await
         .map_err(|e| e.to_string())?;

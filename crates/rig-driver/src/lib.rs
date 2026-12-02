@@ -1,7 +1,7 @@
 use chat_core::{
     config::Model,
     inbox::Event,
-    turn::{ModelDriver, ModelStep},
+    turn::{ModelDriver, ModelStep, Watch},
 };
 use rig_core::{
     DynModel,
@@ -52,12 +52,17 @@ impl ModelDriver for RigDriver {
         });
         let response = self.0.call(
             CompletionRequest::new(prompt.to_string())
-                .preamble("Read the event and decide whether it requires attention. Use message_send only when you intentionally want to reply. Ordinary text is never sent.")
+                .preamble("Read the event and decide whether it requires attention. Use message_send only when you intentionally want to reply. Ordinary text is never sent. Use attention_watch to wait for an actor in the current conversation.")
                 .max_tokens(256)
                 .tool(ToolDefinition::new(
                     ToolName::new("message_send").expect("valid built-in tool name"),
                     "Send a message to the originating conversation.",
                     rig_core::serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
+                ))
+                .tool(ToolDefinition::new(
+                    ToolName::new("attention_watch").expect("valid built-in tool name"),
+                    "Wait for the next event from this actor in the originating conversation.",
+                    rig_core::serde_json::json!({"type":"object","properties":{"actor":{"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":86400}},"required":["actor","seconds"],"additionalProperties":false}),
                 ))
         ).await.map_err(|_| "Rig provider request failed".to_string())?;
         if response.error.is_some() || response.aborted.is_some() {
@@ -78,6 +83,17 @@ impl ModelDriver for RigDriver {
                         .map(str::to_owned);
                 }
                 None
+            }),
+            watch: response.tool_calls().find_map(|call| {
+                if call.function.name.as_str() != "attention_watch"
+                    || call.function.invalid_arguments.is_some()
+                {
+                    return None;
+                }
+                rig_core::serde_json::from_value::<Watch>(rig_core::serde_json::Value::Object(
+                    call.function.arguments.clone(),
+                ))
+                .ok()
             }),
             input_tokens: response.usage.input_tokens,
             output_tokens: response.usage.output_tokens,
