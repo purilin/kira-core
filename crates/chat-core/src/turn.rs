@@ -2,44 +2,14 @@ use crate::{
     attention::{Candidate, Decision, DefaultAttention},
     catalog::{Catalog, CatalogTool, Scope, matches_schema, offer_tools},
     config::{Attention, Budget, Turn},
-    context::{HistoryItem, ModelRequest, ToolExchange, TurnContext},
-    inbox::{Event, Inbox},
+    context::{HistoryItem, TurnContext},
+    inbox::Inbox,
+    model::{ModelRequest, ToolExchange},
 };
+// Compatibility with drivers that import the model contract from turn.
+pub use crate::model::{ModelDriver, ModelStep, RequestedCall};
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future};
-
-pub trait ModelDriver {
-    fn step(&self, event: &Event) -> impl Future<Output = Result<ModelStep, String>> + Send;
-
-    fn step_with_context(
-        &self,
-        context: &TurnContext<'_>,
-    ) -> impl Future<Output = Result<ModelStep, String>> + Send {
-        self.step(context.trigger)
-    }
-    fn complete(
-        &self,
-        request: &ModelRequest<'_>,
-    ) -> impl Future<Output = Result<ModelStep, String>> + Send {
-        self.step_with_context(request.context)
-    }
-}
-
-#[derive(Default)]
-pub struct ModelStep {
-    pub text: String,
-    pub calls: Vec<RequestedCall>,
-    pub incomplete: bool,
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-}
-
-#[derive(Clone)]
-pub struct RequestedCall {
-    pub id: Option<String>,
-    pub name: String,
-    pub arguments: Option<serde_json::Value>,
-}
 
 pub(crate) struct StepCommit {
     pub step_no: i64,
@@ -126,6 +96,15 @@ pub enum ActionStatus {
 }
 
 impl ActionStatus {
+    pub const MAX_RESULT_BYTES: usize = 16 * 1024;
+
+    pub fn checked_output(data: Value, schema: &Value) -> Self {
+        if data.to_string().len() > Self::MAX_RESULT_BYTES || !matches_schema(&data, schema) {
+            return Self::RejectedWith(json!({"code":"invalid_result"}));
+        }
+        Self::SucceededWith(data)
+    }
+
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Succeeded | Self::SucceededWith(_) => "succeeded",

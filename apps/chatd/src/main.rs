@@ -1,20 +1,28 @@
 mod gateway;
 mod logging;
 mod paths;
+mod platforms;
 mod plugins;
+mod tool_runtime;
 mod worker;
 
 use chat_core::config::{Config, TEMPLATE};
 use paths::Paths;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn digest(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
 
 fn initialize(path: &Path) -> AppResult<()> {
     fs::create_dir_all(path.parent().ok_or("invalid configuration path")?)?;
@@ -80,7 +88,7 @@ async fn run() -> AppResult<()> {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            inbox.issue(&id, label, &gateway::digest(&token)).await?;
+            inbox.issue(&id, label, &digest(&token)).await?;
             println!("{token}");
         }
         [
@@ -159,11 +167,14 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     println!("listening={}", listener.local_addr()?);
     tracing::info!(event = "host.started", "chatd started");
     let (updates, settings) = tokio::sync::watch::channel(config.clone());
-    let gateway = gateway::Gateway::new(inbox.clone(), plugins::registry(&config)?);
-    let worker = worker::run(inbox, gateway.clone(), settings);
+    let platforms = platforms::PlatformSessions::default();
+    let plugins = Arc::new(plugins::registry(&config)?);
+    let tools = tool_runtime::ToolRuntime::new(inbox.clone(), platforms.clone(), plugins.clone());
+    let router = gateway::router(inbox.clone(), platforms, plugins);
+    let worker = worker::run(inbox, tools, settings);
     tokio::pin!(worker);
     let server = async move {
-        axum::serve(listener, gateway.router())
+        axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
             })

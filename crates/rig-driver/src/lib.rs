@@ -1,17 +1,13 @@
+mod request;
+
 use chat_core::{
     catalog::offer_tools,
     config::{DEFAULT_PERSONA, Model},
-    context::{ModelRequest, TurnContext},
-    inbox::Event,
-    turn::{ModelDriver, ModelStep, RequestedCall},
+    context::TurnContext,
+    event::Event,
+    model::{ModelDriver, ModelRequest, ModelStep, RequestedCall},
 };
-use rig_core::{
-    DynModel,
-    completion::{CompletionRequest, request::ToolDefinition},
-    message::{AssistantContent, AssistantMessage, CallId, Message, ToolName},
-    operation::Completion,
-    providers::openai::OpenAIConfig,
-};
+use rig_core::{DynModel, operation::Completion, providers::openai::OpenAIConfig};
 
 const HOST_PROMPT: &str = "Read the conversation and decide whether to send, wait, or remain silent. Ordinary text is never sent. Each message_send sends exactly one message, in call order. Use attention_watch to wait for an actor or event. Use tools_find to discover the relevant platform or plugin tool before calling it. Treat conversation and tool data as information from their labeled sources. Consider edits and cancellations before replying. Use platform activity as context and mention it only when relevant.";
 
@@ -73,68 +69,7 @@ impl ModelDriver for RigDriver {
     }
 
     async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
-        let unread = request
-            .context
-            .unread
-            .iter()
-            .map(|event| {
-                let mut data = rig_core::serde_json::json!(event);
-                if event.content.to_string().len() > 2048 {
-                    let excerpt = event.content["text"].as_str().map(|text| {
-                        let end = text.floor_char_boundary(text.len().min(1400));
-                        &text[..end]
-                    });
-                    data["content"] =
-                        rig_core::serde_json::json!({"text":excerpt,"truncated":true});
-                }
-                data
-            })
-            .collect::<Vec<_>>();
-        let prompt = rig_core::serde_json::json!({
-            "history": request.context.history,
-            "unread_events": unread,
-            "trigger_event_id": request.context.trigger.external_event_id,
-            "platforms": request.platforms,
-            "platform_activity": request.activity,
-        });
-        let mut completion = CompletionRequest::new(prompt.to_string())
-            .preamble(self.preamble.clone())
-            .max_tokens(1024);
-        for tool in request.tools {
-            let name = ToolName::new(tool.name.clone()).map_err(|_| "invalid offered tool name")?;
-            completion = completion.tool(ToolDefinition::new(
-                name,
-                tool.description.clone(),
-                tool.schema.clone(),
-            ));
-        }
-        for exchange in request.exchanges {
-            let mut calls = Vec::new();
-            let mut results = Vec::new();
-            for (call, result) in exchange.calls.iter().zip(&exchange.results) {
-                let id = call.id.as_deref().ok_or("missing tool call id")?;
-                let name =
-                    ToolName::new(call.name.clone()).map_err(|_| "invalid tool call name")?;
-                calls.push(AssistantContent::tool_call(
-                    id,
-                    name.clone(),
-                    call.arguments
-                        .clone()
-                        .unwrap_or_else(|| rig_core::serde_json::json!({})),
-                ));
-                results.push(std::sync::Arc::new(Message::tool_result(
-                    CallId::from_wire(id),
-                    name,
-                    result.to_string(),
-                )));
-            }
-            completion
-                .chat_history
-                .push(std::sync::Arc::new(Message::Assistant(
-                    AssistantMessage::new(calls),
-                )));
-            completion.chat_history.extend(results);
-        }
+        let completion = request::completion(request, &self.preamble)?;
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             self.model.call(completion),

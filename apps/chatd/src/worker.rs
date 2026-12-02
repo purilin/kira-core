@@ -1,3 +1,4 @@
+use crate::tool_runtime::ToolRuntime;
 use chat_core::{
     config::Config,
     inbox::Inbox,
@@ -10,16 +11,12 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-pub async fn run(
-    inbox: Inbox,
-    gateway: crate::gateway::Gateway,
-    settings: watch::Receiver<Config>,
-) {
+pub async fn run(inbox: Inbox, tools: ToolRuntime, settings: watch::Receiver<Config>) {
     let mut last_proactive = Instant::now();
     loop {
         let config = settings.borrow().clone();
         if !config.model.name.trim().is_empty() {
-            match step(&inbox, &gateway, &config, &mut last_proactive).await {
+            match step(&inbox, &tools, &config, &mut last_proactive).await {
                 Ok(TurnOutcome::Silent) => {
                     tracing::info!(event = "turn.finished", outcome = "silent")
                 }
@@ -39,7 +36,7 @@ pub async fn run(
 
 async fn step(
     inbox: &Inbox,
-    gateway: &crate::gateway::Gateway,
+    tools: &ToolRuntime,
     config: &Config,
     last_proactive: &mut Instant,
 ) -> Result<TurnOutcome, String> {
@@ -57,8 +54,8 @@ async fn step(
         &config.budget,
         (&config.turn, &config.attention),
         (&day, proactive_due),
-        gateway,
-        |action| gateway.dispatch(action),
+        tools,
+        |action| tools.dispatch(action),
     )
     .await
 }

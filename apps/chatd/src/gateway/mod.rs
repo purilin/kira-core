@@ -1,3 +1,7 @@
+use crate::{
+    digest,
+    platforms::{Dispatch, PlatformSessions, Session},
+};
 use axum::{
     Router,
     extract::{
@@ -9,234 +13,41 @@ use axum::{
     routing::get,
 };
 use chat_core::{
-    catalog::{Catalog, CatalogTool, PlatformActivity, Scope, ToolSpec, matches_schema},
-    context::HistoryItem,
-    inbox::{Delivery, Event, Inbox},
+    catalog::{Scope, ToolSpec, matches_schema},
+    event::{Delivery, Event},
+    inbox::Inbox,
     plugin::PluginRegistry,
-    turn::{Action, ActionStatus, CatalogProvider, TurnOutcome},
+    turn::ActionStatus,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-struct Dispatch {
-    action: Action,
-    completion: oneshot::Sender<ActionStatus>,
-}
-
-struct Session {
-    id: Uuid,
-    replaced: oneshot::Sender<()>,
-    actions: mpsc::Sender<Dispatch>,
-    label: String,
-    accounts: HashSet<String>,
-    capabilities: HashMap<String, ToolSpec>,
-}
-
 #[derive(Clone)]
-pub struct Gateway {
+struct Gateway {
     inbox: Inbox,
-    sessions: Arc<Mutex<HashMap<String, Session>>>,
+    platforms: PlatformSessions,
     plugins: Arc<PluginRegistry>,
 }
 
-impl Gateway {
-    pub fn new(inbox: Inbox, plugins: PluginRegistry) -> Self {
-        Self {
+pub(crate) fn router(
+    inbox: Inbox,
+    platforms: PlatformSessions,
+    plugins: Arc<PluginRegistry>,
+) -> Router {
+    Router::new()
+        .route("/v1/connect", get(connect))
+        .with_state(Gateway {
             inbox,
-            sessions: Default::default(),
-            plugins: Arc::new(plugins),
-        }
-    }
-
-    pub fn router(self) -> Router {
-        Router::new()
-            .route("/v1/connect", get(connect))
-            .with_state(self)
-    }
-
-    pub async fn dispatch(&self, action: Action) -> ActionStatus {
-        if !self
-            .plugins
-            .iter()
-            .all(|plugin| plugin.before_tool(&action))
-        {
-            ActionStatus::Rejected
-        } else if let Some(plugin_id) = action.client_id.strip_prefix("plugin:") {
-            self.call_plugin(plugin_id, &action)
-        } else {
-            self.dispatch_platform(action).await
-        }
-    }
-
-    fn call_plugin(&self, id: &str, action: &Action) -> ActionStatus {
-        let result = (|| {
-            let plugin = self.plugins.iter().find(|plugin| plugin.id() == id)?;
-            let spec = plugin
-                .tools()
-                .into_iter()
-                .find(|spec| Some(spec.id.as_str()) == action.tool.as_deref())?;
-            let args = action.arguments.as_ref()?;
-            if Some(spec.effect) != action.effect || !matches_schema(args, &spec.input_schema) {
-                return None;
-            }
-            match plugin.tool(&spec.id, args)? {
-                ActionStatus::SucceededWith(data) => Some(decode_result(
-                    true,
-                    Some(data),
-                    None,
-                    Some(&spec.output_schema),
-                )),
-                result => Some(result),
-            }
-        })();
-        result.unwrap_or(ActionStatus::Rejected)
-    }
-
-    async fn dispatch_platform(&self, action: Action) -> ActionStatus {
-        let sessions = self.sessions.lock().await;
-        let Some(session) = sessions.get(&action.client_id) else {
-            return ActionStatus::Rejected;
-        };
-        let (completion, result) = oneshot::channel();
-        if session
-            .actions
-            .try_send(Dispatch { action, completion })
-            .is_err()
-        {
-            return ActionStatus::Rejected;
-        }
-        drop(sessions);
-        match tokio::time::timeout(Duration::from_secs(5), result).await {
-            Ok(Ok(status)) => status,
-            _ => ActionStatus::Unknown,
-        }
-    }
-}
-
-impl CatalogProvider for Gateway {
-    async fn for_scope(&self, scope: &Scope) -> Result<Catalog, String> {
-        let grants = self
-            .inbox
-            .tool_grants(scope)
-            .await
-            .map_err(|error| error.to_string())?;
-        let sessions = self.sessions.lock().await;
-        let mut platforms: Vec<_> = sessions
-            .values()
-            .map(|session| session.label.clone())
-            .collect();
-        platforms.sort();
-        platforms.truncate(64);
-        let mut tools: Vec<_> = grants
-            .into_iter()
-            .filter_map(|(target, id)| {
-                let session = sessions.get(&target.client_id)?;
-                if !session.accounts.contains(&target.account) {
-                    return None;
-                }
-                let spec = session.capabilities.get(&id)?.clone();
-                Some((session.label.clone(), target, spec))
-            })
-            .map(|(platform, target, spec)| CatalogTool {
-                model_name: tool_name("platform", &target, &spec.id),
-                platform,
-                target,
-                spec,
-            })
-            .collect();
-        drop(sessions);
-        for plugin in self.plugins.iter() {
-            for spec in plugin.tools() {
-                let target = Scope {
-                    client_id: format!("plugin:{}", plugin.id()),
-                    ..scope.clone()
-                };
-                tools.push(CatalogTool {
-                    model_name: tool_name("local", &target, &spec.id),
-                    platform: plugin.id().to_owned(),
-                    target,
-                    spec,
-                });
-            }
-        }
-        tools.retain(|tool| {
-            self.plugins
-                .iter()
-                .all(|plugin| plugin.tools_filter(scope, tool))
-        });
-        let mut targets = Vec::new();
-        for tool in &tools {
-            if tool.target.client_id != scope.client_id
-                && !tool.target.client_id.starts_with("plugin:")
-                && !targets
-                    .iter()
-                    .any(|seen: &CatalogTool| seen.target == tool.target)
-            {
-                targets.push(tool.clone());
-            }
-        }
-        let mut activity = Vec::new();
-        for tool in targets.into_iter().take(8) {
-            let unread = self
-                .inbox
-                .unread_count(&tool.target)
-                .await
-                .map_err(|error| error.to_string())?;
-            activity.push(PlatformActivity {
-                platform: tool.platform,
-                account: tool.target.account,
-                conversation: tool.target.conversation,
-                unread,
-            });
-        }
-        Ok(Catalog {
             platforms,
-            tools,
-            activity,
+            plugins,
         })
-    }
-
-    fn extend_context(&self, scope: &Scope) -> Vec<HistoryItem> {
-        self.plugins
-            .iter()
-            .flat_map(|plugin| plugin.context_extend(scope))
-            .map(|item| HistoryItem {
-                role: "plugin",
-                content: item.content,
-            })
-            .collect()
-    }
-
-    fn after_tool(&self, id: i64, result: &ActionStatus) {
-        for plugin in self.plugins.iter() {
-            self.plugins
-                .observe(plugin, || plugin.after_tool(id, result));
-        }
-    }
-
-    fn finished(&self, scope: &Scope, turn_id: i64, outcome: &TurnOutcome) {
-        for plugin in self.plugins.iter() {
-            self.plugins
-                .observe(plugin, || plugin.turn_finished(scope, turn_id, outcome));
-        }
-    }
-}
-
-fn tool_name(namespace: &str, scope: &Scope, id: &str) -> String {
-    let key = json!([scope.client_id, scope.account, scope.conversation, id]).to_string();
-    format!("{namespace}_{}", &digest(&key)[..24])
-}
-
-pub fn digest(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
 #[derive(Deserialize)]
@@ -327,19 +138,20 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let (sender, mut replaced) = oneshot::channel();
     let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
     let mut results: HashMap<i64, (oneshot::Sender<ActionStatus>, Option<Value>)> = HashMap::new();
-    if let Some(previous) = gateway.sessions.lock().await.insert(
-        client.clone(),
-        Session {
-            id: session,
-            replaced: sender,
-            actions,
-            label,
-            accounts: accounts.clone(),
-            capabilities: available.clone(),
-        },
-    ) {
-        let _ = previous.replaced.send(());
-    }
+    gateway
+        .platforms
+        .register(
+            client.clone(),
+            Session {
+                id: session,
+                replaced: sender,
+                actions,
+                label,
+                accounts: accounts.clone(),
+                capabilities: available.clone(),
+            },
+        )
+        .await;
     if send(
         &mut socket,
         json!({"type":"hello_ack","version":1,"client_id":client}),
@@ -365,7 +177,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     if completion.is_closed() { continue; }
                     if !accounts.contains(&action.account)
                         || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
-                        || !gateway.sessions.lock().await.get(&client).is_some_and(|current| current.id == session) {
+                        || gateway.platforms.current(&client, session).await.is_none() {
                         let _ = completion.send(ActionStatus::Rejected);
                         continue;
                     }
@@ -405,9 +217,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         match serde_json::from_str(&text) {
                             Ok(Frame::Result { action_id, ok, data, error }) => {
                                 if let Some((result, schema)) = results.remove(&action_id) {
-                                    let valid_session = gateway.sessions.lock().await.get(&client)
-                                        .is_some_and(|current| current.id == session);
-                                    if !valid_session {
+                                    if gateway.platforms.current(&client, session).await.is_none() {
                                         let _ = result.send(ActionStatus::Unknown);
                                         continue;
                                     }
@@ -427,13 +237,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             }
         }
     }
-    let mut sessions = gateway.sessions.lock().await;
-    if sessions
-        .get(&client)
-        .is_some_and(|active| active.id == session)
-    {
-        sessions.remove(&client);
-    }
+    gateway.platforms.remove_if_current(&client, session).await;
 }
 
 async fn handle_event(
@@ -444,11 +248,10 @@ async fn handle_event(
     accounts: &HashSet<String>,
     event: &Event,
 ) -> Value {
-    let sessions = gateway.sessions.lock().await;
-    if !sessions
-        .get(client)
-        .is_some_and(|active| active.id == session)
-        || !matches!(gateway.inbox.authenticate(digest).await, Ok(Some(_)))
+    let Some(_active_session) = gateway.platforms.current(client, session).await else {
+        return json!({"type":"error","code":"forbidden"});
+    };
+    if !matches!(gateway.inbox.authenticate(digest).await, Ok(Some(_)))
         || !accounts.contains(&event.account)
     {
         return json!({"type":"error","code":"forbidden"});
@@ -487,19 +290,15 @@ fn decode_result(
     error: Option<Value>,
     schema: Option<&Value>,
 ) -> ActionStatus {
-    const RESULT_LIMIT: usize = 16 * 1024;
     if !ok {
-        return match error.filter(|error| error.to_string().len() <= RESULT_LIMIT) {
+        return match error.filter(|error| error.to_string().len() <= ActionStatus::MAX_RESULT_BYTES)
+        {
             Some(error) if schema.is_some() => ActionStatus::RejectedWith(error),
             _ => ActionStatus::Rejected,
         };
     }
     if let Some(schema) = schema {
-        let data = data.unwrap_or(Value::Null);
-        if data.to_string().len() > RESULT_LIMIT || !matches_schema(&data, schema) {
-            return ActionStatus::RejectedWith(json!({"code":"invalid_result"}));
-        }
-        return ActionStatus::SucceededWith(data);
+        return ActionStatus::checked_output(data.unwrap_or(Value::Null), schema);
     }
     ActionStatus::Succeeded
 }

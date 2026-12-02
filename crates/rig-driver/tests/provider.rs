@@ -48,6 +48,73 @@ async fn rig_reads_event_and_reports_provider_usage() {
 }
 
 #[tokio::test]
+async fn model_input_preserves_event_order_and_bounds_only_oversized_content() {
+    use chat_core::context::{HistoryItem, TurnContext};
+
+    async fn complete(Json(request): Json<Value>) -> Json<Value> {
+        let input: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let unread = input["unread_events"].as_array().unwrap();
+        assert_eq!(input["trigger_event_id"], "2");
+        assert_eq!(
+            input["history"][0],
+            json!({"role":"assistant","content":"last reply"})
+        );
+        assert_eq!(unread.len(), 3);
+        assert_eq!(unread[0]["external_event_id"], "1");
+        assert_eq!(unread[0]["content"], json!({"text":"x".repeat(2037)}));
+        assert_eq!(unread[1]["actor"], "person");
+        assert_eq!(unread[1]["conversation_kind"], "group");
+        assert_eq!(unread[1]["relates_to"], "1");
+        assert_eq!(
+            unread[1]["content"],
+            json!({"text":"界".repeat(466),"truncated":true})
+        );
+        assert_eq!(unread[2]["content"], json!({"text":null,"truncated":true}));
+        Json(
+            json!({"id":"bounded","object":"chat.completion","created":1,"model":"mock-model",
+            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"read"}}]}),
+        )
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/chat/completions", post(complete));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = rig_core::providers::openai::OpenAIConfig::new("test-key")
+        .with_base_url(format!("http://{address}/v1"));
+    let driver = RigDriver::new(provider.client().chat("mock-model").erase());
+
+    let event = |id: &str, content: Value| -> Event {
+        serde_json::from_value(
+            json!({"account":"a","conversation":"room","external_event_id":id,
+            "kind":"message","actor":"person","conversation_kind":"group","relates_to":"1",
+            "content":content}),
+        )
+        .unwrap()
+    };
+    let unread = [
+        event("1", json!({"text":"x".repeat(2037)})),
+        event("2", json!({"text":"界".repeat(1000)})),
+        event("3", json!({"legacy_data":"y".repeat(2049)})),
+    ];
+    let history = [HistoryItem {
+        role: "assistant",
+        content: json!("last reply"),
+    }];
+    driver
+        .step_with_context(&TurnContext {
+            trigger: &unread[1],
+            unread: &unread,
+            history: &history,
+        })
+        .await
+        .unwrap();
+    assert_eq!(unread[1].content["text"], "界".repeat(1000));
+    server.abort();
+}
+
+#[tokio::test]
 async fn keeps_all_calls_in_provider_order_and_marks_truncation() {
     use axum::extract::State;
     use std::sync::{

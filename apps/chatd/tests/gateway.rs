@@ -12,7 +12,7 @@ impl Drop for Server {
 }
 
 #[test]
-fn authenticated_websocket_acknowledges_persisted_events() {
+fn authenticated_websocket_preserves_receipts_across_session_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "[server]\nlisten = '127.0.0.1:0'\n[storage]\npath = 'state.sqlite3'\n[logging]\ndirectory = 'logs'\n").unwrap();
@@ -43,25 +43,51 @@ fn authenticated_websocket_acknowledges_persisted_events() {
     use tungstenite::{Message, client::IntoClientRequest};
     let url = format!("ws://{addr}/v1/connect");
     assert!(tungstenite::connect(&url).is_err());
-    let mut request = url.into_client_request().unwrap();
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {}", token.trim()).parse().unwrap(),
-    );
-    let (mut socket, _) = tungstenite::connect(request).unwrap();
-    socket
-        .send(Message::Text(
-            r#"{"type":"hello","version":1,"accounts":["a"]}"#.into(),
-        ))
-        .unwrap();
-    let hello = socket.read().unwrap().into_text().unwrap();
-    assert!(hello.contains("hello_ack"), "{hello}");
+    let connect = || {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", token.trim()).parse().unwrap(),
+        );
+        let (mut socket, _) = tungstenite::connect(request).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+        }
+        socket
+            .send(Message::Text(
+                r#"{"type":"hello","version":1,"accounts":["a"]}"#.into(),
+            ))
+            .unwrap();
+        let hello = socket.read().unwrap().into_text().unwrap();
+        assert!(hello.contains("hello_ack"), "{hello}");
+        socket
+    };
+    let mut socket = connect();
     let event = r#"{"type":"event","account":"a","conversation":"room","external_event_id":"1","kind":"message","actor":"test","content":{}}"#;
     socket.send(Message::Text(event.into())).unwrap();
     let first = socket.read().unwrap();
     assert!(first.to_text().unwrap().contains("receipt"));
     socket.send(Message::Text(event.into())).unwrap();
     assert_eq!(first, socket.read().unwrap());
+    let mut replacement = connect();
+    match socket.read() {
+        Ok(Message::Close(_))
+        | Err(
+            tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ),
+        ) => {}
+        Err(tungstenite::Error::Io(error)) => assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+        )),
+        other => panic!("expected the replaced session to close, got {other:?}"),
+    }
+    replacement.send(Message::Text(event.into())).unwrap();
+    assert_eq!(first, replacement.read().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

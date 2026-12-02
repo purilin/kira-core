@@ -1,4 +1,4 @@
-use crate::inbox::Hint;
+use crate::event::Hint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {

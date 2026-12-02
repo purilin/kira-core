@@ -1,0 +1,252 @@
+use super::{Inbox, PendingEvent};
+use crate::{
+    catalog::Scope,
+    model::{ModelStep, RequestedCall, ToolExchange},
+    turn::{Effect, StepCommit, ToolDecision},
+};
+use serde_json::Value;
+
+pub(crate) struct Continuation {
+    pub trigger: PendingEvent,
+    pub batch: Vec<PendingEvent>,
+    pub proactive: bool,
+    pub exchanges: Vec<ToolExchange>,
+    pub attempts: usize,
+}
+
+impl Inbox {
+    pub(crate) async fn finish_turn(
+        &self,
+        pending: &PendingEvent,
+        batch: &[PendingEvent],
+        step: &ModelStep,
+        decisions: &[ToolDecision<'_>],
+        commit: StepCommit,
+    ) -> Result<(), sqlx::Error> {
+        let StepCommit {
+            step_no,
+            proactive,
+            keep_focus,
+            continue_turn,
+            provider_failed,
+        } = commit;
+        let seq = pending.seq;
+        let last = batch.last().map_or(seq, |event| event.seq);
+        let mut txn = self.0.begin().await?;
+        let has_actions = decisions
+            .iter()
+            .any(|decision| matches!(decision.effect, Effect::Send(_) | Effect::External(_)));
+        let has_watch = decisions
+            .iter()
+            .any(|decision| matches!(decision.effect, Effect::Watch(_)));
+        sqlx::query("INSERT INTO turns VALUES (?, ?, ?, ?)
+            ON CONFLICT(event_seq) DO UPDATE SET
+            outcome = CASE WHEN excluded.outcome = 'silent' THEN turns.outcome ELSE excluded.outcome END,
+            input_tokens = COALESCE(turns.input_tokens + excluded.input_tokens, turns.input_tokens, excluded.input_tokens),
+            output_tokens = COALESCE(turns.output_tokens + excluded.output_tokens, turns.output_tokens, excluded.output_tokens)")
+            .bind(seq)
+            .bind(if provider_failed {
+                "provider_failed"
+            } else if step.incomplete {
+                "incomplete"
+            } else if has_actions {
+                "action_recorded"
+            } else if has_watch {
+                "waiting"
+            } else {
+                "silent"
+            })
+            .bind(step.input_tokens.and_then(|n| i64::try_from(n).ok()))
+            .bind(step.output_tokens.and_then(|n| i64::try_from(n).ok()))
+            .execute(&mut *txn)
+            .await?;
+        for (ordinal, decision) in decisions.iter().enumerate() {
+            let data = match &decision.effect {
+                Effect::Found(results) => Some(results.to_string()),
+                _ => None,
+            };
+            sqlx::query("INSERT INTO tool_calls(event_seq, step_no, ordinal, call_id, name, status, result_data, arguments)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+                .bind(seq).bind(step_no).bind(ordinal as i64).bind(&decision.request.id)
+                .bind(&decision.request.name).bind(decision.effect.status()).bind(data)
+                .bind(decision.request.arguments.as_ref().map(Value::to_string))
+                .execute(&mut *txn).await?;
+            let payload = match &decision.effect {
+                Effect::Send(text) => Some(serde_json::json!({
+                    "client_id": pending.client_id, "account": pending.event.account,
+                    "conversation": pending.event.conversation, "text": text
+                })),
+                Effect::External(external) => {
+                    let (tool, arguments) = external.as_ref();
+                    Some(serde_json::json!({
+                        "client_id": tool.target.client_id, "account": tool.target.account,
+                        "conversation": tool.target.conversation, "tool": tool.spec.id,
+                        "arguments": arguments, "effect": tool.spec.effect,
+                        "origin": Scope {
+                            client_id: pending.client_id.clone(), account: pending.event.account.clone(),
+                            conversation: pending.event.conversation.clone(),
+                        }
+                    }))
+                }
+                _ => None,
+            };
+            if let Some(payload) = payload {
+                sqlx::query("INSERT INTO actions(event_seq, step_no, ordinal, payload, status) VALUES (?, ?, ?, ?, 'pending')")
+                    .bind(seq).bind(step_no).bind(ordinal as i64).bind(payload.to_string()).execute(&mut *txn).await?;
+            }
+        }
+        if step_no == 0 {
+            for event in batch {
+                sqlx::query("INSERT INTO turn_events(turn_id, event_seq) VALUES (?, ?)")
+                    .bind(seq)
+                    .bind(event.seq)
+                    .execute(&mut *txn)
+                    .await?;
+                sqlx::query("DELETE FROM pending_events WHERE seq = ?")
+                    .bind(event.seq)
+                    .execute(&mut *txn)
+                    .await?;
+            }
+            sqlx::query(
+            "DELETE FROM watches WHERE expires_at <= unixepoch() OR EXISTS(
+              SELECT 1 FROM turn_events te JOIN events e ON e.seq = te.event_seq
+              WHERE te.turn_id = ? AND e.seq > watches.after_seq AND e.client_id = watches.client_id
+                AND e.account = watches.account AND json_extract(e.payload, '$.conversation') = watches.conversation
+                AND json_extract(e.payload, '$.actor') = watches.actor
+                AND (watches.event_kind IS NULL OR watches.event_kind = json_extract(e.payload, '$.kind')))",
+        ).bind(seq).execute(&mut *txn).await?;
+        }
+        let mut waiting = false;
+        for watch in decisions.iter().filter_map(|d| match &d.effect {
+            Effect::Watch(watch) => Some(watch),
+            _ => None,
+        }) {
+            waiting = true;
+            sqlx::query(
+                "INSERT INTO watches(client_id, account, conversation, actor, after_seq, expires_at, event_kind)
+                 SELECT client_id, account, json_extract(payload, '$.conversation'), ?, ?, unixepoch() + ?, ?
+                 FROM events WHERE seq = ?
+                 ON CONFLICT(client_id, account, conversation, actor) DO UPDATE SET
+                   after_seq = excluded.after_seq, expires_at = excluded.expires_at, event_kind = excluded.event_kind",
+            ).bind(&watch.actor).bind(last).bind(watch.seconds).bind(&watch.event_kind).bind(seq).execute(&mut *txn).await?;
+        }
+        if waiting {
+            sqlx::query("DELETE FROM focus WHERE slot = 1")
+                .execute(&mut *txn)
+                .await?;
+        } else if step_no == 0 && keep_focus {
+            sqlx::query(
+                "INSERT INTO focus(slot, client_id, account, conversation, expires_at, after_seq)
+                 SELECT 1, client_id, account, json_extract(payload, '$.conversation'), unixepoch() + 120, ?
+                 FROM events WHERE seq = ?
+                 ON CONFLICT(slot) DO UPDATE SET
+                   client_id = excluded.client_id, account = excluded.account,
+                   conversation = excluded.conversation, expires_at = excluded.expires_at, after_seq = excluded.after_seq",
+            ).bind(last).bind(seq).execute(&mut *txn).await?;
+        }
+        if continue_turn {
+            sqlx::query("INSERT INTO turn_continuations(turn_id, next_step, attempts, proactive)
+                VALUES (?, ?, 1, ?) ON CONFLICT(turn_id) DO UPDATE SET next_step = excluded.next_step")
+                .bind(seq).bind(step_no + 1).bind(proactive).execute(&mut *txn).await?;
+        } else {
+            sqlx::query("DELETE FROM turn_continuations WHERE turn_id = ?")
+                .bind(seq)
+                .execute(&mut *txn)
+                .await?;
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn continuation(&self) -> Result<Option<Continuation>, sqlx::Error> {
+        let row: Option<(i64, i64, i64, bool)> = sqlx::query_as(
+            "SELECT turn_id, next_step, attempts, proactive FROM turn_continuations ORDER BY turn_id LIMIT 1",
+        ).fetch_optional(&self.0).await?;
+        let Some((id, next_step, attempts, proactive)) = row else {
+            return Ok(None);
+        };
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT e.seq, e.client_id, e.payload FROM turn_events te JOIN events e ON e.seq = te.event_seq
+             WHERE te.turn_id = ? ORDER BY e.seq",
+        ).bind(id).fetch_all(&self.0).await?;
+        let mut trigger = None;
+        let mut batch = Vec::new();
+        for (seq, client_id, payload) in rows {
+            if seq == id {
+                trigger = Some(Self::decode_pending(seq, client_id.clone(), &payload)?);
+            }
+            batch.push(Self::decode_pending(seq, client_id, &payload)?);
+        }
+        let trigger = trigger.ok_or(sqlx::Error::RowNotFound)?;
+        let mut exchanges = Vec::new();
+        for step_no in 0..next_step {
+            let calls: Vec<(Option<String>, String, Option<String>)> = sqlx::query_as(
+                "SELECT call_id, name, arguments FROM tool_calls WHERE event_seq = ? AND step_no = ? ORDER BY ordinal",
+            ).bind(id).bind(step_no).fetch_all(&self.0).await?;
+            let calls = calls
+                .into_iter()
+                .map(|(id, name, args)| {
+                    let arguments = args
+                        .map(|args| serde_json::from_str(&args))
+                        .transpose()
+                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+                    Ok::<_, sqlx::Error>(RequestedCall {
+                        id,
+                        name,
+                        arguments,
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let results = self.tool_results(id, step_no).await?;
+            exchanges.push(ToolExchange { calls, results });
+        }
+        Ok(Some(Continuation {
+            trigger,
+            batch,
+            proactive,
+            exchanges,
+            attempts: attempts as usize,
+        }))
+    }
+
+    pub(crate) async fn count_continuation_attempt(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE turn_continuations SET attempts = attempts + 1 WHERE turn_id = ?")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn abandon_continuation(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM turn_continuations WHERE turn_id = ?")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn tool_results(
+        &self,
+        turn_id: i64,
+        step_no: i64,
+    ) -> Result<Vec<Value>, sqlx::Error> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT t.status, COALESCE(t.result_data, a.result_data)
+             FROM tool_calls t LEFT JOIN actions a USING(event_seq, step_no, ordinal)
+             WHERE t.event_seq = ? AND t.step_no = ? ORDER BY t.ordinal",
+        )
+        .bind(turn_id)
+        .bind(step_no)
+        .fetch_all(&self.0)
+        .await?;
+        rows.into_iter()
+            .map(|(status, data)| {
+                let data = data
+                    .map(|data| serde_json::from_str::<Value>(&data))
+                    .transpose()
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+                Ok(serde_json::json!({"status":status,"data":data}))
+            })
+            .collect()
+    }
+}

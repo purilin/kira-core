@@ -1,7 +1,7 @@
 use crate::{
     catalog::{CatalogTool, Scope, ToolSpec},
     context::HistoryItem,
-    inbox::{Event, Hint},
+    event::{Event, Hint},
     turn::{Action, ActionStatus, TurnOutcome},
 };
 use serde_json::Value;
