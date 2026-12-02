@@ -56,6 +56,7 @@ pub struct Model {
     pub provider: String,
     pub name: String,
     pub base_url: Option<String>,
+    pub input_modalities: Vec<String>,
 }
 
 impl Default for Model {
@@ -64,6 +65,7 @@ impl Default for Model {
             provider: "openai".into(),
             name: String::new(),
             base_url: None,
+            input_modalities: vec!["text".into()],
         }
     }
 }
@@ -210,6 +212,16 @@ impl Config {
         if config.model.provider != "openai" {
             return Err("model.provider: expected openai".into());
         }
+        let valid_modalities = match config.model.input_modalities.as_slice() {
+            [text] => text == "text",
+            [first, second] => {
+                (first == "text" && second == "image") || (first == "image" && second == "text")
+            }
+            _ => false,
+        };
+        if !valid_modalities {
+            return Err("model.input_modalities: expected text and optionally image".into());
+        }
         if config.attention.policy != "attention-default" {
             return Err("attention.policy: expected attention-default".into());
         }
@@ -233,5 +245,24 @@ impl Config {
             return Err("turn: model and tool limits must be positive".into());
         }
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn accepts_explicit_image_input() {
+        Config::parse("[model]\ninput_modalities = ['text', 'image']").unwrap();
+    }
+
+    #[test]
+    fn rejects_unsupported_or_ambiguous_input_modalities() {
+        for modalities in ["[]", "['image']", "['text', 'audio']", "['text', 'text']"] {
+            let config = format!("[model]\ninput_modalities = {modalities}");
+            let error = Config::parse(&config).unwrap_err();
+            assert!(error.starts_with("model.input_modalities:"), "{error}");
+        }
     }
 }

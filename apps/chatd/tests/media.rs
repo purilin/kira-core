@@ -1,0 +1,429 @@
+use axum::{Json, Router, extract::State, routing::post};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, ErrorKind},
+    net::TcpStream,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::{sync::mpsc, task::JoinHandle};
+use tungstenite::{Message, WebSocket, client::IntoClientRequest, stream::MaybeTlsStream};
+use uuid::Uuid;
+
+const RED_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 203, 161, 10, 0, 3,
+    48, 1, 43, 72, 251, 142, 197, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const RED_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4y6EKAAMwAStI+47FAAAAAElFTkSuQmCC";
+const BLUE_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 16, 180, 253, 13, 0, 1,
+    172, 1, 74, 33, 160, 69, 160, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const BLUE_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQtP0NAAGsAUohoEWgAAAAAElFTkSuQmCC";
+const QUESTION: &str = "Which of these screenshots is different?";
+
+type Adapter = WebSocket<MaybeTlsStream<TcpStream>>;
+
+struct Chatd {
+    socket: Adapter,
+    requests: mpsc::UnboundedReceiver<Value>,
+    child: Child,
+    provider: JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Chatd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.provider.abort();
+    }
+}
+
+impl Chatd {
+    async fn start(allow_images: bool, offer_fetch: bool) -> (Self, Value) {
+        async fn completion(
+            State(requests): State<mpsc::UnboundedSender<Value>>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            requests.send(body).unwrap();
+            Json(json!({
+                "id":"first-completion","object":"chat.completion","created":1,"model":"mock-model",
+                "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
+                    "tool_calls":[{"id":"send","type":"function","function":{"name":"message_send",
+                        "arguments":"{\"text\":\"Received the request\"}"}}]}}]
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_addr = listener.local_addr().unwrap();
+        let (capture, requests) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(completion))
+            .with_state(capture);
+        let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chatd.toml");
+        let modalities = if allow_images {
+            "input_modalities = [\"text\", \"image\"]"
+        } else {
+            ""
+        };
+        std::fs::write(&path, format!(
+            "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='media.sqlite3'\n[logging]\ndirectory='logs'\n[attention]\nbackground_check_interval_secs=1\n[model]\nname='mock-model'\nbase_url='http://{provider_addr}/v1'\n{modalities}\n"
+        ))
+        .unwrap();
+        let command = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chatd"));
+            cmd.arg("--config")
+                .arg(&path)
+                .env("OPENAI_API_KEY", "fake-key");
+            cmd
+        };
+        let issued = command()
+            .args(["clients", "issue", "image-adapter"])
+            .output()
+            .unwrap();
+        assert!(
+            issued.status.success(),
+            "{}",
+            String::from_utf8_lossy(&issued.stderr)
+        );
+        let token = String::from_utf8(issued.stdout).unwrap();
+        let mut child = command()
+            .arg("serve")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addr = line.trim().strip_prefix("listening=").unwrap();
+        let mut request = format!("ws://{addr}/v1/connect")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", token.trim()).parse().unwrap(),
+        );
+        let (mut socket, _) = tungstenite::connect(request).unwrap();
+        set_read_timeout(&mut socket, Duration::from_secs(6));
+        let mut hello =
+            json!({"type":"hello","version":1,"accounts":["bot"],"tools":["message.send"]});
+        if offer_fetch {
+            hello["media"] = json!({"fetch":true});
+        }
+        send_json(&mut socket, hello);
+        let hello_ack = read_json(&mut socket);
+        assert_eq!(hello_ack["type"], "hello_ack");
+        (
+            Self {
+                socket,
+                requests,
+                child,
+                provider,
+                _dir: dir,
+            },
+            hello_ack,
+        )
+    }
+
+    fn publish(&mut self, event: Value) {
+        send_json(&mut self.socket, event);
+        assert_eq!(read_json(&mut self.socket)["type"], "receipt");
+    }
+
+    fn media_requests(&mut self, count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|_| {
+                let request = read_json(&mut self.socket);
+                assert_eq!(request["type"], "media.request");
+                assert_eq!(request["account"], "bot");
+                assert_eq!(request["max_bytes"], 8 * 1024 * 1024);
+                request
+            })
+            .collect()
+    }
+
+    fn finish_action(&mut self) -> Value {
+        let action = read_json(&mut self.socket);
+        assert_eq!(action["type"], "action");
+        assert_eq!(action["tool"], "message.send");
+        assert_eq!(action["arguments"]["text"], "Received the request");
+        send_json(
+            &mut self.socket,
+            json!({"type":"result","action_id": action["action_id"],"ok":true}),
+        );
+        self.requests
+            .try_recv()
+            .expect("provider should have received the completion")
+    }
+}
+
+fn send_json(socket: &mut Adapter, frame: Value) {
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .unwrap();
+}
+
+fn read_json(socket: &mut Adapter) -> Value {
+    let frame = socket.read().unwrap();
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+}
+
+fn set_read_timeout(socket: &mut Adapter, timeout: Duration) {
+    let MaybeTlsStream::Plain(stream) = socket.get_mut() else {
+        panic!("test requires a local plain WebSocket");
+    };
+    stream.set_read_timeout(Some(timeout)).unwrap();
+}
+
+fn image_part(reference: &str) -> Value {
+    json!({"type":"image","mime":"image/png","media_ref":reference})
+}
+
+fn message(id: &str, conversation: &str, hint: &str, parts: Vec<Value>) -> Value {
+    json!({"type":"event","account":"bot","conversation":conversation,"external_event_id":id,
+        "kind":"message","actor":"alice","hint":hint,"delivery":"immediate",
+        "content":{"text":QUESTION,"parts":parts}
+    })
+}
+
+fn send_image(socket: &mut Adapter, request: &Value, image: &[u8]) {
+    let request_id = request["request_id"].as_str().unwrap();
+    let id = Uuid::parse_str(request_id).unwrap();
+    send_json(
+        socket,
+        json!({"type":"media.begin","request_id":request_id,
+        "mime":"image/png","size_bytes":image.len()}),
+    );
+    for (index, bytes) in image.chunks(30).enumerate() {
+        let mut frame = id.as_bytes().to_vec();
+        frame.extend_from_slice(&(index as u32).to_be_bytes());
+        frame.extend_from_slice(bytes);
+        socket.send(Message::Binary(frame.into())).unwrap();
+    }
+    send_json(socket, json!({"type":"media.end","request_id":request_id}));
+}
+
+fn user_parts(request: &Value) -> &[Value] {
+    let input = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    input["content"]
+        .as_array()
+        .expect("model should receive ordered native content parts")
+}
+
+fn image_urls(parts: &[Value]) -> Vec<&str> {
+    parts
+        .iter()
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_negotiates_media_with_opted_in_adapters() {
+    let (_host, ack) = Chatd::start(false, true).await;
+    assert_eq!(
+        ack["media"],
+        json!({"version":1,"max_chunk_bytes":262144,"max_image_bytes":8388608})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_adapter_can_use_an_image_enabled_host() {
+    let (mut host, ack) = Chatd::start(true, false).await;
+    assert!(ack.get("media").is_none());
+    let mut text_only = message("legacy", "direct", "wake", Vec::new());
+    text_only["content"] = json!({"text": QUESTION});
+    host.publish(text_only);
+    let request = host.finish_action();
+    assert!(request.to_string().contains(QUESTION));
+    assert!(!request.to_string().contains("image_url"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_native_images_in_part_order_even_when_downloads_finish_in_reverse() {
+    let (mut host, ack) = Chatd::start(true, true).await;
+    assert_eq!(ack["media"]["version"], 1);
+    host.publish(message(
+        "active",
+        "direct",
+        "wake",
+        vec![
+            image_part("fixture-one"),
+            json!({"type":"text","text":QUESTION}),
+            image_part("fixture-two"),
+        ],
+    ));
+    let mut requests = host.media_requests(2);
+    requests.sort_by_key(|request| request["part_index"].as_u64().unwrap());
+    assert_eq!(requests[0]["media_ref"], "fixture-one");
+    assert_eq!(requests[1]["media_ref"], "fixture-two");
+    assert_eq!(requests[0]["external_event_id"], "active");
+    send_image(&mut host.socket, &requests[1], BLUE_PNG);
+    send_image(&mut host.socket, &requests[0], RED_PNG);
+
+    let provider_request = host.finish_action();
+    let parts = user_parts(&provider_request);
+    assert_eq!(image_urls(parts), [RED_DATA_URL, BLUE_DATA_URL]);
+    let question_index = parts
+        .iter()
+        .position(|part| {
+            part["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(QUESTION))
+        })
+        .unwrap();
+    assert!(
+        parts[..question_index]
+            .iter()
+            .any(|part| part["image_url"]["url"] == RED_DATA_URL)
+    );
+    assert!(
+        parts[question_index + 1..]
+            .iter()
+            .any(|part| part["image_url"]["url"] == BLUE_DATA_URL)
+    );
+    let payload = provider_request.to_string();
+    assert_eq!(payload.matches(QUESTION).count(), 1);
+    assert!(payload.contains("alice"));
+    assert!(payload.contains("active"));
+    assert!(!payload.contains("fixture-one"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_image_does_not_block_another_image_or_the_reply() {
+    let (mut host, _) = Chatd::start(true, true).await;
+    host.publish(message(
+        "partial",
+        "direct",
+        "wake",
+        vec![
+            image_part("expired"),
+            json!({"type":"text","text":QUESTION}),
+            image_part("available"),
+        ],
+    ));
+    for request in host.media_requests(2) {
+        if request["media_ref"] == "expired" {
+            send_json(
+                &mut host.socket,
+                json!({"type":"media.error","request_id":request["request_id"],"code":"expired"}),
+            );
+        } else {
+            send_image(&mut host.socket, &request, BLUE_PNG);
+        }
+    }
+    let provider_request = host.finish_action();
+    let parts = user_parts(&provider_request);
+    assert_eq!(image_urls(parts), [BLUE_DATA_URL]);
+    assert!(parts.iter().any(|part| {
+        part["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("expired"))
+    }));
+    assert_eq!(provider_request.to_string().matches(QUESTION).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_references_fetch_images_only_within_the_origin_conversation() {
+    let (mut host, _) = Chatd::start(true, true).await;
+    let mut original = message(
+        "photo",
+        "original-room",
+        "background",
+        vec![image_part("photo-ref")],
+    );
+    original["content"].as_object_mut().unwrap().remove("text");
+    host.publish(original);
+
+    let reference = |id, room| {
+        let mut event = message(
+            id,
+            room,
+            "wake",
+            vec![json!({"type":"text","text":QUESTION})],
+        );
+        event["relates_to"] = json!("photo");
+        event
+    };
+    host.publish(reference("other-room-reference", "other-room"));
+    let outside_room = host.finish_action().to_string();
+    assert!(outside_room.contains(QUESTION));
+    assert!(!outside_room.contains("original-room"));
+    assert!(!outside_room.contains("image_url"));
+
+    host.publish(reference("same-room-reference", "original-room"));
+    let requests = host.media_requests(1);
+    assert_eq!(requests[0]["external_event_id"], "photo");
+    assert_eq!(requests[0]["conversation"], "original-room");
+    send_image(&mut host.socket, &requests[0], RED_PNG);
+    assert_eq!(
+        image_urls(user_parts(&host.finish_action())),
+        [RED_DATA_URL]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retracted_reference_is_removed_before_calling_the_model() {
+    let (mut host, _) = Chatd::start(true, true).await;
+    let mut original = message(
+        "original",
+        "room",
+        "background",
+        vec![image_part("to-retract")],
+    );
+    original["content"].as_object_mut().unwrap().remove("text");
+    host.publish(original);
+
+    let mut reply = message(
+        "reply",
+        "room",
+        "wake",
+        vec![json!({"type":"text","text":QUESTION})],
+    );
+    reply["relates_to"] = json!("original");
+    host.publish(reply);
+    let requests = host.media_requests(1);
+    assert_eq!(requests[0]["external_event_id"], "original");
+
+    host.publish(json!({"type":"event","account":"bot","conversation":"room",
+        "external_event_id":"retract","kind":"message.retract","actor":"alice",
+        "hint":"background","delivery":"immediate","relates_to":"original","content":{}}));
+    send_image(&mut host.socket, &requests[0], RED_PNG);
+
+    let request = host.finish_action().to_string();
+    assert!(!request.contains("image_url"));
+    assert!(request.contains(QUESTION));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_images_do_not_fetch_or_invoke_the_model() {
+    let (mut host, _) = Chatd::start(true, true).await;
+    for n in 0..100 {
+        host.publish(message(
+            &n.to_string(),
+            "background",
+            "background",
+            vec![image_part("unused")],
+        ));
+    }
+    set_read_timeout(&mut host.socket, Duration::from_millis(1350));
+    assert!(matches!(
+        host.socket.read(), Err(tungstenite::Error::Io(error))
+        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    ));
+    assert!(matches!(
+        host.requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}

@@ -4,11 +4,16 @@ use crate::{
     catalog::{OfferedTool, PlatformActivity},
     context::TurnContext,
     event::Event,
+    media::{InputPart, history_content},
 };
 use serde_json::{Value, json};
 use std::future::Future;
 
 pub trait ModelDriver {
+    fn supports_images(&self) -> bool {
+        false
+    }
+
     fn step(&self, event: &Event) -> impl Future<Output = Result<ModelStep, String>> + Send;
 
     fn step_with_context(
@@ -48,6 +53,7 @@ pub struct ToolExchange {
 
 pub struct ModelRequest<'a> {
     pub context: &'a TurnContext<'a>,
+    pub media_input: Option<&'a [InputPart]>,
     pub tools: &'a [OfferedTool],
     pub exchanges: &'a [ToolExchange],
     pub platforms: &'a [String],
@@ -64,27 +70,53 @@ impl ModelRequest<'_> {
             .iter()
             .map(event_for_prompt)
             .collect::<Vec<_>>();
-        json!({
-            "history": self.context.history,
-            "unread_events": unread,
-            "trigger_event_id": self.context.trigger.external_event_id,
-            "platforms": self.platforms,
-            "platform_activity": self.activity,
-        })
+        let mut metadata = context_metadata(self.context, self.platforms, self.activity);
+        metadata["unread_events"] = json!(unread);
+        metadata
     }
 }
 
-fn event_for_prompt(event: &Event) -> Value {
+pub(crate) fn context_metadata(
+    context: &TurnContext<'_>,
+    platforms: &[String],
+    activity: &[PlatformActivity],
+) -> Value {
+    let history: Vec<_> = context
+        .history
+        .iter()
+        .map(|item| {
+            let mut entry = json!(item);
+            if item.role == "participant"
+                && let Some(content) = item.content.get("content").and_then(history_content)
+            {
+                entry["content"]["content"] = content;
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "history": history,
+        "trigger_event_id": context.trigger.external_event_id,
+        "platforms": platforms,
+        "platform_activity": activity,
+    })
+}
+
+pub(crate) fn event_for_prompt(event: &Event) -> Value {
     const MAX_CONTENT_BYTES: usize = 2048;
     const EXCERPT_BYTES: usize = 1400;
 
     let mut data = json!(event);
-    if event.content.to_string().len() > MAX_CONTENT_BYTES {
+    let structured = history_content(&event.content);
+    let content = structured.as_ref().unwrap_or(&event.content);
+    if content.to_string().len() > MAX_CONTENT_BYTES {
         let excerpt = event.content["text"].as_str().map(|text| {
             let end = text.floor_char_boundary(text.len().min(EXCERPT_BYTES));
             &text[..end]
         });
         data["content"] = json!({"text": excerpt, "truncated": true});
+    } else if let Some(structured) = structured {
+        data["content"] = structured;
     }
     data
 }

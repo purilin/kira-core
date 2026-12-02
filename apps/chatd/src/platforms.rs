@@ -1,15 +1,20 @@
 //! Online platform capabilities and the channel to each active client session.
 
+pub(crate) mod media;
+
 use chat_core::{
     catalog::{Scope, ToolSpec},
+    media::{IMAGE_TIMEOUT, ImageRequest, ImageStatus},
     turn::{Action, ActionStatus},
 };
+use media::{MediaDispatch, validate_image};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, mpsc, oneshot};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 pub(crate) struct Dispatch {
@@ -21,6 +26,7 @@ pub(crate) struct Session {
     pub(crate) id: Uuid,
     pub(crate) replaced: oneshot::Sender<()>,
     pub(crate) actions: mpsc::Sender<Dispatch>,
+    pub(crate) media: Option<mpsc::Sender<MediaDispatch>>,
     pub(crate) label: String,
     pub(crate) accounts: HashSet<String>,
     pub(crate) capabilities: HashMap<String, ToolSpec>,
@@ -110,5 +116,31 @@ impl PlatformSessions {
             Ok(Ok(status)) => status,
             _ => ActionStatus::Unknown,
         }
+    }
+
+    pub(crate) async fn fetch_image(&self, request: &ImageRequest) -> Result<Vec<u8>, ImageStatus> {
+        let deadline = Instant::now() + IMAGE_TIMEOUT;
+        tokio::time::timeout_at(deadline, async {
+            let (completion, result) = oneshot::channel();
+            {
+                let sessions = self.sessions.lock().await;
+                let channel = sessions
+                    .get(&request.scope.client_id)
+                    .filter(|session| session.accounts.contains(&request.scope.account))
+                    .and_then(|session| session.media.as_ref())
+                    .ok_or(ImageStatus::Unavailable)?;
+                channel
+                    .try_send(MediaDispatch {
+                        request: request.clone(),
+                        completion,
+                        deadline,
+                    })
+                    .map_err(|_| ImageStatus::Unavailable)?;
+            }
+            let bytes = result.await.map_err(|_| ImageStatus::Unavailable)??;
+            validate_image(bytes, request.mime).await
+        })
+        .await
+        .map_err(|_| ImageStatus::Timeout)?
     }
 }

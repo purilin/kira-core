@@ -1,16 +1,53 @@
 //! Encode a core model request as Rig messages and tool definitions.
 
-use chat_core::model::ModelRequest;
+use chat_core::{
+    media::{ImageMime, InputPart},
+    model::ModelRequest,
+};
 use rig_core::{
     completion::{CompletionRequest, request::ToolDefinition},
-    message::{AssistantContent, AssistantMessage, CallId, Message, ToolName},
+    message::{
+        AssistantContent, AssistantMessage, CallId, ImageMediaType, Message, ToolName, UserContent,
+    },
 };
+
+fn user_message(request: &ModelRequest<'_>) -> Message {
+    let Some(parts) = request.media_input else {
+        return Message::user(request.text_context().to_string());
+    };
+    if parts.iter().all(|part| matches!(part, InputPart::Text(_))) {
+        let text = parts
+            .iter()
+            .filter_map(|part| match part {
+                InputPart::Text(text) => Some(text.as_str()),
+                InputPart::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Message::user(text);
+    }
+    Message::User {
+        content: parts
+            .iter()
+            .map(|part| match part {
+                InputPart::Text(text) => UserContent::text(text),
+                InputPart::Image { mime, bytes } => {
+                    let media_type = match mime {
+                        ImageMime::Png => ImageMediaType::PNG,
+                        ImageMime::Jpeg => ImageMediaType::JPEG,
+                    };
+                    UserContent::image_raw(bytes.clone(), Some(media_type), None)
+                }
+            })
+            .collect(),
+    }
+}
 
 pub(super) fn completion(
     request: &ModelRequest<'_>,
     preamble: &str,
 ) -> Result<CompletionRequest, String> {
-    let mut completion = CompletionRequest::new(request.text_context().to_string())
+    let mut completion = CompletionRequest::new(user_message(request))
         .preamble(preamble)
         .max_tokens(1024);
     for tool in request.tools {

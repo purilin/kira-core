@@ -4,6 +4,7 @@ pub mod config;
 pub mod context;
 pub mod event;
 pub mod inbox;
+pub mod media;
 pub mod model;
 pub mod plugin;
 pub mod turn;

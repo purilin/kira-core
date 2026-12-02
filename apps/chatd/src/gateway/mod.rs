@@ -1,6 +1,9 @@
 use crate::{
     digest,
-    platforms::{Dispatch, PlatformSessions, Session},
+    platforms::{
+        Dispatch, PlatformSessions, Session,
+        media::{MAX_CHUNK_BYTES, MediaDispatch, Upload},
+    },
 };
 use axum::{
     Router,
@@ -16,6 +19,7 @@ use chat_core::{
     catalog::{Scope, ToolSpec, matches_schema},
     event::{Delivery, Event},
     inbox::Inbox,
+    media::{ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN},
     plugin::PluginRegistry,
     turn::ActionStatus,
 };
@@ -60,6 +64,8 @@ enum Frame {
         tools: HashSet<String>,
         #[serde(default)]
         capabilities: Vec<ToolSpec>,
+        #[serde(default)]
+        media: MediaCapabilities,
     },
     Event(Event),
     Result {
@@ -70,6 +76,30 @@ enum Frame {
         #[serde(default)]
         error: Option<Value>,
     },
+    #[serde(rename = "media.begin")]
+    MediaBegin {
+        request_id: Uuid,
+        #[serde(default)]
+        mime: Value,
+        #[serde(default)]
+        size_bytes: Value,
+    },
+    #[serde(rename = "media.end")]
+    MediaEnd {
+        request_id: Uuid,
+    },
+    #[serde(rename = "media.error")]
+    MediaError {
+        request_id: Uuid,
+        #[serde(default)]
+        code: Value,
+    },
+}
+
+#[derive(Default, Deserialize)]
+struct MediaCapabilities {
+    #[serde(default)]
+    fetch: bool,
 }
 
 async fn connect(
@@ -111,6 +141,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         accounts,
         tools,
         capabilities,
+        media,
     }) = serde_json::from_str(&text)
     else {
         send(&mut socket, json!({"type":"error","code":"invalid_hello"})).await;
@@ -137,6 +168,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let session = Uuid::new_v4();
     let (sender, mut replaced) = oneshot::channel();
     let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
+    let (media_requests, mut pending_media) = mpsc::channel::<MediaDispatch>(MAX_IMAGES_PER_TURN);
+    let mut uploads = HashMap::<Uuid, Upload>::new();
     let mut results: HashMap<i64, (oneshot::Sender<ActionStatus>, Option<Value>)> = HashMap::new();
     gateway
         .platforms
@@ -146,26 +179,40 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 id: session,
                 replaced: sender,
                 actions,
+                media: media.fetch.then_some(media_requests),
                 label,
                 accounts: accounts.clone(),
                 capabilities: available.clone(),
             },
         )
         .await;
-    if send(
-        &mut socket,
-        json!({"type":"hello_ack","version":1,"client_id":client}),
-    )
-    .await
-    {
+    let mut ack = json!({"type":"hello_ack","version":1,"client_id":client});
+    if media.fetch {
+        ack["media"] = json!({
+            "version": 1,
+            "max_chunk_bytes": MAX_CHUNK_BYTES,
+            "max_image_bytes": MAX_IMAGE_BYTES
+        });
+    }
+    if send(&mut socket, ack).await {
         let mut timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(15),
             Duration::from_secs(15),
         );
         loop {
+            uploads.retain(|_, upload| !upload.completion.is_closed());
+            let next_deadline = uploads.values().map(|upload| upload.deadline).min();
             tokio::select! {
                 biased;
                 _ = &mut replaced => break,
+                _ = tokio::time::sleep_until(next_deadline.unwrap_or_else(tokio::time::Instant::now)), if next_deadline.is_some() => {
+                    let now = tokio::time::Instant::now();
+                    while let Some(id) = uploads.iter()
+                        .find_map(|(id, upload)| (upload.deadline <= now).then_some(*id))
+                    {
+                        fail_upload(&mut uploads, id, ImageStatus::Timeout);
+                    }
+                }
                 _ = timer.tick() => {
                     if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
                         || socket.send(Message::Ping(Default::default())).await.is_err() {
@@ -212,6 +259,30 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     results.retain(|_, (sender, _)| !sender.is_closed());
                     results.insert(id, (completion, result_schema));
                 }
+                outbound = pending_media.recv(), if media.fetch => {
+                    let Some(dispatch) = outbound else { break };
+                    if dispatch.completion.is_closed() || dispatch.deadline <= tokio::time::Instant::now() {
+                        continue;
+                    }
+                    if uploads.len() >= MAX_IMAGES_PER_TURN
+                        || !accounts.contains(&dispatch.request.scope.account)
+                        || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
+                        || gateway.platforms.current(&client, session).await.is_none()
+                    {
+                        let _ = dispatch.completion.send(Err(ImageStatus::Unavailable));
+                        continue;
+                    }
+                    let request_id = Uuid::new_v4();
+                    let frame = dispatch.frame(request_id);
+                    match tokio::time::timeout_at(dispatch.deadline, send(&mut socket, frame)).await {
+                        Ok(true) => { uploads.insert(request_id, Upload::new(dispatch)); }
+                        Ok(false) => break,
+                        Err(_) => {
+                            let _ = dispatch.completion.send(Err(ImageStatus::Timeout));
+                            break;
+                        }
+                    }
+                }
                 frame = socket.recv() => match frame {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str(&text) {
@@ -228,8 +299,46 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                 let response = handle_event(&gateway, &client, &digest, session, &accounts, &event).await;
                                 if !send(&mut socket, response).await { break; }
                             }
+                            Ok(Frame::MediaBegin { request_id, mime, size_bytes }) if media.fetch => {
+                                if let Some(upload) = uploads.get_mut(&request_id) {
+                                    let result = match (mime.as_str(), size_bytes.as_u64()) {
+                                        (Some(mime), Some(size)) => upload.begin(mime, size),
+                                        _ => Err(ImageStatus::Invalid),
+                                    };
+                                    if let Err(reason) = result {
+                                        fail_upload(&mut uploads, request_id, reason);
+                                    }
+                                }
+                            }
+                            Ok(Frame::MediaEnd { request_id }) if media.fetch => {
+                                if let Some(upload) = uploads.remove(&request_id) {
+                                    let active = gateway.platforms.current(&client, session).await;
+                                    if active.is_some() && matches!(
+                                        gateway.inbox.authenticate(&digest).await,
+                                        Ok(Some(_))
+                                    ) {
+                                        upload.end();
+                                    } else {
+                                        upload.fail(ImageStatus::Unavailable);
+                                    }
+                                }
+                            }
+                            Ok(Frame::MediaError { request_id, code }) if media.fetch => {
+                                let reason = match code.as_str().unwrap_or("invalid") {
+                                    "expired" => ImageStatus::Expired,
+                                    "too_large" => ImageStatus::TooLarge,
+                                    "invalid" => ImageStatus::Invalid,
+                                    "unsupported" => ImageStatus::Unsupported,
+                                    "timeout" => ImageStatus::Timeout,
+                                    _ => ImageStatus::Unavailable,
+                                };
+                                fail_upload(&mut uploads, request_id, reason);
+                            }
                             _ => if !send(&mut socket, json!({"type":"error","code":"invalid_event"})).await { break; },
                         }
+                    }
+                    Some(Ok(Message::Binary(bytes))) if media.fetch => {
+                        receive_media_chunk(&mut uploads, &bytes);
                     }
                     None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
                     _ => {}
@@ -238,6 +347,29 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         }
     }
     gateway.platforms.remove_if_current(&client, session).await;
+}
+
+fn fail_upload(uploads: &mut HashMap<Uuid, Upload>, request_id: Uuid, reason: ImageStatus) {
+    if let Some(upload) = uploads.remove(&request_id) {
+        upload.fail(reason);
+    }
+}
+
+fn receive_media_chunk(uploads: &mut HashMap<Uuid, Upload>, frame: &[u8]) {
+    let Some((id, payload)) = frame.split_first_chunk::<16>() else {
+        return;
+    };
+    let request_id = Uuid::from_bytes(*id);
+    let Some(upload) = uploads.get_mut(&request_id) else {
+        return;
+    };
+    let result = match payload.split_first_chunk::<4>() {
+        Some((number, bytes)) => upload.push(u32::from_be_bytes(*number), bytes),
+        None => Err(ImageStatus::Invalid),
+    };
+    if let Err(reason) = result {
+        fail_upload(uploads, request_id, reason);
+    }
 }
 
 async fn handle_event(

@@ -21,7 +21,7 @@ impl Inbox {
         batch: &[PendingEvent],
         step: &ModelStep,
         decisions: &[ToolDecision<'_>],
-        commit: StepCommit,
+        commit: StepCommit<'_>,
     ) -> Result<(), sqlx::Error> {
         let StepCommit {
             step_no,
@@ -29,6 +29,7 @@ impl Inbox {
             keep_focus,
             continue_turn,
             provider_failed,
+            image_sources,
         } = commit;
         let seq = pending.seq;
         let last = batch.last().map_or(seq, |event| event.seq);
@@ -60,6 +61,14 @@ impl Inbox {
             .bind(step.output_tokens.and_then(|n| i64::try_from(n).ok()))
             .execute(&mut *txn)
             .await?;
+        for source in image_sources {
+            sqlx::query(
+                "INSERT INTO turn_image_sources(turn_id, source_seq, part_index, used) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(turn_id, source_seq, part_index) DO UPDATE SET used = max(used, excluded.used)",
+            )
+            .bind(seq).bind(source.seq).bind(source.part_index).bind(source.used)
+            .execute(&mut *txn).await?;
+        }
         for (ordinal, decision) in decisions.iter().enumerate() {
             let data = match &decision.effect {
                 Effect::Found(results) => Some(results.to_string()),

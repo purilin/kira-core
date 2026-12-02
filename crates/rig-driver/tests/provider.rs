@@ -184,3 +184,87 @@ async fn keeps_all_calls_in_provider_order_and_marks_truncation() {
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     server.abort();
 }
+
+#[tokio::test]
+async fn sends_ordered_native_images_before_replayed_tool_results() {
+    use chat_core::{
+        catalog::OfferedTool,
+        context::TurnContext,
+        media::{ImageMime, InputPart},
+        model::{ModelRequest, RequestedCall, ToolExchange},
+    };
+
+    async fn complete(Json(request): Json<Value>) -> Json<Value> {
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AQID","detail":"auto"}},
+                {"type":"text","text":"Compare these two"},
+                {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BAUG","detail":"auto"}}
+            ])
+        );
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "lookup-1");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "lookup-1");
+        assert_eq!(messages[3]["content"], "\"found\"");
+        assert_eq!(request["tools"][0]["function"]["name"], "message_send");
+        Json(json!({
+            "id":"response", "object":"chat.completion", "created":1, "model":"mock-model",
+            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"read"}}]
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/chat/completions", post(complete));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = rig_core::providers::openai::OpenAIConfig::new("test-key")
+        .with_base_url(format!("http://{address}/v1"));
+    let driver = RigDriver::new(provider.client().chat("mock-model").erase());
+    let trigger = serde_json::from_value::<Event>(json!({
+        "account":"a","conversation":"room","external_event_id":"1",
+        "kind":"message","actor":"person","content":{"text":"Compare these two"}
+    }))
+    .unwrap();
+    let result = driver
+        .complete(&ModelRequest {
+            context: &TurnContext {
+                trigger: &trigger,
+                unread: std::slice::from_ref(&trigger),
+                history: &[],
+            },
+            media_input: Some(&[
+                InputPart::Image {
+                    mime: ImageMime::Png,
+                    bytes: vec![1, 2, 3],
+                },
+                InputPart::Text("Compare these two".into()),
+                InputPart::Image {
+                    mime: ImageMime::Jpeg,
+                    bytes: vec![4, 5, 6],
+                },
+            ]),
+            tools: &[OfferedTool {
+                name: "message_send".into(),
+                description: "Send a conversation message".into(),
+                schema: json!({"type":"object"}),
+            }],
+            exchanges: &[ToolExchange {
+                calls: vec![RequestedCall {
+                    id: Some("lookup-1".into()),
+                    name: "tools_find".into(),
+                    arguments: Some(json!({})),
+                }],
+                results: vec![json!("found")],
+            }],
+            platforms: &[],
+            activity: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.text, "read");
+    server.abort();
+}

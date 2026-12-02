@@ -2,7 +2,7 @@
 
 适配器连接 `/v1/connect`，HTTP 握手附 `Authorization: Bearer <token>`。通过 `chatd clients issue <label>` 签发令牌。连接后客户端先发 hello，再等待 hello_ack。平台凭据由适配器管理，模型凭据由 chatd 的 `OPENAI_API_KEY` 提供。
 
-图文消息的事件格式、按需取图和主模型接入见 [多模态接入设计](multimodal-protocol.md)。
+适配器可在 `hello` 中声明 `"media":{"fetch":true}`，用 `content.parts` 上报图文并响应 Core 的按需取图。握手、分块格式和模型配置见 [多模态接入](multimodal-protocol.md)。
 
 ## 接收和会话节奏
 

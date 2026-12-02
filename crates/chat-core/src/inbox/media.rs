@@ -1,0 +1,87 @@
+use super::{Inbox, PendingEvent};
+use crate::{catalog::Scope, media::ImageSource};
+
+impl Inbox {
+    pub(crate) async fn referenced_media(
+        &self,
+        scope: &Scope,
+        target: &str,
+        before: i64,
+    ) -> Result<Option<PendingEvent>, sqlx::Error> {
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT seq, payload FROM events
+             WHERE client_id = ? AND account = ? AND external_id = ? AND seq < ?
+               AND json_extract(payload, '$.conversation') = ?
+               AND EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
+                           WHERE CASE WHEN part.type = 'object' THEN part.value ->> 'type' END = 'image')",
+        )
+        .bind(&scope.client_id)
+        .bind(&scope.account)
+        .bind(target)
+        .bind(before)
+        .bind(&scope.conversation)
+        .fetch_optional(&self.0)
+        .await?;
+        row.map(|(seq, payload)| Self::decode_pending(seq, scope.client_id.clone(), &payload))
+            .transpose()
+    }
+
+    pub(crate) async fn image_source_invalidated(&self, seq: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invalidated_image_sources WHERE seq = ?)")
+            .bind(seq)
+            .fetch_one(&self.0)
+            .await
+    }
+
+    pub(crate) async fn invalidated_image_sources(
+        &self,
+        mut sources: impl Iterator<Item = i64> + Send,
+    ) -> Result<Vec<i64>, sqlx::Error> {
+        let Some(first) = sources.next() else {
+            return Ok(Vec::new());
+        };
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT DISTINCT seq FROM invalidated_image_sources WHERE seq IN (",
+        );
+        let mut arguments = query.separated(", ");
+        arguments.push_bind(first);
+        for seq in sources {
+            arguments.push_bind(seq);
+        }
+        arguments.push_unseparated(")");
+        query.build_query_scalar().fetch_all(&self.0).await
+    }
+
+    pub(crate) async fn turn_image_sources(
+        &self,
+        turn_id: i64,
+    ) -> Result<Vec<ImageSource>, sqlx::Error> {
+        let rows: Vec<(i64, i64, bool)> = sqlx::query_as(
+            "SELECT source_seq AS seq, part_index, used FROM turn_image_sources WHERE turn_id = ?",
+        )
+        .bind(turn_id)
+        .fetch_all(&self.0)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(seq, part_index, used)| ImageSource {
+                seq,
+                part_index,
+                used,
+            })
+            .collect())
+    }
+
+    pub(crate) async fn turn_images_invalidated(&self, turn_id: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM turn_image_sources source
+                JOIN invalidated_image_sources invalid ON invalid.seq = source.source_seq
+                WHERE source.turn_id = ? AND source.used
+            )",
+        )
+        .bind(turn_id)
+        .fetch_one(&self.0)
+        .await
+    }
+}

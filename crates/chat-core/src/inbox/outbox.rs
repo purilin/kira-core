@@ -1,5 +1,8 @@
 use super::Inbox;
-use crate::turn::{Action, ActionStatus};
+use crate::{
+    media::MAX_PARTS_PER_EVENT,
+    turn::{Action, ActionStatus},
+};
 use serde_json::Value;
 
 impl Inbox {
@@ -27,7 +30,7 @@ impl Inbox {
             "UPDATE actions AS a SET status = 'superseded'
             WHERE a.status = 'pending'
               AND (json_extract(a.payload, '$.effect') IS NULL OR json_extract(a.payload, '$.effect') = 'write')
-              AND EXISTS (
+              AND (EXISTS (
                 SELECT 1 FROM turn_events te JOIN events original ON original.seq = te.event_seq
                 JOIN events newer ON newer.client_id = original.client_id AND newer.account = original.account
                   AND json_extract(newer.payload, '$.conversation') = json_extract(original.payload, '$.conversation')
@@ -39,10 +42,27 @@ impl Inbox {
                     OR (json_extract(newer.payload, '$.actor') = json_extract(original.payload, '$.actor')
                       AND json_extract(newer.payload, '$.kind') = 'message'
                       AND json_extract(newer.payload, '$.hint') IN ('wake','interactive')
-                      AND trim(json_extract(newer.payload, '$.content.text')) IN ('算了','不用了','先别发','cancel','never mind'))
+                      AND trim(COALESCE((
+                        SELECT group_concat(text, ' ' ORDER BY part_index)
+                        FROM (
+                          SELECT part.key AS part_index,
+                            CASE WHEN part.type = 'object' THEN
+                              CASE WHEN part.value ->> 'type' = 'text'
+                                AND json_type(part.value, '$.text') = 'text'
+                                THEN trim(part.value ->> 'text', char(9, 10, 13, 32))
+                              END
+                            END AS text
+                          FROM json_each(newer.payload, '$.content.parts') part
+                          WHERE json_type(newer.payload, '$.content.parts') = 'array' AND part.key < ?
+                        ) WHERE text <> ''
+                      ), json_extract(newer.payload, '$.content.text'))) IN ('算了','不用了','先别发','cancel','never mind'))
                   )
-              )",
-        ).execute(&mut *txn).await?;
+              ) OR EXISTS (
+                SELECT 1 FROM turn_image_sources source
+                JOIN invalidated_image_sources invalid ON invalid.seq = source.source_seq
+                WHERE source.turn_id = a.event_seq AND source.used
+              ))",
+        ).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
         sqlx::query(
             "UPDATE actions AS a SET status = 'skipped_predecessor'
             WHERE a.status = 'pending' AND json_extract(a.payload, '$.tool') IS NULL AND EXISTS (

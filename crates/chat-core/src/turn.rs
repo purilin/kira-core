@@ -4,14 +4,16 @@ use crate::{
     config::{Attention, Budget, Turn},
     context::{HistoryItem, TurnContext},
     inbox::Inbox,
-    model::{ModelRequest, ToolExchange},
+    media::{ImageRequest, ImageSource, ImageStatus, TurnMedia},
+    model::{ModelRequest, ToolExchange, context_metadata},
 };
 // Compatibility with drivers that import the model contract from turn.
 pub use crate::model::{ModelDriver, ModelStep, RequestedCall};
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future};
 
-pub(crate) struct StepCommit {
+pub(crate) struct StepCommit<'a> {
+    pub image_sources: &'a [ImageSource],
     pub step_no: i64,
     pub proactive: bool,
     pub keep_focus: bool,
@@ -125,6 +127,12 @@ pub trait CatalogProvider {
     fn for_scope(&self, _scope: &Scope) -> impl Future<Output = Result<Catalog, String>> + Send;
     fn extend_context(&self, _scope: &Scope) -> Vec<HistoryItem> {
         Vec::new()
+    }
+    fn fetch_image(
+        &self,
+        _request: &ImageRequest,
+    ) -> impl Future<Output = Result<Vec<u8>, ImageStatus>> + Send {
+        std::future::ready(Err(ImageStatus::Unavailable))
     }
     fn after_tool(&self, _id: i64, _result: &ActionStatus) {}
     fn finished(&self, _scope: &Scope, _turn_id: i64, _outcome: &TurnOutcome) {}
@@ -281,9 +289,19 @@ where
         .max_tool_calls
         .saturating_sub(exchanges.iter().map(|step| step.calls.len()).sum::<usize>());
     let mut sent = false;
+    let mut prepared = false;
+    let mut media = None;
 
     while attempts < settings.0.max_model_calls && remaining > 0 {
         let step_no = exchanges.len();
+        if step_no > 0
+            && inbox
+                .turn_images_invalidated(pending.seq)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            break;
+        }
         if !inbox
             .reserve_cloud_call(day, proactive, budget)
             .await
@@ -301,14 +319,50 @@ where
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        if !prepared {
+            let saved = if step_no > 0 {
+                Some(
+                    inbox
+                        .turn_image_sources(pending.seq)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            media = TurnMedia::prepare(
+                inbox,
+                catalog_for,
+                &origin,
+                &batch,
+                || context_metadata(&context, &catalog.platforms, &catalog.activity),
+                driver.supports_images(),
+                saved.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            prepared = true;
+        }
         let offered = offer_tools(
             &selection,
             settings.0.max_visible_tools,
             !catalog.tools.is_empty() && (settings.0.max_visible_tools > 1 || exchanges.is_empty()),
         );
+        if step_no > 0
+            && media
+                .as_ref()
+                .is_some_and(|input| input.sources.iter().any(|source| source.used))
+            && inbox
+                .turn_images_invalidated(pending.seq)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            break;
+        }
         let response = driver
             .complete(&ModelRequest {
                 context: &context,
+                media_input: media.as_ref().map(|input| input.parts.as_slice()),
                 tools: &offered,
                 exchanges: &exchanges,
                 platforms: &catalog.platforms,
@@ -331,6 +385,7 @@ where
                                 keep_focus: false,
                                 continue_turn: false,
                                 provider_failed: true,
+                                image_sources: &[],
                             },
                         )
                         .await
@@ -427,6 +482,7 @@ where
                     keep_focus: !proactive,
                     continue_turn,
                     provider_failed: false,
+                    image_sources: media.as_ref().map_or(&[], |input| &input.sources),
                 },
             )
             .await

@@ -5,6 +5,7 @@ use chat_core::{
     catalog::{Catalog, CatalogTool, PlatformActivity, Scope, matches_schema},
     context::HistoryItem,
     inbox::Inbox,
+    media::{ImageRequest, ImageStatus},
     plugin::PluginRegistry,
     turn::{Action, ActionStatus, CatalogProvider, TurnOutcome},
 };
@@ -65,6 +66,10 @@ impl ToolRuntime {
 }
 
 impl CatalogProvider for ToolRuntime {
+    async fn fetch_image(&self, request: &ImageRequest) -> Result<Vec<u8>, ImageStatus> {
+        self.platforms.fetch_image(request).await
+    }
+
     async fn for_scope(&self, scope: &Scope) -> Result<Catalog, String> {
         let grants = self
             .inbox
