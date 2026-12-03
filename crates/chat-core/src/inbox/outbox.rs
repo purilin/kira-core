@@ -106,6 +106,15 @@ impl Inbox {
         &self,
         attention: &crate::config::Attention,
     ) -> Result<Option<(i64, i64, i64, Action, Option<String>)>, sqlx::Error> {
+        self.claim_action_at(attention, jiff::Timestamp::now().as_millisecond())
+            .await
+    }
+
+    async fn claim_action_at(
+        &self,
+        attention: &crate::config::Attention,
+        now_ms: i64,
+    ) -> Result<Option<(i64, i64, i64, Action, Option<String>)>, sqlx::Error> {
         let pending: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM actions WHERE status = 'pending')")
                 .fetch_one(&self.0)
@@ -184,39 +193,58 @@ impl Inbox {
         let legacy =
             attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
         let row: Option<(i64, i64, i64, String, Option<String>)> = sqlx::query_as(
-            "UPDATE actions SET status = 'in_flight' WHERE action_id = (
-                SELECT a.action_id FROM actions a JOIN events trigger ON trigger.seq = a.event_seq
-                WHERE a.status = 'pending' AND NOT EXISTS (
+            "WITH pending AS MATERIALIZED (
+                SELECT a.*, trigger.client_id, trigger.account,
+                    trigger.payload ->> '$.conversation' AS conversation,
+                    a.payload ->> '$.tool' IS NULL AS message,
+                    NOT EXISTS (SELECT 1 FROM contact_claims WHERE event_seq=a.event_seq)
+                        AND trigger.payload ->> '$.kind' = 'message'
+                        AND COALESCE(trigger.payload ->> '$.delivery',
+                            CASE WHEN ?2 OR (trigger.payload ->> '$.conversation_kind' = 'direct'
+                                AND COALESCE(trigger.payload ->> '$.hint','background') = 'background')
+                            THEN 'conversational' ELSE 'immediate' END) = 'conversational' AS paced
+                FROM actions a JOIN events trigger ON trigger.seq=a.event_seq
+                WHERE a.status='pending'
+            ), timing AS MATERIALIZED (
+                SELECT a.*, CASE WHEN ?1 AND a.message AND a.paced AND a.enqueued_ms IS NOT NULL
+                    THEN max(a.enqueued_ms, COALESCE((
+                        SELECT max(prior.completed_ms) FROM actions prior
+                        WHERE prior.status='succeeded' AND prior.action_id<a.action_id
+                          AND prior.payload ->> '$.tool' IS NULL
+                          AND prior.payload ->> '$.client_id'=a.client_id
+                          AND prior.payload ->> '$.account'=a.account
+                          AND prior.payload ->> '$.conversation'=a.conversation
+                    ), 0)) + min(2500, 800 + 30 * length(a.payload ->> '$.text'))
+                    ELSE 0 END AS ready_ms
+                FROM pending a
+            )
+            UPDATE actions SET status = 'in_flight' WHERE action_id = (
+                SELECT a.action_id FROM timing a
+                WHERE a.ready_ms <= ?3 AND NOT EXISTS (
                     SELECT 1 FROM actions p WHERE p.event_seq = a.event_seq AND p.step_no = a.step_no
                       AND p.ordinal < a.ordinal AND p.status IN ('pending', 'in_flight'))
                 AND (SELECT count(*) FROM actions active
                       WHERE active.status = 'in_flight'
-                        AND json_extract(active.payload,'$.client_id') = json_extract(a.payload,'$.client_id')) < 2
-                AND (json_extract(a.payload, '$.tool') IS NOT NULL OR NOT EXISTS (
-                    SELECT 1 FROM actions queued
-                    WHERE queued.action_id < a.action_id AND queued.status IN ('pending', 'in_flight')
-                      AND json_extract(queued.payload, '$.tool') IS NULL
-                      AND json_extract(queued.payload, '$.client_id') = trigger.client_id
-                      AND json_extract(queued.payload, '$.account') = trigger.account
-                      AND json_extract(queued.payload, '$.conversation') = json_extract(trigger.payload, '$.conversation')
+                        AND active.payload ->> '$.client_id'=a.payload ->> '$.client_id') < 2
+                AND (NOT a.message OR (
+                    NOT EXISTS (
+                        SELECT 1 FROM actions active WHERE active.status='in_flight'
+                          AND active.payload ->> '$.tool' IS NULL
+                          AND active.payload ->> '$.client_id'=a.client_id
+                          AND active.payload ->> '$.account'=a.account
+                          AND active.payload ->> '$.conversation'=a.conversation
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM timing queued
+                        WHERE queued.action_id<a.action_id AND queued.message
+                          AND queued.client_id=a.client_id AND queued.account=a.account
+                          AND queued.conversation=a.conversation
+                          AND (a.paced OR queued.ready_ms<=?3 OR queued.event_seq=a.event_seq)
+                    )
                 ))
-                AND (NOT ?1 OR json_extract(a.payload, '$.tool') IS NOT NULL
-                    OR json_extract(trigger.payload, '$.kind') != 'message'
-                    OR COALESCE(json_extract(trigger.payload, '$.delivery'),
-                                CASE WHEN ?2 OR (json_extract(trigger.payload, '$.conversation_kind') = 'direct' AND COALESCE(json_extract(trigger.payload, '$.hint'), 'background') = 'background') THEN 'conversational' ELSE 'immediate' END) != 'conversational'
-                    OR NOT EXISTS (
-                        SELECT 1 FROM actions prior
-                        WHERE prior.status = 'succeeded' AND json_extract(prior.payload, '$.tool') IS NULL
-                          AND json_extract(prior.payload, '$.client_id') = trigger.client_id
-                          AND json_extract(prior.payload, '$.account') = trigger.account
-                          AND json_extract(prior.payload, '$.conversation') = json_extract(trigger.payload, '$.conversation')
-                          AND prior.completed_ms + min(2500, 800 + 30 * length(json_extract(a.payload, '$.text')))
-                                > CAST(unixepoch('subsec') * 1000 AS INTEGER)
-                    ))
                 ORDER BY a.action_id LIMIT 1
             ) RETURNING event_seq, step_no, ordinal, json_set(payload, '$.action_id', action_id),
                 (SELECT person_key FROM contact_claims c WHERE c.event_seq = actions.event_seq)")
-            .bind(attention.pace_replies).bind(legacy)
+            .bind(attention.pace_replies).bind(legacy).bind(now_ms)
             .fetch_optional(&mut *txn).await?;
         let parsed = row
             .map(|(turn_id, step, ordinal, payload, person)| {
@@ -280,5 +308,61 @@ impl Inbox {
         .execute(&mut **txn)
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn first_reply_waits_and_an_immediate_action_can_pass_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("pacing.db")).await.unwrap();
+        for (id, delivery) in [("ordinary", "conversational"), ("urgent", "immediate")] {
+            let event = serde_json::from_value(serde_json::json!({
+                "account":"bot","conversation":"room","actor":"person","external_event_id":id,
+                "kind":"message","delivery":delivery,"content":{}
+            }))
+            .unwrap();
+            let receipt = inbox.publish("client", &event).await.unwrap();
+            sqlx::query(
+                "INSERT INTO actions(event_seq,step_no,ordinal,payload,status,enqueued_ms)
+                VALUES (?,0,0,?,'pending',10000)",
+            )
+            .bind(receipt.seq)
+            .bind(
+                serde_json::json!({"client_id":"client","account":"bot","conversation":"room",
+                    "text":if id == "ordinary" { "字".repeat(100) } else { id.into() }})
+                .to_string(),
+            )
+            .execute(&inbox.0)
+            .await
+            .unwrap();
+        }
+        let options = crate::config::Attention::default();
+        let (_, _, _, urgent, _) = inbox
+            .claim_action_at(&options, 10_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(urgent.text, "urgent");
+        inbox
+            .record_action(urgent.action_id, &ActionStatus::Succeeded)
+            .await
+            .unwrap();
+        assert!(
+            inbox
+                .claim_action_at(&options, 12_499)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (_, _, _, ordinary, _) = inbox
+            .claim_action_at(&options, 12_500)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.text.chars().count(), 100);
     }
 }

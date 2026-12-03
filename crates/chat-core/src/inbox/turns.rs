@@ -166,8 +166,8 @@ impl Inbox {
                 _ => None,
             };
             if let Some(payload) = payload {
-                sqlx::query("INSERT INTO actions(event_seq, step_no, ordinal, payload, status) VALUES (?, ?, ?, ?, 'pending')")
-                    .bind(seq).bind(step_no).bind(ordinal as i64).bind(payload.to_string()).execute(&mut *txn).await?;
+                sqlx::query("INSERT INTO actions(event_seq, step_no, ordinal, payload, status, enqueued_ms) VALUES (?, ?, ?, ?, 'pending', ?)")
+                    .bind(seq).bind(step_no).bind(ordinal as i64).bind(payload.to_string()).bind(now_ms).execute(&mut *txn).await?;
             }
         }
         if step_no == 0 {

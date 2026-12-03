@@ -864,9 +864,8 @@ where
             );
             break;
         }
-        if catalog_for.independent_outbox() {
-            sent |= has_actions;
-        } else {
+        sent |= has_actions;
+        if !catalog_for.independent_outbox() {
             sent |= drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await?;
         }
         if !continue_turn {
