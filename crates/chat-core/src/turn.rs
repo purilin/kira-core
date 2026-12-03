@@ -6,6 +6,7 @@ use crate::{
     inbox::{Inbox, MemoryDependencies},
     media::{ImageRequest, ImageSource, ImageStatus, OpenImages, TurnMedia, parse_image_id},
     model::{ModelRequest, ToolExchange, context_metadata},
+    platform_api,
 };
 // Compatibility with drivers that import the model contract from turn.
 pub use crate::model::{ModelDriver, ModelStep, RequestedCall};
@@ -33,6 +34,7 @@ pub(crate) enum Effect {
     Send(OutgoingMessage),
     External(Box<(CatalogTool, Value)>),
     Found(Value),
+    Failed(&'static str),
     Watch(Watch),
     Remember { thought: String, hours: u32 },
     Preference(ContactPreference),
@@ -48,6 +50,7 @@ impl Effect {
         match self {
             Self::Send(_) | Self::External(_) => "pending",
             Self::Found(_) => "succeeded",
+            Self::Failed(code) => code,
             Self::Watch(_)
             | Self::Remember { .. }
             | Self::Preference(_)
@@ -161,6 +164,8 @@ pub struct Action {
     pub origin: Option<Scope>,
     #[serde(default)]
     pub effect: Option<crate::catalog::EffectKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<String>,
 }
 
 impl Action {
@@ -474,6 +479,12 @@ where
     };
     let catalog = catalog_for.for_scope(&origin).await?;
     let mut selection = resume_selection(&catalog, &exchanges);
+    let has_adapter = catalog.tools.iter().any(CatalogTool::is_adapter)
+        || exchanges
+            .iter()
+            .flat_map(|step| &step.calls)
+            .any(|call| matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL));
+    let has_local = catalog.tools.iter().any(|tool| !tool.is_adapter());
     if exchanges.is_empty() && settings.0.max_visible_tools >= 5 {
         let text = pending.event.content.to_string().to_lowercase();
         let desired = [
@@ -618,11 +629,17 @@ where
                     .iter()
                     .any(|call| matches!(call.name.as_str(), "history_search" | "image_open"))
             }));
+        let slots = limit - usize::from(offer_image);
+        let legacy_platform_step = selection.iter().any(CatalogTool::is_adapter);
+        let offer_platform = has_adapter && slots >= 3 && !legacy_platform_step;
         let mut offered = offer_tools(
             &selection,
-            limit - usize::from(offer_image),
-            !catalog.tools.is_empty(),
+            slots - 2 * usize::from(offer_platform),
+            has_local,
         );
+        if offer_platform {
+            offered.extend(platform_api::offered_tools());
+        }
         if offer_image {
             offered.push(crate::catalog::OfferedTool {
                 name: "image_open".into(),
@@ -719,11 +736,19 @@ where
                     Effect::Skip("tool_limit")
                 } else if !offered.iter().any(|tool| tool.name == call.name) {
                     Effect::Skip("tool_not_offered")
+                } else if matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL) {
+                    match call.arguments.as_ref() {
+                        Some(args) if call.name == platform_api::DOCS => {
+                            platform_api::docs(&catalog, &origin, args)
+                        }
+                        Some(args) => platform_api::call(&catalog, &origin, args),
+                        None => Effect::Failed("invalid_arguments"),
+                    }
                 } else if call.name == "tools_find" {
                     find_tools(
                         call,
                         &catalog,
-                        settings.0.max_visible_tools,
+                        slots - 2 * usize::from(offer_platform),
                         &mut next_selection,
                     )
                 } else if let Some(tool) =
@@ -761,14 +786,17 @@ where
         remaining = remaining.saturating_sub(decisions.len());
         let accepted_count = decisions
             .iter()
-            .filter(|decision| !matches!(decision.effect, Effect::Skip(_)))
+            .filter(|decision| !matches!(decision.effect, Effect::Skip(_) | Effect::Failed(_)))
             .count();
         let has_actions = decisions
             .iter()
             .any(|decision| matches!(decision.effect, Effect::Send(_) | Effect::External(_)));
-        let needs_result = decisions
-            .iter()
-            .any(|decision| matches!(decision.effect, Effect::Found(_) | Effect::External(_)));
+        let needs_result = decisions.iter().any(|decision| {
+            matches!(
+                decision.effect,
+                Effect::Found(_) | Effect::Failed(_) | Effect::External(_)
+            )
+        });
         tracing::info!(
             event = "model.completed",
             turn_id = pending.seq,
@@ -958,13 +986,16 @@ fn find_tools(
     }
     let max_candidates = if limit == 1 { 1 } else { limit - 1 };
     let mut matches = Vec::new();
-    for tool in catalog.find(
-        search.platform.as_deref(),
-        search.category.as_deref(),
-        search.account.as_deref(),
-        search.conversation.as_deref(),
-        search.query.as_deref().unwrap_or(""),
-    ) {
+    for tool in catalog
+        .find(
+            search.platform.as_deref(),
+            search.category.as_deref(),
+            search.account.as_deref(),
+            search.conversation.as_deref(),
+            search.query.as_deref().unwrap_or(""),
+        )
+        .filter(|tool| !tool.is_adapter())
+    {
         if !selected
             .iter()
             .any(|existing| existing.model_name == tool.model_name)

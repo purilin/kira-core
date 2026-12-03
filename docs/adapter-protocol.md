@@ -34,7 +34,7 @@
 
 ## 声明平台工具
 
-账号的工具描述通过可选的 `capabilities` 提供。重连可更换清单。基于同一清单构建分类文档与通用 JSON 调用的后续方案见[平台 API 接口提案](design/adapter-api-discovery.md)。
+账号的工具描述通过可选的 `capabilities` 提供。重连可更换清单。模型从同一清单按分类查阅文档，取回操作引用后提交 JSON 参数。详见[平台 API 发现与调用](design/adapter-api-discovery.md)。
 
 ```json
 {"type":"hello","version":1,"accounts":["bot-b"],"capabilities":[{"id":"poll.get","category":"poll","description":"按编号读取投票结果","usage":"id 为本群投票编号","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"output_schema":{"type":"object","properties":{"winner":{"type":"string"}},"required":["winner"]},"effect":"read"}]}
@@ -49,7 +49,7 @@ chatd clients grant client-a bot-a room-a client-b bot-b room-b poll.get
 chatd clients ungrant client-a bot-a room-a client-b bot-b room-b poll.get
 ```
 
-Core 按平台、目标账号、目标会话、类别和查询词筛选已授权能力，按回合可见工具上限加载参数定义。一次响应可以同时请求多种工具，回执依旧逐项关联：
+Core 在已授权能力中按平台、类别和查询词筛选，并返回操作引用。调用时，Core 从引用取回目标账号和会话，再验证 JSON 参数和授权。一次响应可以同时请求多种工具，回执依旧逐项关联：
 
 ```json
 {"type":"action","action_id":74,"account":"bot-b","conversation":"room-b","tool":"poll.get","arguments":{"id":"p1"}}
@@ -115,5 +115,4 @@ Core 把派生文字限制在每段至多 1400 UTF-8 字节，继续按段数、
 
 `chatd clients grant-local-read LABEL ACCOUNT TOOL` 为这个适配器账号开放一个已知的只读工具。
 每次执行时，来源与目标必须是同一个账号下的同一个会话，当前连接也必须声明该工具为
-`read`。撤销使用 `ungrant-local-read`。其他作用域仍需要精确授权。工具目录在相关请求中
-可以直接提供历史查询和公网搜索，也可以按场景通过 `tools_find` 搜索授权工具。
+`read`。撤销使用 `ungrant-local-read`。其他作用域仍需要精确授权。模型用 `platform_docs` 查阅已授权的平台操作，并用 `platform_call` 调用。历史查询、公网搜索等本地工具可以在相关请求里直接提供，也可以通过 `tools_find` 查找。

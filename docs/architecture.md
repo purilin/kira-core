@@ -4,7 +4,7 @@
 
 下一阶段的外部字段、协商和降级规则见[平台协议冻结草案](design/platform-contract-v1.md)。内部模块、记忆整理、管理接口和发布顺序见[实施总计划](superpowers/plans/2026-12-03-core-architecture-roadmap.md)。
 
-按需查阅平台文档、通过 JSON 调用已授权操作的接口提案见[平台 API 发现与调用](design/adapter-api-discovery.md)。
+按需查阅平台文档、通过 JSON 调用已授权操作的接口见[平台 API 发现与调用](design/adapter-api-discovery.md)。
 
 ## 一条消息如何经过系统
 

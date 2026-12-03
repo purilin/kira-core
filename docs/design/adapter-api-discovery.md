@@ -1,6 +1,6 @@
 # Kira 按需查询和调用平台 API
 
-**状态**　平台工具提案，供 Core 和适配器作者评审。当前分支已实现下文的私聊正文投递。现有适配器继续按 WebSocket v1 的 `hello`、`event`、`action`、`result` 工作。本文提出的 `platform_docs` 和 `platform_call` 尚未提供给模型。[当前接入协议](../adapter-protocol.md)
+**状态**　已实现。适配器通过 WebSocket v1 的 `hello.capabilities` 发布能力，继续用 `action` 和 `result` 执行并回报。[接入协议](../adapter-protocol.md)
 
 ## 模型平时看到什么
 
@@ -18,28 +18,28 @@
 
 适配器通过现有 `hello.capabilities` 提交每个操作的 `id`、`category`、说明、用法、输入和输出 schema、读写属性。Core 在本地从已授权的目录生成文档。适配器凭据保留在适配器进程里。
 
-1. 空查询返回可见的平台和分类及数量。按分类或关键词查时，每项返回短名、用途、目标的可读提示和一个不透明的 `operation` 引用。
-2. 命中唯一一项时，同一页直接返回参数、返回值、一个简短用例和该引用。多个候选由模型选一项取详情。分页起始建议每页最多 8 项、8 KiB，明细最多 16 KiB。游标绑定查询条件、来源会话和目录版本。
-3. 查文档本身只查本地，不访问平台、不调用另一个模型。模型**读完结果再决定**仍然占一次推理。按关键词直接命中时，一次读操作通常用三步推理完成（查文档、调用、根据结果回答），每步计入现有回合与每日预算。模型已持有有效引用时可直接调用。普通私聊回复只需一次推理。
+1. 空查询返回可见的平台和分类及数量。按分类或关键词查时，每项返回能力名、用途、目标的账号和会话标识和一个不透明的 `operation` 引用。
+2. 命中唯一一项时，同一页直接返回参数、返回值、适配器在 `usage` 提供的用法或示例和该引用。多个候选由模型选一项取详情。每页最多 8 项，页面上限 8 KiB，明细上限 16 KiB。游标绑定查询条件、来源会话和目录版本。
+3. 查文档本身只查本地，不访问平台、不调用另一个模型。模型**读完结果再决定**仍然占一次推理。按关键词直接命中时，一次读操作通常用三步推理完成（查文档、调用、根据结果回答），每步计入现有回合与每日预算。模型已持有有效引用时可直接调用。普通私聊回复只需一次推理。先浏览分类再查看多个候选时，每次查询也占一个步骤。若要在同一回合完成这么长的流程，可以按需调高 `[turn].max_model_calls`，默认是 4。
 4. 文档失效后返回 `stale_operation` 让模型重新查。预算不足以继续时记录回合停止原因。已执行的写操作沿用原回执，恢复后不会因为重新查询文档就执行第二遍。
 
 ## 一个实际例子
 
-你在群里问“刚才那个投票谁赢了”。假设适配器已声明并获准在本群查询投票，模型定向查询 `platform_docs({"category":"poll","query":"投票结果"})`。唯一命中的明细可以长这样（引用为示意值）：
+你在群里问“刚才那个投票谁赢了”。假设适配器已声明并获准在本群查询投票，模型定向查询 `platform_docs({"category":"poll","query":"投票结果"})`。下面是唯一命中的明细示例。引用值仅作演示。
 
 ```json
 {
   "operation": "op_7d3",
   "id": "poll.get",
-  "target_label": "当前群",
+  "target_label": "current conversation",
   "effect": "read",
   "input_schema": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},
   "output_schema": {"type":"object","properties":{"winner":{"type":"string"}},"required":["winner"]},
-  "example": {"id":"p1"}
+  "usage": "id 为当前群的投票编号，例如 p1"
 }
 ```
 
-从聊天记录取得实际投票编号 `p42` 后，模型调用 `platform_call({"operation":"op_7d3","arguments":{"id":"p42"}})`。Core 落库并发给适配器，沿用现有帧：
+从聊天记录取得实际投票编号 `p42` 后，模型调用 `platform_call({"operation":"op_7d3","arguments":{"id":"p42"}})`。Core 落库并沿用现有 WebSocket 帧。
 
 ```jsonl
 {"type":"action","action_id":74,"account":"bot","conversation":"room","tool":"poll.get","arguments":{"id":"p42"}}
@@ -57,16 +57,16 @@ Core 用 `action_id` 关联结果并在续步交给模型。模型读到 `{"stat
 - 引用由 Core 根据已鉴权的来源、目标、操作及其版本签发或查表。重启后的回合能从持久化调用与结果恢复。调用时重新核对在线能力、当前授权和 schema。排队期间撤销授权也要在派发点生效。
 - 目标绑定在引用上。适配器必须把动作信封中的账号和会话作为执行边界。允许 JSON 自带任意收件人、任意原生方法的转发器无法落实这项授权。需要跨聊天发送的能力应按具体目标授权，参数只描述要发什么。
 - 参数和结果复用 v1 的 16 KiB 上限，文档和工具结果作为带来源的数据呈现。只读操作返回实际查询结果。写操作先入 outbox，将成功回执、明确拒绝或未收到确认分别记录为 `succeeded`、`rejected`、`unknown`。断线或超时后的未知写入不自动重发。适配器按 `action_id` 去重。
-- 对当前聊天的普通文本、提及和引用优先使用标准发送路径，才能出现在助手历史并沿用发送节奏、撤回检查。若开放原生“发送聊天消息”操作，应声明其发送语义和目标，让 Core 将可表示的内容归入同一出站记录。普通投票等业务写操作仍记录为工具结果。
+- 对当前聊天的普通文本、提及和引用优先使用标准发送路径，才能出现在助手历史并沿用发送节奏、撤回检查。通过 `platform_call` 执行的原生操作，包括平台自己的跨会话发消息能力，记录为工具调用和回执。标准发送路径负责对话历史中的助手消息。
 
 ## 和当前实现衔接
 
-今天已经可以用 `tools_find` 按平台、类别和关键词筛选。Core 再把命中的操作各自作为一个 Rig 工具交给下一步。提案将平台扩展操作的“动态工具名”换成固定的 `platform_call`。可复用 `Catalog::find`、`ToolSpec`、已有的授权校验、工具结果续轮和 WS 派发。第一版直接从已有字段生成分类和明细，示例可以通过可选声明补充。Rust 插件仍可独立注册，旧适配器无需同时升级。实现入口在 [工具目录](../../crates/chat-core/src/catalog.rs)、[回合](../../crates/chat-core/src/turn.rs)和[动作执行](../../apps/chatd/src/tool_runtime.rs)。
+Core 从当前会话的授权目录生成分类和明细。站内历史、Web 搜索、工作目录与 Rust 插件继续通过 `tools_find` 使用。正常聊天至少保留一个发送工具槽位。有已授权的在线平台能力且当步剩余至少三个工具槽位时，Core 同时提供 `platform_docs` 和 `platform_call`。代码入口在 [平台工具](../../crates/chat-core/src/platform_api.rs)、[回合](../../crates/chat-core/src/turn.rs)和[动作执行](../../apps/chatd/src/tool_runtime.rs)。
 
-验收时用两个声明了同名能力的适配器和两个不同的会话。检查普通私聊零查文档、分类分页不带整本目录、唯一命中直接可调、模型续步收到对应结果。再测跨会话复用他人的引用、授权撤销、旧文档引用、超大参数、写操作执行后丢回执和宿主重启。普通发送和显式沉默分别验证。平台操作数量增加时，空闲聊天的模型请求大小应与能力总数无关（平台名及活动摘要另计）。
+回归测试覆盖分类分页、唯一命中、操作级 JSON 校验、跨会话引用和目录变更。网关集成测试让模型查出跨适配器的投票 API，再调用它并接收结果。续轮测试覆盖已确认查询后的恢复。
 
 ## 参考项目与取舍
 
 - Cloudflare 的 API MCP 将大量接口收在 `search()` 和 `execute()` 后面，模型按需查 OpenAPI。Kira 借鉴这两个入口的拆分。本项目已有带 schema 的动作队列，一次发一个 JSON 操作就能完成需要的调用，也省去运行模型生成脚本的开销。[Cloudflare Code Mode](https://blog.cloudflare.com/code-mode-mcp/)
 - MCP 的 `tools/list` 支持游标分页，`tools/call` 按名称和参数调用，并可返回结构化结果。这里复用发现、调用和返回结果的习惯，适配器继续使用现有 WebSocket 帧与持久化动作编号。[MCP 工具协议](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
-- Anthropic 的 Tool Search 会在需要时加载命中的工具，也允许高频工具一直可见。当前实现接近这种方式，优点是模型直接得到某个操作的原生参数 schema。固定 JSON 入口减少动态工具的数量，代价是参数错误更多地依靠 Core 校验。返回明细时附短用例，错误指出具体字段，便于模型修正。[Anthropic 工具发现与调用示例](https://www.anthropic.com/research/advanced-tool-use)
+- Anthropic 的 Tool Search 会在需要时加载命中的工具，也允许高频工具一直可见。Kira 原来的平台工具接近这种方式，优点是模型直接得到某个操作的原生参数 schema。固定 JSON 入口减少动态工具的数量，代价是参数错误更多地依靠 Core 校验。返回明细时附短用例，返回 `invalid_arguments` 时可按该用例和 schema 修正。[Anthropic 工具发现与调用示例](https://www.anthropic.com/research/advanced-tool-use)

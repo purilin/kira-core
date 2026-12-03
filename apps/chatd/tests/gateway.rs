@@ -291,7 +291,7 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
                 vec![
                     call(
                         "find-poll",
-                        "tools_find",
+                        "platform_docs",
                         json!({"platform":"target-platform","category":"poll"}),
                     ),
                     call("find-local", "tools_find", json!({"category":"text"})),
@@ -311,8 +311,24 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
                         .as_str()
                         .unwrap()
                 };
+                let docs = messages
+                    .iter()
+                    .find(|message| message["tool_call_id"] == "find-poll")
+                    .unwrap();
+                let docs: Value = serde_json::from_str(docs["content"].as_str().unwrap()).unwrap();
+                assert_eq!(docs["data"]["id"], "poll.get");
+                assert_eq!(docs["data"]["input_schema"]["required"], json!(["id"]));
+                assert!(
+                    !tools
+                        .iter()
+                        .any(|tool| tool.to_string().contains("Read the poll"))
+                );
                 vec![
-                    call("lookup", name("Read the poll"), json!({"id":"p1"})),
+                    call(
+                        "lookup",
+                        "platform_call",
+                        json!({"operation":docs["data"]["operation"],"arguments":{"id":"p1"}}),
+                    ),
                     call("size", name("Unicode"), json!({"text":"会话"})),
                 ]
             }

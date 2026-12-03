@@ -284,6 +284,11 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             continue;
                         };
                         let target = Scope { client_id: action.client_id, account: action.account.clone(), conversation: action.conversation.clone() };
+                        if action.operation_ref.as_ref().is_some_and(|reference|
+                            *reference != chat_core::platform_api::operation_ref(origin, &target, spec)) {
+                            let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"stale_operation"})));
+                            continue;
+                        }
                         if Some(spec.effect) != action.effect || !matches_schema(&arguments, &spec.input_schema)
                             || !matches!(gateway.inbox.can_call_tool(origin, &target, tool, spec.effect).await, Ok(true)) {
                             let _ = completion.send(ActionStatus::Rejected);

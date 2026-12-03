@@ -54,6 +54,12 @@ pub struct CatalogTool {
     pub spec: ToolSpec,
 }
 
+impl CatalogTool {
+    pub(crate) fn is_adapter(&self) -> bool {
+        !self.target.client_id.starts_with("host:") && !self.target.client_id.starts_with("plugin:")
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct PlatformActivity {
     pub platform: String,
@@ -202,7 +208,7 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     if discover && limit.saturating_sub(1) > selection.len() {
         tools.push(OfferedTool {
             name: "tools_find".into(),
-            description: "Find authorized tools, including public web search when enabled, by platform, account, conversation, category and search term. The selected tools can be called on the next step.".into(),
+            description: "Find local Core or plugin tools, including history and public web search when enabled, by category and search term. The selected tools can be called on the next step.".into(),
             schema: json!({"type":"object","properties":{"platform":{"type":"string"},
                 "category":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}),
         });

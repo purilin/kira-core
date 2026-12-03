@@ -480,6 +480,7 @@ mod tests {
             .unwrap();
         assert_eq!(tool.spec.id, "text.length");
         let action = |args| Action {
+            operation_ref: None,
             parts: vec![],
             reply_to: None,
             action_id: 1,

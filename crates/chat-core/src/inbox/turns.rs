@@ -155,6 +155,8 @@ impl Inbox {
                         "client_id": tool.target.client_id, "account": tool.target.account,
                         "conversation": tool.target.conversation, "tool": tool.spec.id,
                         "arguments": arguments, "effect": tool.spec.effect,
+                        "operation_ref": (decision.request.name == crate::platform_api::CALL)
+                            .then(|| decision.request.arguments.as_ref().and_then(|args| args["operation"].as_str())).flatten(),
                         "origin": Scope {
                             client_id: pending.client_id.clone(), account: pending.event.account.clone(),
                             conversation: pending.event.conversation.clone(),

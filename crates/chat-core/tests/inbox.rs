@@ -199,12 +199,23 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
             let (id, tool, args): (&str, &str, Value) = match invocation {
                 0 => (
                     "find",
-                    "tools_find",
-                    json!({"category":"poll","account":"b","conversation":"target"}),
+                    "platform_docs",
+                    json!({"category":"poll","platform":"beta"}),
                 ),
                 1 => {
-                    assert!(request.tools.iter().any(|tool| tool.name == "lookup"));
-                    ("read", "lookup", json!({}))
+                    assert!(
+                        request
+                            .tools
+                            .iter()
+                            .any(|tool| tool.name == "platform_call")
+                    );
+                    let reference = &request.exchanges[0].results[0]["data"]["operation"];
+                    assert!(reference.is_string());
+                    (
+                        "read",
+                        "platform_call",
+                        json!({"operation": reference, "arguments":{}}),
+                    )
                 }
                 2 => return Err("fixture provider disconnected".into()),
                 3 => {
