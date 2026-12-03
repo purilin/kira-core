@@ -1,6 +1,12 @@
 //! State and limits for one authenticated platform upload.
 
-use chat_core::media::{ImageMime, ImageRequest, ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
+use chat_core::{
+    catalog::Scope,
+    media::{
+        AttachmentSource, ImageMime, ImageRequest, ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS,
+    },
+    permissions::ActionAuthorization,
+};
 use image::{ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
 use serde_json::{Value, json};
 use std::io::Cursor;
@@ -11,20 +17,96 @@ use zune_core::{bytestream::ZCursor, options::DecoderOptions};
 use zune_jpeg::{JpegDecoder, errors::DecodeErrors};
 
 pub(crate) const MAX_CHUNK_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct MediaCapabilities {
+    pub(crate) fetch: bool,
+    pub(crate) attachments: bool,
+}
+
+impl MediaCapabilities {
+    pub(crate) fn enabled(self) -> bool {
+        self.fetch || self.attachments
+    }
+}
+
+pub(crate) struct MediaRequest {
+    pub(crate) scope: Scope,
+    external_event_id: String,
+    part_index: usize,
+    media_ref: String,
+    // Some for a validated model image, None for an opaque attachment transfer.
+    pub(super) image_mime: Option<ImageMime>,
+}
+
+impl From<&ImageRequest> for MediaRequest {
+    fn from(image: &ImageRequest) -> Self {
+        Self {
+            scope: image.scope.clone(),
+            external_event_id: image.external_event_id.clone(),
+            part_index: image.part_index,
+            media_ref: image.media_ref.clone(),
+            image_mime: Some(image.mime),
+        }
+    }
+}
+
+impl MediaRequest {
+    pub(super) fn attachment(
+        source: &AttachmentSource,
+        capabilities: MediaCapabilities,
+    ) -> Result<Self, ImageStatus> {
+        let image_mime = if capabilities.attachments {
+            None
+        } else if capabilities.fetch && source.kind == "image" {
+            Some(match source.mime.as_deref() {
+                Some("image/png") => ImageMime::Png,
+                Some("image/jpeg") => ImageMime::Jpeg,
+                _ => return Err(ImageStatus::Unsupported),
+            })
+        } else {
+            return Err(ImageStatus::Unavailable);
+        };
+        if source
+            .size_bytes
+            .is_some_and(|bytes| bytes > byte_limit(image_mime) as u64)
+        {
+            return Err(ImageStatus::TooLarge);
+        }
+        Ok(Self {
+            scope: source.scope.clone(),
+            external_event_id: source.external_event_id.clone(),
+            part_index: source.part_index,
+            media_ref: source.media_ref.clone(),
+            image_mime,
+        })
+    }
+}
+
+fn byte_limit(image_mime: Option<ImageMime>) -> usize {
+    if image_mime.is_some() {
+        MAX_IMAGE_BYTES
+    } else {
+        MAX_ATTACHMENT_BYTES
+    }
+}
 
 // A timed-out worker cannot immediately abort a decoder already running on the
 // blocking pool. Hold the permit in the decoding job so retries stay bounded.
 static DECODERS: Semaphore = Semaphore::const_new(2);
 
 pub(crate) struct MediaDispatch {
-    pub(crate) request: ImageRequest,
+    pub(crate) request: MediaRequest,
+    pub(crate) authority: Option<ActionAuthorization>,
     pub(crate) completion: oneshot::Sender<Result<Vec<u8>, ImageStatus>>,
     pub(crate) deadline: Instant,
 }
 
 impl MediaDispatch {
     pub(crate) fn frame(&self, request_id: Uuid) -> Value {
-        json!({
+        let mut frame = json!({
             "type": "media.request",
             "request_id": request_id,
             "account": self.request.scope.account,
@@ -32,15 +114,22 @@ impl MediaDispatch {
             "external_event_id": self.request.external_event_id,
             "part_index": self.request.part_index,
             "media_ref": self.request.media_ref,
-            "max_bytes": MAX_IMAGE_BYTES
-        })
+            "max_bytes": byte_limit(self.request.image_mime)
+        });
+        if self.request.image_mime.is_none() {
+            frame["kind"] = json!("attachment");
+        }
+        if let Some(authority) = &self.authority {
+            frame["authorization"] = json!(authority);
+        }
+        frame
     }
 }
 
 pub(crate) struct Upload {
     pub(crate) completion: oneshot::Sender<Result<Vec<u8>, ImageStatus>>,
     pub(crate) deadline: Instant,
-    mime: ImageMime,
+    image_mime: Option<ImageMime>,
     body: Option<Body>,
 }
 
@@ -55,16 +144,20 @@ impl Upload {
         Self {
             completion: dispatch.completion,
             deadline: dispatch.deadline,
-            mime: dispatch.request.mime,
+            image_mime: dispatch.request.image_mime,
             body: None,
         }
     }
 
-    pub(crate) fn begin(&mut self, mime: &str, size: u64) -> Result<(), ImageStatus> {
-        if self.body.is_some() || mime != self.mime.as_str() || size == 0 {
+    pub(crate) fn begin(&mut self, mime: Option<&str>, size: u64) -> Result<(), ImageStatus> {
+        if self.body.is_some()
+            || self
+                .image_mime
+                .is_some_and(|image| mime != Some(image.as_str()) || size == 0)
+        {
             return Err(ImageStatus::Invalid);
         }
-        if size > MAX_IMAGE_BYTES as u64 {
+        if size > byte_limit(self.image_mime) as u64 {
             return Err(ImageStatus::TooLarge);
         }
         let size = size as usize;
@@ -202,7 +295,8 @@ mod tests {
         };
         (
             Upload::new(MediaDispatch {
-                request,
+                request: (&request).into(),
+                authority: None,
                 completion,
                 deadline: Instant::now() + IMAGE_TIMEOUT,
             }),
@@ -214,7 +308,7 @@ mod tests {
     async fn upload_accepts_only_contiguous_chunks_with_the_declared_length() {
         let (mut upload, _) = upload();
         assert!(upload.push(0, b"a").is_err());
-        upload.begin("image/png", 4).unwrap();
+        upload.begin(Some("image/png"), 4).unwrap();
         upload.push(0, b"ab").unwrap();
         assert!(upload.push(0, b"cd").is_err());
         assert!(upload.push(2, b"cd").is_err());
@@ -227,13 +321,87 @@ mod tests {
     async fn upload_rejects_oversized_bodies_before_allocation() {
         let (mut upload, _) = upload();
         assert!(matches!(
-            upload.begin("image/png", MAX_IMAGE_BYTES as u64 + 1),
+            upload.begin(Some("image/png"), MAX_IMAGE_BYTES as u64 + 1),
             Err(ImageStatus::TooLarge)
         ));
         assert!(matches!(
-            upload.begin("image/jpeg", 4),
+            upload.begin(Some("image/jpeg"), 4),
             Err(ImageStatus::Invalid)
         ));
+    }
+
+    #[test]
+    fn attachment_negotiation_preserves_scoped_identity_and_binary_contents() {
+        let mut source = AttachmentSource {
+            scope: Scope {
+                client_id: "adapter".into(),
+                account: "a".into(),
+                conversation: "room".into(),
+            },
+            seq: 42,
+            part_index: 3,
+            external_event_id: "event".into(),
+            media_ref: "opaque".into(),
+            kind: "file".into(),
+            name: None,
+            mime: Some("image/png".into()),
+            size_bytes: None,
+        };
+        let images_only = MediaCapabilities {
+            fetch: true,
+            attachments: false,
+        };
+        assert!(matches!(
+            MediaRequest::attachment(&source, images_only),
+            Err(ImageStatus::Unavailable)
+        ));
+        let attachments_only = MediaCapabilities {
+            fetch: false,
+            attachments: true,
+        };
+        source.size_bytes = Some(MAX_ATTACHMENT_BYTES as u64 + 1);
+        assert!(matches!(
+            MediaRequest::attachment(&source, attachments_only),
+            Err(ImageStatus::TooLarge)
+        ));
+        source.size_bytes = None;
+        let request = MediaRequest::attachment(&source, attachments_only).unwrap();
+        let (completion, _) = oneshot::channel();
+        let dispatch = MediaDispatch {
+            request,
+            authority: None,
+            deadline: Instant::now(),
+            completion,
+        };
+        let id = Uuid::new_v4();
+        assert_eq!(
+            dispatch.frame(id),
+            json!({
+                "type":"media.request","kind":"attachment","account":"a","conversation":"room",
+                "part_index":3,"external_event_id":"event","media_ref":"opaque","request_id":id,
+                "max_bytes":MAX_ATTACHMENT_BYTES,
+            })
+        );
+        let mut upload = Upload::new(dispatch);
+        assert_eq!(
+            upload.begin(None, MAX_ATTACHMENT_BYTES as u64 + 1),
+            Err(ImageStatus::TooLarge)
+        );
+        upload.begin(None, 0).unwrap();
+        assert_eq!(upload.finish().unwrap(), Vec::<u8>::new());
+        let binary = b"\xff\x00\x01\x90";
+        upload
+            .begin(Some("application/pdf"), binary.len() as u64)
+            .unwrap();
+        upload.push(0, binary).unwrap();
+        assert_eq!(upload.finish().unwrap(), binary);
+        source.kind = "image".into();
+        assert_eq!(
+            MediaRequest::attachment(&source, images_only)
+                .unwrap()
+                .image_mime,
+            Some(ImageMime::Png)
+        );
     }
 
     #[tokio::test]

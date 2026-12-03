@@ -1,5 +1,8 @@
 use super::{Inbox, PendingEvent};
-use crate::{catalog::Scope, media::ImageSource};
+use crate::{
+    catalog::Scope,
+    media::{AttachmentSource, ImageSource, parse_attachment_id},
+};
 
 impl Inbox {
     pub(crate) async fn referenced_media(
@@ -13,7 +16,10 @@ impl Inbox {
              WHERE client_id = ? AND account = ? AND external_id = ? AND seq < ?
                AND json_extract(payload, '$.conversation') = ?
                AND EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
-                           WHERE CASE WHEN part.type = 'object' THEN part.value ->> 'type' END = 'image')",
+                           WHERE part.key < 32 AND CASE WHEN part.type = 'object' THEN
+                               part.value ->> 'type' = 'image' OR
+                               (part.value ->> 'type' NOT IN ('text','mention')
+                                AND json_type(part.value, '$.media_ref') = 'text') END)",
         )
         .bind(&scope.client_id)
         .bind(&scope.account)
@@ -89,6 +95,48 @@ impl Inbox {
 }
 
 impl Inbox {
+    /// Resolve a bounded part in this conversation, rechecking edits and withdrawals at lookup time.
+    pub async fn attachment_source(
+        &self,
+        scope: &Scope,
+        id: &str,
+        through: i64,
+    ) -> Result<Option<AttachmentSource>, sqlx::Error> {
+        let Some((seq, index)) = parse_attachment_id(id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .media_source(scope, seq, through)
+            .await?
+            .and_then(|event| AttachmentSource::from_event(scope, &event, index as usize, id)))
+    }
+
+    /// The action's originating turn fixes both the conversation and the latest visible event.
+    pub async fn action_attachment_source(
+        &self,
+        origin: &Scope,
+        id: &str,
+        action_id: i64,
+    ) -> Result<Option<AttachmentSource>, sqlx::Error> {
+        let through: Option<i64> = sqlx::query_scalar(
+            "SELECT max(te.event_seq) FROM actions a
+             JOIN events e ON e.seq = a.event_seq
+             JOIN turn_events te ON te.turn_id = a.event_seq
+             WHERE a.action_id = ? AND e.client_id = ? AND e.account = ?
+               AND e.payload ->> '$.conversation' = ?",
+        )
+        .bind(action_id)
+        .bind(&origin.client_id)
+        .bind(&origin.account)
+        .bind(&origin.conversation)
+        .fetch_one(&self.0)
+        .await?;
+        match through {
+            Some(seq) => self.attachment_source(origin, id, seq).await,
+            None => Ok(None),
+        }
+    }
+
     pub(crate) async fn media_source(
         &self,
         scope: &Scope,

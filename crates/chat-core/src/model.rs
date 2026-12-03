@@ -4,7 +4,7 @@ use crate::{
     catalog::{OfferedTool, PlatformActivity},
     context::TurnContext,
     event::Event,
-    media::{InputPart, history_content},
+    media::{InputPart, history_content_at},
 };
 use serde_json::{Value, json};
 use std::future::Future;
@@ -156,31 +156,31 @@ pub(crate) fn context_metadata(
     platforms: &[String],
     activity: &[PlatformActivity],
 ) -> Value {
-    let history: Vec<_> = context
-        .history
-        .iter()
-        .map(|item| {
-            let mut entry = json!(item);
-            if item.role == "participant" {
-                if let Some(mut content) = item.content.get("content").and_then(history_content) {
-                    if let Some(seq) = item.content["source_seq"].as_i64() {
-                        crate::media::add_image_ids(&mut content, &item.content["content"], seq);
+    let history: Vec<_> =
+        context
+            .history
+            .iter()
+            .map(|item| {
+                let mut entry = json!(item);
+                if item.role == "participant" {
+                    if let Some(content) = item.content.get("content").and_then(|raw| {
+                        history_content_at(raw, item.content["source_seq"].as_i64())
+                    }) {
+                        entry["content"]["content"] = content;
                     }
-                    entry["content"]["content"] = content;
+                    if let Some(event) = entry["content"].as_object_mut() {
+                        let received = event.remove("received_ms").and_then(|v| v.as_i64());
+                        let sent = event.remove("sent_at_ms").and_then(|v| v.as_i64());
+                        event.insert(
+                            "message_time".into(),
+                            message_time(sent, received, context.timezone),
+                        );
+                        event.remove("source_seq");
+                    }
                 }
-                if let Some(event) = entry["content"].as_object_mut() {
-                    let received = event.remove("received_ms").and_then(|v| v.as_i64());
-                    let sent = event.remove("sent_at_ms").and_then(|v| v.as_i64());
-                    event.insert(
-                        "message_time".into(),
-                        message_time(sent, received, context.timezone),
-                    );
-                    event.remove("source_seq");
-                }
-            }
-            entry
-        })
-        .collect();
+                entry
+            })
+            .collect();
     json!({
         "history": history,
         "current_time": current_time(context.timezone),
@@ -191,6 +191,10 @@ pub(crate) fn context_metadata(
 }
 
 pub(crate) fn event_for_prompt(event: &Event, timezone: &str) -> Value {
+    event_for_prompt_at(event, timezone, None)
+}
+
+pub(crate) fn event_for_prompt_at(event: &Event, timezone: &str, seq: Option<i64>) -> Value {
     const MAX_CONTENT_BYTES: usize = 2048;
     const EXCERPT_BYTES: usize = 1400;
 
@@ -207,7 +211,7 @@ pub(crate) fn event_for_prompt(event: &Event, timezone: &str) -> Value {
         event.conversation_options.received_ms,
         timezone,
     );
-    let structured = history_content(&event.content);
+    let structured = history_content_at(&event.content, seq);
     let content = structured.as_ref().unwrap_or(&event.content);
     if content.to_string().len() > MAX_CONTENT_BYTES {
         let excerpt = event.content["text"].as_str().map(|text| {
@@ -215,6 +219,23 @@ pub(crate) fn event_for_prompt(event: &Event, timezone: &str) -> Value {
             &text[..end]
         });
         data["content"] = json!({"text": excerpt, "truncated": true});
+        if let Some(seq) = seq {
+            // Large captions/excerpts still leave the corresponding originals discoverable.
+            let mut available =
+                MAX_CONTENT_BYTES.saturating_sub(data["content"].to_string().len() + 20);
+            let mut attachments = Vec::new();
+            for metadata in crate::media::event_attachments(&event.content, seq) {
+                let size = metadata.to_string().len() + 1;
+                if size > available {
+                    break;
+                }
+                attachments.push(metadata);
+                available -= size;
+            }
+            if !attachments.is_empty() {
+                data["content"]["attachments"] = json!(attachments);
+            }
+        }
     } else if let Some(structured) = structured {
         data["content"] = structured;
     }

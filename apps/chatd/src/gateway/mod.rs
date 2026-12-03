@@ -5,7 +5,7 @@ use crate::{
     digest,
     platforms::{
         Dispatch, FILE_UPLOAD, PlatformSessions, Session,
-        media::{MAX_CHUNK_BYTES, MediaDispatch, Upload},
+        media::{MAX_ATTACHMENT_BYTES, MAX_CHUNK_BYTES, MediaCapabilities, MediaDispatch, Upload},
     },
 };
 use axum::{
@@ -115,12 +115,6 @@ enum Frame {
         #[serde(default)]
         code: Value,
     },
-}
-
-#[derive(Default, Deserialize)]
-struct MediaCapabilities {
-    #[serde(default)]
-    fetch: bool,
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -251,7 +245,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 id: session,
                 replaced: sender,
                 actions,
-                media: media.fetch.then_some(media_requests),
+                media,
+                media_requests,
                 file_upload: tools.contains(FILE_UPLOAD),
                 label,
                 accounts: accounts.clone(),
@@ -267,18 +262,24 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if message_send.parts || message_send.reply {
         ack["message_send"] = json!(message_send);
     }
-    if media.fetch {
+    if media.enabled() {
         ack["media"] = json!({
             "version": 1,
             "max_chunk_bytes": MAX_CHUNK_BYTES,
-            "max_image_bytes": MAX_IMAGE_BYTES
         });
+        if media.fetch {
+            ack["media"]["max_image_bytes"] = json!(MAX_IMAGE_BYTES);
+        }
+        if media.attachments {
+            ack["media"]["attachments"] = json!(true);
+            ack["media"]["max_attachment_bytes"] = json!(MAX_ATTACHMENT_BYTES);
+        }
     }
     if roles {
         ack["authorization"] = json!({"version":1});
     }
     if send(&mut socket, ack).await {
-        tracing::info!(event = "adapter.connected", client_id = %client, media_fetch = media.fetch);
+        tracing::info!(event = "adapter.connected", client_id = %client, media_fetch = media.fetch, attachment_fetch = media.attachments);
         let mut timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(15),
             Duration::from_secs(15),
@@ -389,7 +390,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     tracing::info!(event = "action.dispatched", action_id = id, tool);
                     results.insert(id, PendingResult { sender: completion, schema: result_schema, sent_message, _ticket: ticket });
                 }
-                outbound = pending_media.recv(), if media.fetch => {
+                outbound = pending_media.recv(), if media.enabled() => {
                     let Some(dispatch) = outbound else { break };
                     if dispatch.completion.is_closed() || dispatch.deadline <= tokio::time::Instant::now() {
                         continue;
@@ -397,7 +398,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     if uploads.len() >= MAX_IMAGES_PER_TURN
                         || !accounts.contains(&dispatch.request.scope.account)
                         || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
-                        || gateway.platforms.current(&client, session).await.is_none()
+                        || gateway.platforms.current(&client, session).await.is_none_or(|current| {
+                            dispatch.authority.as_ref().is_some_and(|auth| !current.accepts_media_authority(&dispatch.request.scope, auth))
+                        })
                     {
                         let _ = dispatch.completion.send(Err(ImageStatus::Unavailable));
                         continue;
@@ -451,18 +454,18 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                 let response = handle_event(&gateway, &client, &digest, session, &accounts, &event).await;
                                 if !send(&mut socket, response).await { break; }
                             }
-                            Ok(Frame::MediaBegin { request_id, mime, size_bytes }) if media.fetch => {
+                            Ok(Frame::MediaBegin { request_id, mime, size_bytes }) if media.enabled() => {
                                 if let Some(upload) = uploads.get_mut(&request_id) {
-                                    let result = match (mime.as_str(), size_bytes.as_u64()) {
-                                        (Some(mime), Some(size)) => upload.begin(mime, size),
-                                        _ => Err(ImageStatus::Invalid),
-                                    };
+                                    let result = size_bytes.as_u64()
+                                        .filter(|_| mime.is_string() || mime.is_null())
+                                        .ok_or(ImageStatus::Invalid)
+                                        .and_then(|size| upload.begin(mime.as_str(), size));
                                     if let Err(reason) = result {
                                         fail_upload(&mut uploads, request_id, reason);
                                     }
                                 }
                             }
-                            Ok(Frame::MediaEnd { request_id }) if media.fetch => {
+                            Ok(Frame::MediaEnd { request_id }) if media.enabled() => {
                                 if let Some(upload) = uploads.remove(&request_id) {
                                     let active = gateway.platforms.current(&client, session).await;
                                     if active.is_some() && matches!(
@@ -475,7 +478,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                     }
                                 }
                             }
-                            Ok(Frame::MediaError { request_id, code }) if media.fetch => {
+                            Ok(Frame::MediaError { request_id, code }) if media.enabled() => {
                                 let reason = match code.as_str().unwrap_or("invalid") {
                                     "expired" => ImageStatus::Expired,
                                     "too_large" => ImageStatus::TooLarge,
@@ -494,7 +497,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             },
                         }
                     }
-                    Some(Ok(Message::Binary(bytes))) if media.fetch => {
+                    Some(Ok(Message::Binary(bytes))) if media.enabled() => {
                         receive_media_chunk(&mut uploads, &bytes);
                     }
                     None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,

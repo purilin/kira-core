@@ -284,6 +284,181 @@ async fn on_demand_image_can_be_opened_in_a_follow_up_message() {
 }
 
 #[tokio::test]
+async fn attachment_ids_bind_the_origin_turn_to_durable_binary_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attachments.db");
+    let inbox = Inbox::open(&path).await.unwrap();
+    let scope = Scope {
+        client_id: "adapter".into(),
+        account: "a".into(),
+        conversation: "room".into(),
+    };
+    let original: Event = serde_json::from_value(json!({
+        "account":"a","conversation":"room","external_event_id":"original","kind":"message",
+        "actor":"reader","hint":"wake","content":{"parts":[
+            {"type":"text","text":" "},
+            {"type":"image","mime":"image/png","media_ref":"opaque-photo"},
+            {"type":"attachment","filename":"agenda.pdf","mime":"application/pdf","size_bytes":13,
+             "media_ref":"opaque-file","url":"https://private.example/agenda"},
+            {"type":"video","name":"/private/recording","media_ref":"opaque-video"},
+            {"type":"mention","actor":"reader","media_ref":"opaque-mention"},
+            {"type":"file","name":"missing.txt"}
+        ]}
+    }))
+    .unwrap();
+    let seq = inbox.publish("adapter", &original).await.unwrap().seq;
+    let model = Scenario {
+        fetched: Mutex::default(),
+        input: Mutex::default(),
+        metering: false,
+        late_event: None,
+    };
+    let action_id = Mutex::new(0);
+    run_with_catalog(
+        &inbox,
+        &model,
+        &Budget::default(),
+        (&Turn::default(), &Attention::default()),
+        ("2026-01-01", false),
+        &model,
+        |action| {
+            *action_id.lock().unwrap() = action.action_id;
+            async { ActionStatus::Succeeded }
+        },
+    )
+    .await
+    .unwrap();
+    let action_id = *action_id.lock().unwrap();
+    assert!(action_id > 0);
+    assert!(model.fetched.lock().unwrap().is_empty());
+    let prompt = model.input.lock().unwrap().join("\n");
+    let photo = format!("img_{seq}_1");
+    let file = format!("att_{seq}_2");
+    let video = format!("att_{seq}_3");
+    for expected in [&photo, &file, &video] {
+        assert!(prompt.contains(expected));
+    }
+    assert!(!prompt.contains("opaque-") && !prompt.contains("private"));
+    drop(inbox);
+    let inbox = Inbox::open(&path).await.unwrap();
+    let query = chat_core::inbox::HistoryQuery {
+        attachments_only: true,
+        ..Default::default()
+    };
+    let result = inbox.search_history(&scope, &query).await.unwrap();
+    assert!(!result.to_string().contains("opaque-") && !result.to_string().contains("private"));
+    let attachments = &result["entries"][0]["attachments"];
+    assert_eq!(attachments[0]["image_id"], photo);
+    assert_eq!(attachments[1]["attachment_id"], file);
+    assert_eq!(attachments[1]["mime"], "application/pdf");
+    assert_eq!(attachments[1]["name"], "agenda.pdf");
+    assert_eq!(attachments[1]["size_bytes"], 13);
+    assert_eq!(attachments[2]["attachment_id"], video);
+    assert!(attachments[3]["attachment_id"].is_null());
+    let source = inbox
+        .action_attachment_source(&scope, &file, action_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.scope, scope);
+    assert_eq!(source.external_event_id, "original");
+    assert_eq!(source.part_index, 2);
+    assert_eq!(source.media_ref, "opaque-file");
+    for invalid in [
+        format!("img_{seq}_2"),
+        format!("att_{seq}_1"),
+        format!("att_{seq}_4"),
+        format!("att_{seq}_5"),
+        "/path/to/file".into(),
+        "https://private.example".into(),
+    ] {
+        assert!(
+            inbox
+                .attachment_source(&scope, &invalid, seq)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for wrong in [
+        Scope {
+            client_id: "another".into(),
+            ..scope.clone()
+        },
+        Scope {
+            account: "another".into(),
+            ..scope.clone()
+        },
+        Scope {
+            conversation: "another".into(),
+            ..scope.clone()
+        },
+    ] {
+        assert!(
+            inbox
+                .attachment_source(&wrong, &file, seq)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            inbox
+                .action_attachment_source(&wrong, &file, action_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let edited = Event {
+        external_event_id: "update".into(),
+        kind: "message.edit".into(),
+        conversation_options: chat_core::event::ConversationOptions {
+            relates_to: Some("original".into()),
+            ..Default::default()
+        },
+        ..original
+    };
+    let new_seq = inbox.publish("adapter", &edited).await.unwrap().seq;
+    let new_file = format!("att_{new_seq}_2");
+    assert!(
+        inbox
+            .attachment_source(&scope, &file, new_seq)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        inbox
+            .action_attachment_source(&scope, &new_file, action_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        inbox
+            .attachment_source(&scope, &new_file, new_seq)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    inbox
+        .publish("adapter", &retract("original"))
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .attachment_source(&scope, &new_file, new_seq)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        inbox.search_history(&scope, &query).await.unwrap()["entries"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn adapter_audio_and_excerpts_are_local_until_read_and_revoked_with_source() {
     #[derive(Default)]
     struct Recorder(Mutex<Vec<String>>);

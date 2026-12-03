@@ -42,6 +42,46 @@ class AdapterCallbacks(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(frames[3]["type"], "media.end")
 
+    async def test_original_attachment_requires_negotiation_and_current_authority(self):
+        frames, checks, resolved = [], [], []
+
+        class Socket:
+            async def send_json(self, value):
+                frames.append(value)
+
+            async def send_bytes(self, value):
+                frames.append(value)
+
+        async def authorize(check):
+            checks.append(check)
+            return {"allowed": True, "revision": "current"}
+
+        async def resolve(request):
+            resolved.append(request)
+            return None, b"\x00\xff"
+
+        client = KiraClient("http://localhost", "test", ["bot"], None, resolve_attachment=resolve,
+                            authorization={"version": 1}, authorize=authorize)
+        scope = {"client_id": "adapter", "account": "bot", "conversation": "room"}
+        request_id = uuid.uuid4()
+        request = dict(kind="attachment", request_id=str(request_id), account="bot", conversation="room",
+                       external_event_id="post", part_index=2, media_ref="opaque", max_bytes=8,
+                       authorization=dict(origin=scope, actors=["user"], revision="old"))
+        limits = dict(max_attachment_bytes=8, max_chunk_bytes=4)
+        await client._media(Socket(), request, limits)
+        self.assertEqual((checks, resolved, frames), ([], [], []))
+        limits["attachments"] = True
+        await client._media(Socket(), request, limits)
+        self.assertEqual(resolved, [])
+        self.assertEqual(frames.pop()["type"], "media.error")
+        request["authorization"]["revision"] = "current"
+        await client._media(Socket(), request, limits)
+        self.assertEqual(checks[-1]["operation"], "media.fetch")
+        self.assertEqual(checks[-1]["target"], scope)
+        self.assertEqual(resolved, [request])
+        self.assertEqual(frames[0]["size_bytes"], 2)
+        self.assertEqual(frames[1], request_id.bytes + struct.pack(">I", 0) + b"\x00\xff")
+
     async def test_uncertain_action_waits_for_core_timeout(self):
         frames = []
 

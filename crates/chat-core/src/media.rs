@@ -1,4 +1,4 @@
-//! Platform-neutral image sources and ordered model input for a selected turn.
+//! Conversation-scoped attachment sources and ordered model input for a selected turn.
 
 use crate::{
     catalog::Scope,
@@ -40,6 +40,127 @@ pub struct ImageRequest {
     pub mime: ImageMime,
 }
 
+/// Adapter-owned source resolved from a conversation attachment ID. Only the adapter sees media_ref.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttachmentSource {
+    pub scope: Scope,
+    pub seq: i64,
+    pub part_index: usize,
+    pub external_event_id: String,
+    pub media_ref: String,
+    pub kind: String,
+    pub name: Option<String>,
+    pub mime: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
+fn attachment_name(part: &Value) -> Option<&str> {
+    text(&part["name"])
+        .or_else(|| text(&part["filename"]))
+        .filter(|name| {
+            name.len() <= 256
+                && !name.contains(['/', '\\', ':'])
+                && !name.chars().any(char::is_control)
+                && !matches!(*name, "." | "..")
+        })
+}
+
+fn attachment_mime(part: &Value) -> Option<&str> {
+    let mime = text(&part["mime"])?;
+    let (kind, subtype) = mime.split_once('/')?;
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    (mime.len() <= 128 && token(kind) && token(subtype)).then_some(mime)
+}
+
+fn attachment_ref(part: &Value) -> Option<&str> {
+    let kind = text(&part["type"])?;
+    if matches!(kind, "text" | "mention")
+        || kind.len() > 64
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return None;
+    }
+    text(&part["media_ref"]).filter(|v| v.len() <= 256 && !v.chars().any(char::is_control))
+}
+
+fn attachment_id(part: &Value, seq: i64, index: usize) -> Option<String> {
+    attachment_ref(part)?;
+    let prefix = if part["type"] == "image" {
+        "img"
+    } else {
+        "att"
+    };
+    Some(format!("{prefix}_{seq}_{index}"))
+}
+
+impl AttachmentSource {
+    pub(crate) fn from_event(
+        scope: &Scope,
+        event: &PendingEvent,
+        index: usize,
+        id: &str,
+    ) -> Option<Self> {
+        let part = event.event.content["parts"].as_array()?.get(index)?;
+        if attachment_id(part, event.seq, index)? != id {
+            return None;
+        }
+        Some(Self {
+            scope: scope.clone(),
+            seq: event.seq,
+            part_index: index,
+            external_event_id: event.event.external_event_id.clone(),
+            media_ref: attachment_ref(part)?.to_owned(),
+            kind: part["type"].as_str()?.to_owned(),
+            name: attachment_name(part).map(str::to_owned),
+            mime: attachment_mime(part).map(str::to_owned),
+            size_bytes: part["size_bytes"].as_u64(),
+        })
+    }
+}
+
+/// Common model-visible metadata, including the raw part's position when preceding parts were omitted.
+pub(crate) fn attachment_metadata(part: &Value, seq: i64, index: usize) -> Option<Value> {
+    let kind = part["type"].as_str()?;
+    let id = attachment_id(part, seq, index);
+    if id.is_none() && !matches!(kind, "image" | "file" | "attachment" | "audio") {
+        return None;
+    }
+    let mut metadata = json!({"type":kind, "part_index":index});
+    if let Some(id) = id {
+        if kind == "image" {
+            metadata["image_id"] = json!(id);
+        }
+        metadata["id"] = json!(id);
+        metadata["attachment_id"] = json!(id);
+    }
+    if let Some(name) = attachment_name(part) {
+        metadata["name"] = json!(name);
+    }
+    if let Some(mime) = attachment_mime(part) {
+        metadata["mime"] = json!(mime);
+    }
+    if let Some(size) = part["size_bytes"].as_u64() {
+        metadata["size_bytes"] = json!(size);
+    }
+    Some(metadata)
+}
+
+pub(crate) fn event_attachments(content: &Value, seq: i64) -> impl Iterator<Item = Value> + '_ {
+    content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_PARTS_PER_EVENT)
+        .enumerate()
+        .filter_map(move |(index, part)| attachment_metadata(part, seq, index))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageStatus {
     Unavailable,
@@ -52,7 +173,7 @@ pub enum ImageStatus {
 }
 
 impl ImageStatus {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Unavailable => "unavailable",
             Self::Expired => "expired",
@@ -125,10 +246,8 @@ pub(crate) fn descriptive_part(part: &Value) -> Option<String> {
             Some((source, excerpt)) => format!("[语音转写 {source}] {excerpt}"),
             None => "[语音，暂无转写]".into(),
         }),
-        "file" => {
-            let filename = text(&part["name"])
-                .filter(|name| name.len() <= 256)
-                .unwrap_or("未知文件");
+        "file" | "attachment" => {
+            let filename = attachment_name(part).unwrap_or("未知文件");
             Some(match derived_text(part) {
                 Some((source, excerpt)) => format!("[附件摘录 {source} · {filename}] {excerpt}"),
                 None => format!("[附件，未读取正文] {filename}"),
@@ -142,13 +261,13 @@ pub(crate) fn descriptive_part(part: &Value) -> Option<String> {
 pub(crate) fn derived_text(part: &Value) -> Option<(&str, &str)> {
     let derived = match part["type"].as_str()? {
         "audio" => &part["transcript"],
-        "file" => &part["excerpt"],
+        "file" | "attachment" => &part["excerpt"],
         _ => return None,
     };
     let source = derived["source"].as_str()?;
     if !matches!(
         (part["type"].as_str()?, source),
-        ("audio", "adapter_asr" | "platform") | ("file", "adapter" | "platform")
+        ("audio", "adapter_asr" | "platform") | ("file" | "attachment", "adapter" | "platform")
     ) {
         return None;
     }
@@ -220,27 +339,42 @@ fn image_request(
 }
 
 pub(crate) fn history_content(content: &Value) -> Option<Value> {
+    history_content_at(content, None)
+}
+
+pub(crate) fn history_content_at(content: &Value, seq: Option<i64>) -> Option<Value> {
     let field = content.get("parts")?;
     let parts = field.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut history = Vec::new();
-    for part in parts.iter().take(MAX_PARTS_PER_EVENT) {
-        match part["type"].as_str() {
+    for (index, part) in parts.iter().take(MAX_PARTS_PER_EVENT).enumerate() {
+        let mut projected = match part["type"].as_str() {
             Some("text") => {
-                if let Some(text) = text(&part["text"]) {
-                    history.push(json!({"type":"text", "text":text}));
-                }
+                let Some(text) = text(&part["text"]) else {
+                    continue;
+                };
+                json!({"type":"text", "text":text})
             }
-            Some("image") => history.push(json!({"type":"image","status":"history"})),
+            Some("image") => json!({"type":"image","status":"history"}),
             _ => {
                 if let Some(description) = descriptive_part(part) {
-                    history.push(
-                        json!({"type":"text", "text":description, "original_type":part["type"]}),
-                    );
+                    json!({"type":"text", "text":description, "original_type":part["type"]})
+                } else if attachment_ref(part).is_some() {
+                    json!({"type":part["type"]})
                 } else {
-                    history.push(json!({"type":"unknown","status":"unsupported"}));
+                    json!({"type":"unknown","status":"unsupported"})
                 }
             }
+        };
+        if let Some(mut metadata) = seq.and_then(|s| attachment_metadata(part, s, index)) {
+            // Keep the existing text/placeholder representation for drivers that read ordered parts.
+            let fields = metadata.as_object_mut().expect("attachment metadata");
+            fields.remove("type");
+            projected
+                .as_object_mut()
+                .expect("projected part")
+                .append(fields);
         }
+        history.push(projected);
     }
     if !history
         .iter()
@@ -424,6 +558,10 @@ impl TurnMedia {
             if references.contains_key(&seq) && !batch.iter().any(|source| source.seq == seq) {
                 label["source"] = json!("quoted_message");
             }
+            let attachments: Vec<_> = event_attachments(&event.content, seq).collect();
+            if !attachments.is_empty() {
+                label["attachments"] = json!(attachments);
+            }
             output.push(InputPart::Text(label.to_string()));
             let mut text_bytes = 0;
             for part in parts {
@@ -483,29 +621,19 @@ fn log_skipped(seq: i64, reason: &str) {
     tracing::info!(event = "media.skipped", source_event_seq = seq, reason);
 }
 
-pub(crate) fn add_image_ids(formatted: &mut Value, raw: &Value, seq: i64) {
-    let Some(parts) = formatted.get_mut("parts").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let Some(raw_parts) = raw["parts"].as_array() else {
-        return;
-    };
-    let indices = raw_parts
-        .iter()
-        .take(MAX_PARTS_PER_EVENT)
-        .enumerate()
-        .filter_map(|(i, part)| (part["type"] == "image").then_some(i));
-    for (part, index) in parts
-        .iter_mut()
-        .filter(|p| p["type"] == "image")
-        .zip(indices)
-    {
-        part["id"] = json!(format!("img_{seq}_{index}"));
-    }
+pub(crate) fn parse_image_id(id: &str) -> Option<(i64, i64)> {
+    parse_part_position(id.strip_prefix("img_")?)
 }
 
-pub(crate) fn parse_image_id(id: &str) -> Option<(i64, i64)> {
-    let (seq, index) = id.strip_prefix("img_")?.split_once('_')?;
+pub(crate) fn parse_attachment_id(id: &str) -> Option<(i64, i64)> {
+    parse_part_position(
+        id.strip_prefix("att_")
+            .or_else(|| id.strip_prefix("img_"))?,
+    )
+}
+
+fn parse_part_position(position: &str) -> Option<(i64, i64)> {
+    let (seq, index) = position.split_once('_')?;
     let (seq, index) = (seq.parse().ok()?, index.parse().ok()?);
     (seq > 0 && (0..MAX_PARTS_PER_EVENT as i64).contains(&index)).then_some((seq, index))
 }
@@ -532,11 +660,11 @@ impl OpenImages {
         metadata["unread_events"] = json!(
             batch
                 .iter()
-                .map(|item| {
-                    let mut value = crate::model::event_for_prompt(&item.event, &timezone);
-                    add_image_ids(&mut value["content"], &item.event.content, item.seq);
-                    value
-                })
+                .map(|item| crate::model::event_for_prompt_at(
+                    &item.event,
+                    &timezone,
+                    Some(item.seq)
+                ))
                 .collect::<Vec<_>>()
         );
         let mut quoted = Vec::new();
@@ -546,9 +674,11 @@ impl OpenImages {
                 && let Some(source) = inbox.referenced_media(scope, target, item.seq).await?
                 && !inbox.image_source_invalidated(source.seq).await?
             {
-                let mut value = crate::model::event_for_prompt(&source.event, &timezone);
-                add_image_ids(&mut value["content"], &source.event.content, source.seq);
-                quoted.push(value);
+                quoted.push(crate::model::event_for_prompt_at(
+                    &source.event,
+                    &timezone,
+                    Some(source.seq),
+                ));
             }
         }
         if !quoted.is_empty() {

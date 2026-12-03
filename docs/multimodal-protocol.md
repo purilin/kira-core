@@ -69,6 +69,14 @@ Core 向拥有该事件且当前认证的连接发送请求，绑定连接代次
 
 适配器主动推送完整附件会让未读群消息也走传输。Core 直连平台文件地址则需要理解每个平台的鉴权和下载规则。这版选择已认证 WS 按需传输，适配器负责平台下载，Core 按统一契约验证图片。
 
+### 按需保存附件原件
+
+能提供附件原始字节的适配器可以额外声明 `"media":{"attachments":true}`。此能力可独立于 `fetch` 协商。Core 在 `hello_ack.media` 中确认 `attachments:true`，并返回 `max_attachment_bytes:33554432` 和 `max_chunk_bytes:262144`。仅声明 `fetch:true` 的适配器仍可按原取图协议提供 PNG 和 JPEG 原件。
+
+保存到工作区时，支持原件传输的适配器会收到带 `"kind":"attachment"` 的 `media.request`。适配器须按同一个账号、会话、事件 ID、段序号和不透明的 `media_ref` 查找其保存的原件。回复沿用 `media.begin`、连续编号的二进制帧和 `media.end`。`size_bytes` 必填，空文件可直接发起和结束长度为零的传输。`mime` 可省略。Core 校验字节总数和块顺序，按原样写入文件。单次附件传输最多 32 MiB，最长 120 秒。
+
+在适配器角色模式下，保存原件使用 `authorization.standard["media.fetch"]`。请求含 `authorization`，其中有来源、发言人和已检查的策略修订号。参考客户端通过 `authorize` 复核后调用 `resolve_attachment(request)`，回调返回 `(mime, bytes)`，未知 MIME 可填 `None`。
+
 ## 4. 主模型配置与职责
 
 ```toml

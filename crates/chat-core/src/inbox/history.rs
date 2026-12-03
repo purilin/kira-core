@@ -125,7 +125,7 @@ impl Inbox {
              ), timeline AS (
                SELECT e.seq, 0 AS action, e.received_ms, e.payload
                FROM scoped e
-               WHERE e.payload ->> '$.kind' IN ('message', 'message.edit')
+               WHERE e.payload ->> '$.kind' IN ('message', 'message.edit', 'attachment')
                  AND (e.payload ->> '$.kind' != 'message.edit' OR EXISTS (
                    SELECT 1 FROM scoped original WHERE original.external_id = e.payload ->> '$.relates_to'
                      AND original.seq < e.seq AND original.payload ->> '$.kind' = 'message'
@@ -143,16 +143,19 @@ impl Inbox {
                AND (?7 IS NULL OR received_ms >= ?7)
                AND (?8 IS NULL OR received_ms <= ?8)
                AND (NOT ?9 OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
-                    WHERE part.key < 32 AND CASE WHEN part.type = 'object' THEN part.value ->> 'type' END IN ('image', 'audio', 'file')))
+                    WHERE part.key < 32 AND CASE WHEN part.type = 'object' THEN
+                       part.value ->> 'type' IN ('image', 'audio', 'file', 'attachment') OR
+                       (part.value ->> 'type' NOT IN ('text','mention')
+                        AND json_type(part.value, '$.media_ref') = 'text') END))
                AND (?10 IS NULL OR instr(COALESCE(payload ->> '$.content.text',''), ?10) > 0
                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
                     WHERE part.key < 32 AND instr(CASE WHEN part.type = 'object' THEN
-                       CASE part.value ->> 'type'
-                           WHEN 'text' THEN CAST(part.value ->> 'text' AS BLOB)
-                           WHEN 'audio' THEN CASE WHEN part.value ->> '$.transcript.source' IN ('adapter_asr','platform')
+                       CASE
+                           WHEN part.value ->> 'type' = 'text' THEN CAST(part.value ->> 'text' AS BLOB)
+                           WHEN part.value ->> 'type' = 'audio' THEN CASE WHEN part.value ->> '$.transcript.source' IN ('adapter_asr','platform')
                                AND json_type(part.value, '$.transcript.text') = 'text'
                                THEN substr(CAST(part.value ->> '$.transcript.text' AS BLOB), 1, 1400) END
-                           WHEN 'file' THEN CASE WHEN part.value ->> '$.excerpt.source' IN ('adapter','platform')
+                           WHEN part.value ->> 'type' IN ('file','attachment') THEN CASE WHEN part.value ->> '$.excerpt.source' IN ('adapter','platform')
                                AND json_type(part.value, '$.excerpt.text') = 'text'
                                THEN substr(CAST(part.value ->> '$.excerpt.text' AS BLOB), 1, 1400) END
                        END
@@ -185,28 +188,25 @@ impl Inbox {
                     .take(crate::media::MAX_PARTS_PER_EVENT)
                     .enumerate()
                 {
-                    match part["type"].as_str() {
-                        Some("text") => text_parts.extend(
+                    if let Some(mut metadata) = crate::media::attachment_metadata(part, seq, index)
+                    {
+                        if matches!(part["type"].as_str(), Some("audio" | "file" | "attachment")) {
+                            metadata["text_available"] =
+                                crate::media::derived_text(part).is_some().into();
+                        }
+                        attachments.push(metadata);
+                    }
+                    if part["type"] == "text" {
+                        text_parts.extend(
                             part["text"]
                                 .as_str()
                                 .filter(|t| !t.trim().is_empty())
                                 .map(std::borrow::Cow::Borrowed),
-                        ),
-                        Some("image") => attachments.push(
-                            serde_json::json!({"id": format!("img_{seq}_{index}"), "type":"image"}),
-                        ),
-                        Some(kind @ ("audio" | "file")) => {
-                            attachments.push(serde_json::json!({
-                                "type":kind, "part_index":index,
-                                "text_available":crate::media::derived_text(part).is_some(),
-                            }));
-                            text_parts.extend(
-                                crate::media::descriptive_part(part).map(std::borrow::Cow::Owned),
-                            );
-                        }
-                        _ => text_parts.extend(
+                        );
+                    } else {
+                        text_parts.extend(
                             crate::media::descriptive_part(part).map(std::borrow::Cow::Owned),
-                        ),
+                        );
                     }
                 }
             }

@@ -46,8 +46,8 @@ class PlatformRejected(Exception):
 
 
 class KiraClient:
-    def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, upload_file=None, send_structured=None,
-                 authorization=None, authorize=None, capabilities=(), invoke=None):
+    def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, resolve_attachment=None,
+                 upload_file=None, send_structured=None, authorization=None, authorize=None, capabilities=(), invoke=None):
         endpoint = urlsplit(base_url)
         if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.path not in ("", "/"):
             raise ValueError("base_url must be the HTTP(S) gateway origin")
@@ -57,6 +57,7 @@ class KiraClient:
         self.send_message = send_message
         self.send_structured = send_structured
         self.resolve_image = resolve_image
+        self.resolve_attachment = resolve_attachment
         self.upload_file = upload_file
         self.authorization = authorization
         self.authorize = authorize
@@ -73,6 +74,8 @@ class KiraClient:
                 hello = dict(type="hello", version=1, accounts=self.accounts,
                              tools=tools, media={"fetch": self.resolve_image is not None},
                              message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)})
+                if self.resolve_attachment is not None:
+                    hello["media"]["attachments"] = True
                 if self.authorization:
                     hello["authorization"] = self.authorization
                 if self.capabilities:
@@ -122,18 +125,35 @@ class KiraClient:
                     await asyncio.gather(*pending, return_exceptions=True)
 
     async def _media(self, socket, request, limits):
-        if not self.resolve_image or not limits:
+        attachment = request.get("kind") == "attachment"
+        resolver = self.resolve_attachment if attachment else self.resolve_image
+        limit_name = "max_attachment_bytes" if attachment else "max_image_bytes"
+        if not resolver or not limits or limit_name not in limits or (attachment and not limits.get("attachments")):
             return
         request_id = request["request_id"]
         try:
-            mime, data = await self.resolve_image(request)
+            if self.authorization and (attachment or "authorization" in request):
+                authority = request.get("authorization")
+                if authority is None or self.authorize is None:
+                    raise PlatformRejected("missing authority")
+                target = dict(authority["origin"], account=request["account"], conversation=request["conversation"])
+                if target != authority["origin"]:
+                    raise PlatformRejected("unexpected media scope")
+                decision = await self.authorize(dict(
+                    authority, target=target, operation="media.fetch",
+                    arguments={key: request[key] for key in ("external_event_id", "part_index", "media_ref")},
+                    action_id=None,
+                ))
+                if not decision["allowed"] or decision["revision"] != authority["revision"]:
+                    raise PlatformRejected("authorization changed")
+            mime, data = await resolver(request)
         except FileNotFoundError:
             await socket.send_json(dict(type="media.error", request_id=request_id, code="expired"))
             return
         except Exception:
             await socket.send_json(dict(type="media.error", request_id=request_id, code="unavailable"))
             return
-        if len(data) > min(limits["max_image_bytes"], request["max_bytes"]):
+        if len(data) > min(limits[limit_name], request["max_bytes"]):
             await socket.send_json(dict(type="media.error", request_id=request_id, code="too_large"))
             return
         await socket.send_json(dict(type="media.begin", request_id=request_id, mime=mime, size_bytes=len(data)))
