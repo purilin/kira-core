@@ -2,6 +2,8 @@
 
 平台把自己的消息和操作映射为事件、工具和回执。宿主 `chatd` 负责连接与本地插件，`chat-core` 决定何时读、给模型看什么、如何记录动作，`rig-driver` 负责和模型供应商通信。
 
+下一阶段的外部字段、协商和降级规则见[平台协议冻结草案](design/platform-contract-v1.md)。内部模块、记忆整理、管理接口和发布顺序见[实施总计划](superpowers/plans/2026-12-03-core-architecture-roadmap.md)。
+
 ## 一条消息如何经过系统
 
 1. 适配器经 `/v1/connect` 提交事件。网关检查当前连接和账号，应用插件的注意力提示。SQLite 提交事件后才返回 `receipt`。相同客户端、账号、外部事件 ID 的重投沿用第一次的回执。[接入协议](adapter-protocol.md) · [事件类型](../crates/chat-core/src/event.rs) · [入箱](../crates/chat-core/src/inbox.rs)
