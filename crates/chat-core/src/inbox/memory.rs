@@ -1,5 +1,7 @@
 mod episodes;
+mod interaction;
 pub use episodes::Consolidation;
+use interaction::PrivateInteraction;
 mod follow_ups;
 pub use follow_ups::{FollowUp, FollowUpIntent};
 
@@ -78,8 +80,20 @@ pub struct SemanticMemoryClaim {
     direct: bool,
     actor: String,
     token: String,
+    interaction: Option<PrivateInteraction>,
     pub evidence: Vec<SemanticEvidence>,
     pub follow_ups: Vec<(i64, String)>,
+}
+
+impl SemanticMemoryClaim {
+    pub fn model_input(&self) -> serde_json::Value {
+        let mut input =
+            serde_json::json!({"evidence": self.evidence, "open_follow_ups": self.follow_ups});
+        if let Some(interaction) = &self.interaction {
+            input["private_interaction"] = serde_json::json!(interaction);
+        }
+        input
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -377,6 +391,11 @@ impl Inbox {
              FROM memory_jobs j JOIN events e ON e.seq=j.processed_seq
              WHERE j.processed_seq>j.semantic_seq AND j.attempts<3
                AND j.next_attempt_ms<=?1 AND j.lease_until_ms<=?1 AND j.through_seq=j.processed_seq
+               AND (e.payload ->> '$.conversation_kind'!='direct' OR NOT EXISTS (
+                   SELECT 1 FROM actions a WHERE a.status IN ('pending','in_flight')
+                     AND a.event_seq>j.semantic_seq AND a.event_seq<=j.processed_seq
+                     AND a.payload ->> '$.tool' IS NULL AND a.payload ->> '$.client_id'=j.client_id
+                     AND a.payload ->> '$.account'=j.account AND a.payload ->> '$.conversation'=j.conversation))
              ORDER BY j.semantic_seq,j.job_id LIMIT 1",
         )
         .bind(now_ms)
@@ -488,6 +507,11 @@ impl Inbox {
         .bind(day)
         .execute(&mut *txn)
         .await?;
+        let interaction = if direct {
+            Some(PrivateInteraction::load(&mut txn, &actor, processed, &evidence).await?)
+        } else {
+            None
+        };
         let follow_ups = if direct {
             sqlx::query_as::<_, (i64, String)>(
                 "SELECT f.id,f.topic FROM direct_follow_ups f JOIN events e ON e.seq=f.source_seq
@@ -513,6 +537,7 @@ impl Inbox {
             actor,
             token,
             evidence,
+            interaction,
             follow_ups,
         }))
     }
@@ -674,7 +699,7 @@ impl Inbox {
 mod tests {
     use super::*;
 
-    fn scope(room: &str) -> Scope {
+    pub(super) fn scope(room: &str) -> Scope {
         Scope {
             client_id: "client".into(),
             account: "bot".into(),
@@ -682,7 +707,7 @@ mod tests {
         }
     }
 
-    async fn event(inbox: &Inbox, room: &str, actor: &str, id: &str) -> i64 {
+    pub(super) async fn event(inbox: &Inbox, room: &str, actor: &str, id: &str) -> i64 {
         let event = serde_json::from_value(serde_json::json!({
             "account":"bot", "conversation":room, "actor":actor, "external_event_id":id,
             "kind":"message", "conversation_kind":"direct", "content":{"text":"A grounded fact."},
@@ -708,117 +733,6 @@ mod tests {
         .unwrap();
         txn.commit().await.unwrap();
         saved
-    }
-
-    async fn attended(db: &Inbox, seq: i64, day: i64) {
-        sqlx::query("UPDATE events SET received_ms=? WHERE seq=?")
-            .bind(day * DAY_MS)
-            .bind(seq)
-            .execute(&db.0)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES(?,'action_recorded')")
-            .bind(seq)
-            .execute(&db.0)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO turn_events(turn_id,event_seq) VALUES(?1,?1)")
-            .bind(seq)
-            .execute(&db.0)
-            .await
-            .unwrap();
-    }
-
-    async fn reply(db: &Inbox, seq: i64, n: i64, target: &str, status: &str) {
-        let payload = serde_json::json!({"client_id":"client","account":"bot","conversation":target,
-            "text":format!("reply {n} in {target}")});
-        sqlx::query(
-            "INSERT INTO actions(event_seq,step_no,ordinal,payload,status) VALUES(?,0,?,?,?)",
-        )
-        .bind(seq)
-        .bind(n)
-        .bind(payload.to_string())
-        .bind(status)
-        .execute(&db.0)
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn familiar_nomination_requires_distinct_days_of_delivered_private_replies() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Inbox::open(&dir.path().join("relationship.db"))
-            .await
-            .unwrap();
-        let first = event(&db, "A", "a", "first").await;
-        let second = event(&db, "A", "a", "second").await;
-        let third = event(&db, "A", "a", "third").await;
-        for (day, seq) in [(1, first), (1, second), (2, third)] {
-            attended(&db, seq, day).await;
-        }
-        for n in 0..3 {
-            reply(&db, first, n, "A", "succeeded").await;
-        }
-        reply(&db, second, 0, "A", "succeeded").await;
-        reply(&db, third, 0, "B", "succeeded").await;
-        reply(&db, third, 1, "A", "rejected").await;
-        reply(&db, third, 2, "A", "superseded").await;
-        let mut txn = db.0.begin().await.unwrap();
-        assert!(
-            !Inbox::save_relationship(&mut txn, "friend", third, "friendly", false)
-                .await
-                .unwrap()
-        );
-        txn.commit().await.unwrap();
-        reply(&db, third, 3, "A", "succeeded").await;
-        let mut txn = db.0.begin().await.unwrap();
-        assert!(
-            Inbox::save_relationship(&mut txn, "friend", third, "friendly", false)
-                .await
-                .unwrap()
-        );
-        txn.commit().await.unwrap();
-        assert!(
-            db.relationship_available("friend", &scope("A"))
-                .await
-                .unwrap()
-        );
-        let retract: Event = serde_json::from_value(serde_json::json!({
-            "account":"bot","conversation":"A","actor":"a","external_event_id":"r3","relates_to":"third",
-            "kind":"message.retract","conversation_kind":"direct","content":{}
-        })).unwrap();
-        db.publish("client", &retract).await.unwrap();
-        assert!(db.relationship_routes().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn two_days_of_one_sided_messages_are_not_familiarity() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Inbox::open(&dir.path().join("relationship.db"))
-            .await
-            .unwrap();
-        let first = event(&db, "A", "a", "first").await;
-        let second = event(&db, "A", "a", "second").await;
-        sqlx::query("UPDATE events SET received_ms=seq*86400000 WHERE seq IN (?,?)")
-            .bind(first)
-            .bind(second)
-            .execute(&db.0)
-            .await
-            .unwrap();
-        let mut txn = db.0.begin().await.unwrap();
-        Inbox::save_relationship(&mut txn, "friend", second, "friendly", false)
-            .await
-            .unwrap();
-        txn.commit().await.unwrap();
-        assert!(db.relationship_routes().await.unwrap().is_empty());
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM contact_relationships")
-            .fetch_one(&db.0)
-            .await
-            .unwrap();
-        assert_eq!(
-            count, 0,
-            "an unsupported nomination must not silently activate later"
-        );
     }
 
     #[tokio::test]

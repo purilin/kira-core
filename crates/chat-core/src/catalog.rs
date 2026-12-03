@@ -268,7 +268,7 @@ pub(crate) fn contact_tools() -> [OfferedTool; 3] {
         },
         OfferedTool {
             name: "contact_relationship".into(),
-            description: "Mark the person in this private chat as familiar and suitable for occasional contact, only when sustained friendly exchanges or an explicit invitation support it. Set invited only if they explicitly welcomed proactive contact. Save a short grounded reason.".into(),
+            description: "Mark the person in this private chat as familiar and suitable for occasional contact, when sustained friendly exchanges on at least two distinct days of delivered private replies or an explicit invitation support it. Set invited only if they explicitly welcomed proactive contact. Save a short grounded reason.".into(),
             schema: json!({"type":"object","properties":{"reason":{"type":"string","minLength":1,"maxLength":240},"invited":{"type":"boolean"}},"required":["reason","invited"],"additionalProperties":false}),
         },
     ]
