@@ -71,6 +71,8 @@ enum Frame {
         capabilities: Vec<ToolSpec>,
         #[serde(default)]
         media: MediaCapabilities,
+        #[serde(default)]
+        message_send: MessageSendCapabilities,
     },
     Event(Event),
     Result {
@@ -140,9 +142,17 @@ async fn send(socket: &mut WebSocket, payload: Value) -> bool {
         .is_ok()
 }
 
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(default)]
+struct MessageSendCapabilities {
+    parts: bool,
+    reply: bool,
+}
+
 struct PendingResult {
     sender: oneshot::Sender<ActionStatus>,
     schema: Option<Value>,
+    sent_message: Option<Value>,
     _ticket: Option<files::Ticket>,
 }
 
@@ -157,6 +167,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         tools,
         capabilities,
         media,
+        mut message_send,
     }) = serde_json::from_str(&text)
     else {
         send(&mut socket, json!({"type":"error","code":"invalid_hello"})).await;
@@ -204,6 +215,12 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         )
         .await;
     let mut ack = json!({"type":"hello_ack","version":1,"client_id":client});
+    if !tools.contains("message.send") {
+        message_send = MessageSendCapabilities::default();
+    }
+    if message_send.parts || message_send.reply {
+        ack["message_send"] = json!(message_send);
+    }
     if media.fetch {
         ack["media"] = json!({
             "version": 1,
@@ -248,6 +265,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         continue;
                     }
                     let mut ticket = None;
+                    let mut sent_message = None;
                     let (tool, arguments, result_schema) = if let Some(upload) = upload {
                         if !tools.contains(FILE_UPLOAD) || action.origin.as_ref() != Some(&action.target()) {
                             let _ = completion.send(ActionStatus::Rejected);
@@ -273,12 +291,17 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         }
                         (tool, arguments, Some(spec.output_schema.clone()))
                     } else {
-                        if !tools.contains("message.send")
-                            || !matches!(gateway.inbox.message_superseded(action.action_id).await, Ok(false)) {
+                        if !tools.contains("message.send") {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
                         }
-                        ("message.send", json!({"text":action.text}), None)
+                        let (arguments, degradation) = outgoing_arguments(&gateway.inbox, &action, &message_send).await;
+                        if !matches!(gateway.inbox.message_superseded(action.action_id).await, Ok(false)) {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        }
+                        sent_message = Some(json!({"message":arguments,"degradation":degradation}));
+                        ("message.send", arguments, None)
                     };
                     let id = action.action_id;
                     if completion.is_closed() { continue; }
@@ -287,7 +310,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         break;
                     }
                     tracing::info!(event = "action.dispatched", action_id = id, tool);
-                    results.insert(id, PendingResult { sender: completion, schema: result_schema, _ticket: ticket });
+                    results.insert(id, PendingResult { sender: completion, schema: result_schema, sent_message, _ticket: ticket });
                 }
                 outbound = pending_media.recv(), if media.fetch => {
                     let Some(dispatch) = outbound else { break };
@@ -320,13 +343,21 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str(&text) {
                             Ok(Frame::Result { action_id, ok, data, error }) => {
-                                if let Some(PendingResult { sender: result, schema, _ticket }) = results.remove(&action_id) {
+                                if let Some(PendingResult { sender: result, schema, sent_message, _ticket }) = results.remove(&action_id) {
                                     drop(_ticket);
                                     if gateway.platforms.current(&client, session).await.is_none() {
                                         let _ = result.send(ActionStatus::Unknown);
                                         continue;
                                     }
-                                    let _ = result.send(decode_result(ok, data, error, schema.as_ref()));
+                                    let status = if ok && let Some(mut sent) = sent_message {
+                                        if let Some(id) = data.as_ref().and_then(|value| value["message_id"].as_str()).filter(|id| valid_event_id(id)) {
+                                            sent["message_id"] = json!(id);
+                                        }
+                                        ActionStatus::SucceededWith(sent)
+                                    } else {
+                                        decode_result(ok, data, error, schema.as_ref())
+                                    };
+                                    let _ = result.send(status);
                                 }
                             }
                             Ok(Frame::Event(event)) => {
@@ -368,7 +399,12 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                 };
                                 fail_upload(&mut uploads, request_id, reason);
                             }
-                            _ => if !send(&mut socket, json!({"type":"error","code":"invalid_event"})).await { break; },
+                            _ => {
+                                let event = serde_json::from_str::<Value>(&text).ok();
+                                let id = event.as_ref().filter(|frame| frame["type"] == "event")
+                                    .and_then(|frame| frame["external_event_id"].as_str());
+                                if !send(&mut socket, event_error("invalid_event", id)).await { break; }
+                            },
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) if media.fetch => {
@@ -406,6 +442,82 @@ fn receive_media_chunk(uploads: &mut HashMap<Uuid, Upload>, frame: &[u8]) {
     }
 }
 
+async fn outgoing_arguments(
+    inbox: &Inbox,
+    action: &chat_core::turn::Action,
+    capabilities: &MessageSendCapabilities,
+) -> (Value, Vec<&'static str>) {
+    let mut arguments = json!({"text":action.text});
+    let mut degradation = Vec::new();
+    let scope = action.target();
+    if !action.parts.is_empty() {
+        use chat_core::turn::MessagePart;
+        let mut display_text = String::new();
+        let mut parts = Vec::new();
+        let mut names = HashMap::new();
+        for part in &action.parts {
+            match part {
+                MessagePart::Text { text } => {
+                    display_text.push_str(text);
+                    parts.push(json!(part));
+                }
+                MessagePart::Mention { actor } => {
+                    if !names.contains_key(actor) {
+                        let name = inbox
+                            .actor_display_name(&scope, actor)
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(|name| {
+                                !name.trim().is_empty()
+                                    && name.len() <= 256
+                                    && !name.chars().any(char::is_control)
+                            });
+                        names.insert(actor, name);
+                    }
+                    let name = names.get(actor).and_then(|name| name.as_deref());
+                    display_text.push('@');
+                    display_text.push_str(name.unwrap_or(actor));
+                    parts.push(match name {
+                        Some(name) => json!({"type":"mention","actor":actor,"name":name}),
+                        None => json!(part),
+                    });
+                }
+            }
+        }
+        if display_text.len() <= 16 * 1024 {
+            arguments["text"] = json!(display_text);
+        }
+        if capabilities.parts {
+            arguments["parts"] = json!(parts);
+        } else {
+            degradation.push("parts_unsupported");
+        }
+    }
+    if let Some(reply) = action.reply_to.as_deref() {
+        if !capabilities.reply {
+            degradation.push("reply_unsupported");
+        } else if matches!(inbox.can_quote(&scope, reply).await, Ok(true)) {
+            arguments["reply_to"] = json!(reply);
+        } else {
+            degradation.push("reply_unavailable");
+        }
+    }
+    (arguments, degradation)
+}
+
+fn valid_event_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+fn event_error(code: &str, id: Option<&str>) -> Value {
+    let mut response = json!({"type":"error","code":code});
+    if let Some(id) = id.filter(|id| valid_event_id(id)) {
+        response["external_event_id"] = json!(id);
+    }
+    response
+}
+
 async fn handle_event(
     gateway: &Gateway,
     client: &str,
@@ -415,20 +527,30 @@ async fn handle_event(
     event: &Event,
 ) -> Value {
     let Some(_active_session) = gateway.platforms.current(client, session).await else {
-        return json!({"type":"error","code":"forbidden"});
+        return event_error("forbidden", Some(&event.external_event_id));
     };
     if !matches!(gateway.inbox.authenticate(digest).await, Ok(Some(_)))
         || !accounts.contains(&event.account)
     {
-        return json!({"type":"error","code":"forbidden"});
+        return event_error("forbidden", Some(&event.external_event_id));
     }
     if event.account.is_empty()
         || event.conversation.is_empty()
         || event.external_event_id.is_empty()
         || event.kind.is_empty()
         || event.actor.is_empty()
+        || event
+            .conversation_options
+            .actor_name
+            .as_ref()
+            .is_some_and(|name| name.len() > 256)
+        || event
+            .conversation_options
+            .conversation_title
+            .as_ref()
+            .is_some_and(|name| name.len() > 256)
     {
-        return json!({"type":"error","code":"invalid_event"});
+        return event_error("invalid_event", Some(&event.external_event_id));
     }
     let mut adjusted;
     let event = if let Some(hint) = gateway.plugins.attention_hint(event) {
@@ -446,7 +568,7 @@ async fn handle_event(
         Ok(receipt) => {
             json!({"type":"receipt","seq":receipt.seq,"external_event_id":event.external_event_id})
         }
-        Err(_) => json!({"type":"error","code":"storage_unavailable"}),
+        Err(_) => event_error("storage_unavailable", Some(&event.external_event_id)),
     }
 }
 
@@ -467,4 +589,54 @@ fn decode_result(
         return ActionStatus::checked_output(data.unwrap_or(Value::Null), schema);
     }
     ActionStatus::Succeeded
+}
+
+#[cfg(test)]
+mod structured_tests {
+    use super::*;
+    use chat_core::turn::Action;
+
+    #[tokio::test]
+    async fn quoted_mention_keeps_receipt_payload_and_supports_legacy_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("test.db")).await.unwrap();
+        let fixture: Vec<Value> =
+            include_str!("../../../../examples/adapter/fixtures/structured-message-v1.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let event: Event = serde_json::from_value(fixture[2].clone()).unwrap();
+        inbox.publish("client", &event).await.unwrap();
+        let mut action: Action = serde_json::from_value(json!({
+            "action_id":73,"client_id":"client","account":"bot","conversation":"room",
+            "text":"@u1 这是陶杯吗？","reply_to":"m42","parts":[
+                {"type":"mention","actor":"u1"},{"type":"text","text":" 这是陶杯吗？"}
+            ],
+        }))
+        .unwrap();
+        let rich = MessageSendCapabilities {
+            parts: true,
+            reply: true,
+        };
+        let (args, reasons) = outgoing_arguments(&inbox, &action, &rich).await;
+        assert!(reasons.is_empty());
+        assert_eq!(args, fixture[4]["arguments"]);
+        let (args, reasons) =
+            outgoing_arguments(&inbox, &action, &MessageSendCapabilities::default()).await;
+        assert_eq!(args, json!({"text":"@小雨 这是陶杯吗？"}));
+        assert_eq!(reasons, ["parts_unsupported", "reply_unsupported"]);
+        action.conversation = "other".into();
+        let (args, reasons) = outgoing_arguments(&inbox, &action, &rich).await;
+        assert_eq!(args["text"], "@u1 这是陶杯吗？");
+        assert!(args["reply_to"].is_null());
+        assert_eq!(reasons, ["reply_unavailable"]);
+        let mut retract = event;
+        retract.kind = "message.retract".into();
+        retract.external_event_id = "m43".into();
+        retract.conversation_options.relates_to = Some("m42".into());
+        inbox.publish("client", &retract).await.unwrap();
+        action.conversation = "room".into();
+        let (_, reasons) = outgoing_arguments(&inbox, &action, &rich).await;
+        assert_eq!(reasons, ["reply_unavailable"]);
+    }
 }

@@ -17,13 +17,17 @@ def event_key(conversation: str, native_event_id: str) -> str:
 
 
 def chat_message(account, conversation, native_id, actor, parts, *, direct=False,
-                 mentioned=False, reply_to=None, sent_at_ms=None):
+                 mentioned=False, reply_to=None, sent_at_ms=None, actor_name=None, conversation_title=None):
     event = dict(type="event", account=account, conversation=conversation,
                  external_event_id=event_key(conversation, native_id), actor=actor,
                  kind="message", delivery="conversational",
                  conversation_kind="direct" if direct else "group",
                  hint="interactive" if direct or mentioned else "background",
                  content={"parts": parts})
+    if actor_name is not None:
+        event["actor_name"] = actor_name
+    if conversation_title is not None:
+        event["conversation_title"] = conversation_title
     if sent_at_ms is not None:
         event["sent_at_ms"] = sent_at_ms
     if reply_to is not None:
@@ -42,7 +46,7 @@ class PlatformRejected(Exception):
 
 
 class KiraClient:
-    def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, upload_file=None):
+    def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, upload_file=None, send_structured=None):
         endpoint = urlsplit(base_url)
         if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.path not in ("", "/"):
             raise ValueError("base_url must be the HTTP(S) gateway origin")
@@ -50,6 +54,7 @@ class KiraClient:
         self.headers = {"Authorization": f"Bearer {token}"}
         self.accounts = list(accounts)
         self.send_message = send_message
+        self.send_structured = send_structured
         self.resolve_image = resolve_image
         self.upload_file = upload_file
 
@@ -61,7 +66,8 @@ class KiraClient:
         async with ClientSession(headers=self.headers) as http:
             async with http.ws_connect(self.base_url + "/v1/connect") as socket:
                 await socket.send_json(dict(type="hello", version=1, accounts=self.accounts,
-                                            tools=tools, media={"fetch": self.resolve_image is not None}))
+                                            tools=tools, media={"fetch": self.resolve_image is not None},
+                                            message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)}))
                 ack = await asyncio.wait_for(socket.receive_json(), 10)
                 if ack.get("type") != "hello_ack":
                     raise ConnectionError(f"Handshake failed: {ack.get('code')}")
@@ -124,9 +130,13 @@ class KiraClient:
     async def _action(self, http, socket, action):
         args = action["arguments"]
         action_id = action["action_id"]
+        message_id = None
         try:
             if action["tool"] == "message.send":
-                await self.send_message(action["account"], action["conversation"], args["text"], action_id)
+                if self.send_structured and ("parts" in args or "reply_to" in args):
+                    message_id = await self.send_structured(action["account"], action["conversation"], args, action_id)
+                else:
+                    message_id = await self.send_message(action["account"], action["conversation"], args["text"], action_id)
             elif action["tool"] == "file.upload" and self.upload_file:
                 path = args["download_path"]
                 ticket = uuid.UUID(path.removeprefix("/v1/files/"))
@@ -145,4 +155,7 @@ class KiraClient:
             # An interrupted platform call may already have published the action.
             return
         else:
-            await socket.send_json(dict(type="result", action_id=action_id, ok=True))
+            result = dict(type="result", action_id=action_id, ok=True)
+            if isinstance(message_id, str):
+                result["data"] = {"message_id": message_id}
+            await socket.send_json(result)

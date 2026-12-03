@@ -64,6 +64,7 @@ pub struct Model {
     pub base_url: Option<String>,
     pub input_modalities: Vec<String>,
     pub image_read_mode: ImageReadMode,
+    pub max_output_tokens: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -88,6 +89,7 @@ impl Default for Model {
             base_url: None,
             input_modalities: vec!["text".into()],
             image_read_mode: ImageReadMode::default(),
+            max_output_tokens: 1024,
         }
     }
 }
@@ -251,6 +253,9 @@ impl Config {
         }
         if config.model.provider != "openai" {
             return Err("model.provider: expected openai".into());
+        }
+        if !(1..=65536).contains(&config.model.max_output_tokens) {
+            return Err("model.max_output_tokens: expected 1..=65536".into());
         }
         let valid_modalities = match config.model.input_modalities.as_slice() {
             [text] => text == "text",

@@ -216,8 +216,15 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     }));
     tools.push(OfferedTool {
         name: "message_send".into(),
-        description: "Send one message to the originating conversation. Request it once per message in the intended order.".into(),
-        schema: json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
+        description: "Send one message to the originating conversation. Use text or ordered parts (text and mentions), plus optional reply_to with an external event ID from this conversation. Request it once per message in the intended order.".into(),
+        schema: json!({"type":"object","properties":{
+            "text":{"type":"string"},
+            "reply_to":{"type":"string","maxLength":256},
+            "parts":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
+                "type":{"type":"string","enum":["text","mention"]},
+                "text":{"type":"string"},"actor":{"type":"string","maxLength":256}
+            },"required":["type"],"additionalProperties":false}}
+        },"additionalProperties":false}),
     });
     tools.push(OfferedTool {
         name: "attention_watch".into(),

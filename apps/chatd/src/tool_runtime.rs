@@ -96,7 +96,11 @@ impl ToolRuntime {
             let Ok(filters) = serde_json::from_value::<HistoryQuery>(args) else {
                 return ActionStatus::Rejected;
             };
-            match self.inbox.search_history(origin, &filters).await {
+            match self
+                .inbox
+                .search_history_in_timezone(origin, &filters, &self.timezone())
+                .await
+            {
                 Ok(data) => ActionStatus::checked_output(data, &spec.output_schema),
                 Err(_) => ActionStatus::RejectedWith(json!({"code":"history_search_failed"})),
             }
@@ -455,6 +459,8 @@ mod tests {
             .unwrap();
         assert_eq!(tool.spec.id, "text.length");
         let action = |args| Action {
+            parts: vec![],
+            reply_to: None,
             action_id: 1,
             client_id: tool.target.client_id.clone(),
             account: tool.target.account.clone(),

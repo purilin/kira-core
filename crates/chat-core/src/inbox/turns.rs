@@ -106,9 +106,10 @@ impl Inbox {
                 .bind(decision.request.arguments.as_ref().map(Value::to_string))
                 .execute(&mut *txn).await?;
             let payload = match &decision.effect {
-                Effect::Send(text) => Some(serde_json::json!({
+                Effect::Send(message) => Some(serde_json::json!({
                     "client_id": pending.client_id, "account": pending.event.account,
-                    "conversation": pending.event.conversation, "text": text
+                    "conversation": pending.event.conversation, "text": message.text,
+                    "parts":message.parts, "reply_to":message.reply_to
                 })),
                 Effect::External(external) => {
                     let (tool, arguments) = external.as_ref();

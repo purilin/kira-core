@@ -46,10 +46,11 @@ fn user_message(request: &ModelRequest<'_>) -> Message {
 pub(super) fn completion(
     request: &ModelRequest<'_>,
     preamble: &str,
+    max_output_tokens: u64,
 ) -> Result<CompletionRequest, String> {
     let mut completion = CompletionRequest::new(user_message(request))
         .preamble(preamble)
-        .max_tokens(1024);
+        .max_tokens(max_output_tokens);
     completion = add_tools(completion, request.tools)?;
     for exchange in request.exchanges {
         let mut calls = Vec::new();

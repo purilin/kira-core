@@ -66,6 +66,10 @@ fn authenticated_websocket_preserves_receipts_across_session_replacement() {
     };
     let mut socket = connect();
     let event = r#"{"type":"event","account":"a","conversation":"room","external_event_id":"1","kind":"message","actor":"test","content":{}}"#;
+    let bad = r#"{"type":"event","account":"a","conversation":"room","external_event_id":"bad","kind":"message","content":{}}"#;
+    socket.send(Message::Text(bad.into())).unwrap();
+    let failure = socket.read().unwrap().into_text().unwrap();
+    assert!(failure.contains("invalid_event") && failure.contains("bad"));
     socket.send(Message::Text(event.into())).unwrap();
     let first = socket.read().unwrap();
     assert!(first.to_text().unwrap().contains("receipt"));

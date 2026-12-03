@@ -71,7 +71,7 @@ pub enum InputPart {
 }
 
 enum Content<'a> {
-    Text(&'a str),
+    Text(std::borrow::Cow<'a, str>),
     Image(Result<ImageRequest, ImageStatus>),
     Other,
 }
@@ -89,7 +89,7 @@ fn parse_parts<'a>(scope: &Scope, event: &'a Event) -> Option<Vec<Content<'a>>> 
         .any(|part| part["type"] == "text" && text(&part["text"]).is_some())
         && let Some(fallback) = text(&event.content["text"])
     {
-        parsed.push(Content::Text(fallback));
+        parsed.push(Content::Text(fallback.into()));
     }
     parsed.extend(
         parts
@@ -97,15 +97,49 @@ fn parse_parts<'a>(scope: &Scope, event: &'a Event) -> Option<Vec<Content<'a>>> 
             .take(MAX_PARTS_PER_EVENT)
             .enumerate()
             .map(|(index, part)| match part["type"].as_str() {
-                Some("text") => text(&part["text"]).map_or(Content::Other, Content::Text),
+                Some("text") => {
+                    text(&part["text"]).map_or(Content::Other, |value| Content::Text(value.into()))
+                }
                 Some("image") => Content::Image(image_request(scope, event, index, part)),
-                _ => Content::Other,
+                _ => descriptive_part(part)
+                    .map_or(Content::Other, |value| Content::Text(value.into())),
             }),
     );
     if parts.len() > MAX_PARTS_PER_EVENT {
         parsed.push(Content::Other);
     }
     Some(parsed)
+}
+
+pub(crate) fn descriptive_part(part: &Value) -> Option<String> {
+    match part["type"].as_str()? {
+        "mention" => {
+            let actor = text(&part["actor"])
+                .filter(|id| id.len() <= 256 && !id.chars().any(char::is_control))?;
+            let label = text(&part["name"])
+                .filter(|name| name.len() <= 256)
+                .unwrap_or(actor);
+            Some(format!("[@{label}, actor={actor}]"))
+        }
+        "audio" => {
+            let transcript = &part["transcript"];
+            if let (Some(source @ ("adapter_asr" | "platform")), Some(value)) =
+                (transcript["source"].as_str(), text(&transcript["text"]))
+            {
+                let excerpt = &value[..value.floor_char_boundary(value.len().min(1400))];
+                Some(format!("[语音转写 {source}] {excerpt}"))
+            } else {
+                Some("[语音，暂无转写]".into())
+            }
+        }
+        "file" => {
+            let filename = text(&part["name"])
+                .filter(|name| name.len() <= 256)
+                .unwrap_or("未知文件");
+            Some(format!("[附件，未读取正文] {filename}"))
+        }
+        _ => None,
+    }
 }
 
 fn image_request(
@@ -153,10 +187,20 @@ pub(crate) fn history_content(content: &Value) -> Option<Value> {
                 }
             }
             Some("image") => history.push(json!({"type":"image","status":"history"})),
-            _ => history.push(json!({"type":"unknown","status":"unsupported"})),
+            _ => {
+                if let Some(description) = descriptive_part(part) {
+                    history.push(
+                        json!({"type":"text", "text":description, "original_type":part["type"]}),
+                    );
+                } else {
+                    history.push(json!({"type":"unknown","status":"unsupported"}));
+                }
+            }
         }
     }
-    if !history.iter().any(|part| part["type"] == "text")
+    if !history
+        .iter()
+        .any(|part| part["type"] == "text" && part["original_type"].is_null())
         && let Some(fallback) = text(&content["text"])
     {
         history.insert(0, json!({"type":"text", "text":fallback}));
@@ -192,6 +236,7 @@ impl TurnMedia {
         images_enabled: bool,
         resume: Option<&[ImageSource]>,
     ) -> Result<Option<Self>, sqlx::Error> {
+        let timezone = runtime.timezone();
         let mut references = BTreeMap::new();
         for source in batch {
             if source.event.kind == "message"
@@ -314,11 +359,11 @@ impl TurnMedia {
         for (seq, event) in events {
             let Some(parts) = parsed.get(&seq) else {
                 output.push(InputPart::Text(
-                    crate::model::event_for_prompt(event).to_string(),
+                    crate::model::event_for_prompt(event, &timezone).to_string(),
                 ));
                 continue;
             };
-            let mut label = crate::model::event_for_prompt(event);
+            let mut label = crate::model::event_for_prompt(event, &timezone);
             label
                 .as_object_mut()
                 .expect("event is an object")
@@ -429,12 +474,13 @@ impl OpenImages {
         mut metadata: Value,
         exchanges: &mut [crate::model::ToolExchange],
     ) -> Result<TurnMedia, sqlx::Error> {
+        let timezone = runtime.timezone();
         let through = batch.last().map_or(0, |event| event.seq);
         metadata["unread_events"] = json!(
             batch
                 .iter()
                 .map(|item| {
-                    let mut value = crate::model::event_for_prompt(&item.event);
+                    let mut value = crate::model::event_for_prompt(&item.event, &timezone);
                     add_image_ids(&mut value["content"], &item.event.content, item.seq);
                     value
                 })
@@ -447,7 +493,7 @@ impl OpenImages {
                 && let Some(source) = inbox.referenced_media(scope, target, item.seq).await?
                 && !inbox.image_source_invalidated(source.seq).await?
             {
-                let mut value = crate::model::event_for_prompt(&source.event);
+                let mut value = crate::model::event_for_prompt(&source.event, &timezone);
                 add_image_ids(&mut value["content"], &source.event.content, source.seq);
                 quoted.push(value);
             }

@@ -36,6 +36,10 @@ pub struct ConversationOptions {
     pub relates_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_title: Option<String>,
     #[serde(skip)]
     pub received_ms: Option<i64>,
 }

@@ -6,6 +6,7 @@ impl Inbox {
     pub(crate) async fn recent_context(
         &self,
         current: &PendingEvent,
+        timezone: &str,
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "WITH scoped_events AS (
@@ -17,7 +18,7 @@ impl Inbox {
                  SELECT position, 0 AS outgoing, 0 AS step_no, 0 AS ordinal, payload FROM scoped_events
                  WHERE turn_id NOT IN (SELECT event_seq FROM contact_claims)
                  UNION ALL
-                 SELECT s.position, 1, a.step_no, a.ordinal, json_set(a.payload, '$.completed_ms', a.completed_ms, '$.status', a.status)
+                 SELECT s.position, 1, a.step_no, a.ordinal, json_set(a.payload, '$.completed_ms', a.completed_ms, '$.status', a.status, '$.sent', json(a.result_data))
                  FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s
                  JOIN actions a ON a.event_seq = s.turn_id
                  WHERE a.status IN ('succeeded','pending','in_flight','rejected','unknown') AND json_extract(a.payload, '$.tool') IS NULL
@@ -60,7 +61,7 @@ impl Inbox {
                     _ => "participant",
                 },
                 content: if outgoing == 1 {
-                    serde_json::json!({"text": content["text"], "delivery_status":content["status"], "message_time":crate::model::time_value((content["status"] == "succeeded").then(|| content["completed_ms"].as_i64()).flatten(), "receipt")})
+                    serde_json::json!({"text": content["text"], "delivery_status":content["status"], "delivered": content["sent"], "message_time":crate::model::time_value((content["status"] == "succeeded").then(|| content["completed_ms"].as_i64()).flatten(), "receipt", timezone)})
                 } else {
                     content
                 },
@@ -89,6 +90,16 @@ impl Inbox {
         &self,
         scope: &crate::catalog::Scope,
         filters: &HistoryQuery,
+    ) -> Result<Value, sqlx::Error> {
+        self.search_history_in_timezone(scope, filters, "system")
+            .await
+    }
+
+    pub async fn search_history_in_timezone(
+        &self,
+        scope: &crate::catalog::Scope,
+        filters: &HistoryQuery,
+        timezone: &str,
     ) -> Result<Value, sqlx::Error> {
         let (before_seq, before_action) = match &filters.before {
             Some(cursor) => cursor
@@ -129,7 +140,7 @@ impl Inbox {
                  )
                UNION ALL
                SELECT e.seq, a.action_id, COALESCE(a.completed_ms, e.received_ms),
-                   json_object('actor','assistant','confirmed',a.completed_ms IS NOT NULL,'content',json_object('text',a.payload ->> '$.text'))
+                   json_object('actor','assistant','confirmed',a.completed_ms IS NOT NULL,'sent',json(a.result_data),'content',json_object('text',a.payload ->> '$.text'))
                FROM actions a JOIN scoped e ON e.seq = a.event_seq
                WHERE a.status = 'succeeded' AND a.payload ->> '$.tool' IS NULL
              )
@@ -174,12 +185,18 @@ impl Inbox {
                     .enumerate()
                 {
                     match part["type"].as_str() {
-                        Some("text") => text_parts
-                            .extend(part["text"].as_str().filter(|t| !t.trim().is_empty())),
+                        Some("text") => text_parts.extend(
+                            part["text"]
+                                .as_str()
+                                .filter(|t| !t.trim().is_empty())
+                                .map(std::borrow::Cow::Borrowed),
+                        ),
                         Some("image") => images.push(
                             serde_json::json!({"id": format!("img_{seq}_{index}"), "type":"image"}),
                         ),
-                        _ => {}
+                        _ => text_parts.extend(
+                            crate::media::descriptive_part(part).map(std::borrow::Cow::Owned),
+                        ),
                     }
                 }
             }
@@ -194,10 +211,12 @@ impl Inbox {
             let entry = serde_json::json!({
                 "actor": &actor[..actor.floor_char_boundary(actor.len().min(256))],
                 "time_ms": received_ms,
-                "message_time": if action == 0 { crate::model::message_time(payload["sent_at_ms"].as_i64(), Some(received_ms)) } else { crate::model::time_value((payload["confirmed"] == 1).then_some(received_ms), "receipt") },
+                "delivered": payload["sent"],
+                "actor_name":payload["actor_name"],
+                "message_time": if action == 0 { crate::model::message_time(payload["sent_at_ms"].as_i64(), Some(received_ms), timezone) } else { crate::model::time_value((payload["confirmed"] == 1).then_some(received_ms), "receipt", timezone) },
                 "time_source": if action == 0 { "received" } else if payload["confirmed"] == 1 {"confirmed"} else { "turn_trigger" },
                 "id": if action == 0 { format!("event_{seq}") } else { format!("action_{action}") },
-                "external_event_id": (event_id.len() <= 256 && action == 0).then_some(event_id),
+                "external_event_id": if action == 0 && event_id.len() <= 256 { Some(event_id) } else { payload["sent"]["message_id"].as_str() },
                 "text": &text[..text_end], "text_truncated": text.len() > text_end,
                 "attachments": images
             });
@@ -211,5 +230,50 @@ impl Inbox {
             entries.push(entry);
         }
         Ok(serde_json::json!({"entries":entries,"next_before":cursor.filter(|_| more)}))
+    }
+}
+
+impl Inbox {
+    pub async fn actor_display_name(
+        &self,
+        scope: &crate::catalog::Scope,
+        actor: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT e.payload ->> '$.actor_name' FROM events e
+            WHERE e.client_id=?1 AND e.account=?2 AND json_extract(e.payload,'$.conversation')=?3
+              AND e.payload ->> '$.actor'=?4 AND e.payload ->> '$.kind'='message'
+              AND json_type(e.payload,'$.actor_name')='text'
+              AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq)
+            ORDER BY e.seq DESC LIMIT 1",
+        )
+        .bind(&scope.client_id)
+        .bind(&scope.account)
+        .bind(&scope.conversation)
+        .bind(actor)
+        .fetch_optional(&self.0)
+        .await
+    }
+
+    pub async fn can_quote(
+        &self,
+        scope: &crate::catalog::Scope,
+        id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (
+            SELECT 1 FROM events e WHERE e.client_id=?1 AND e.account=?2
+                AND json_extract(e.payload,'$.conversation')=?3 AND e.external_id=?4
+                AND e.payload ->> '$.kind'='message'
+                AND NOT EXISTS (SELECT 1 FROM events r WHERE r.client_id=e.client_id AND r.account=e.account
+                    AND json_extract(r.payload,'$.conversation')=?3 AND r.seq > e.seq
+                    AND r.payload ->> '$.kind'='message.retract' AND r.payload ->> '$.relates_to'=?4)
+            UNION ALL
+            SELECT 1 FROM actions a WHERE a.status='succeeded' AND a.payload ->> '$.tool' IS NULL
+                AND a.payload ->> '$.client_id'=?1 AND a.payload ->> '$.account'=?2
+                AND a.payload ->> '$.conversation'=?3 AND a.result_data ->> '$.message_id'=?4
+                AND NOT EXISTS (SELECT 1 FROM events r WHERE r.client_id=?1 AND r.account=?2
+                    AND json_extract(r.payload,'$.conversation')=?3
+                    AND r.payload ->> '$.kind'='message.retract' AND r.payload ->> '$.relates_to'=?4)
+        )").bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(id).fetch_one(&self.0).await
     }
 }

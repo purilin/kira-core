@@ -86,3 +86,17 @@ Core 按平台、目标账号、目标会话、类别和查询词筛选已授权
 入站消息可附带 `sent_at_ms`，取平台原消息的 UTC Unix 毫秒。旧适配器可以省略。
 Core 保留自己的收件时间并向模型标注时间来源。发送时间过于超前或缺失时，模型使用
 Core 收件时间。离线补发允许携带原消息时间，排队和防重仍使用 Core 收件顺序。
+
+### 引用、提及与展示名
+
+握手可以同时声明 `"message_send":{"parts":true,"reply":true}`。以 hello_ack 回显为准。
+支持后，`message.send` 在 `arguments.text` 之外可以带有序的 `parts` 和同会话的
+`reply_to`。目前支持 `{"type":"text","text":"你好"}` 与
+`{"type":"mention","actor":"u1","name":"小雨"}`，显示名可省略。适配器应按有序结构
+发送，只有文本的动作按纯文本发送。支持引用的适配器可在成功回执里通过
+`data.message_id` 返回与入站 `external_event_id` 同一规则编码的 ID。
+
+入站可带 `actor_name`、`conversation_title`。事件被拒绝且 ID 可解析时，错误帧会附
+`external_event_id`。语音段可携带 `transcript:{"source":"adapter_asr","text":"…"}`，
+也支持 `source:"platform"`。模型会看到带来源的转写；没有转写时会看到语音占位。
+参考客户端的可选 `send_structured` 回调接收完整的 arguments。

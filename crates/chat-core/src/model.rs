@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 use std::future::Future;
 
 pub trait ModelDriver {
+    fn timezone(&self) -> &str {
+        "system"
+    }
+
     fn opens_images_on_demand(&self) -> bool {
         false
     }
@@ -80,7 +84,7 @@ impl ModelRequest<'_> {
             .context
             .unread
             .iter()
-            .map(event_for_prompt)
+            .map(|event| event_for_prompt(event, self.context.timezone))
             .collect::<Vec<_>>();
         let mut metadata = context_metadata(self.context, self.platforms, self.activity);
         metadata["unread_events"] = json!(unread);
@@ -108,7 +112,10 @@ pub(crate) fn context_metadata(
                 if let Some(event) = entry["content"].as_object_mut() {
                     let received = event.remove("received_ms").and_then(|v| v.as_i64());
                     let sent = event.remove("sent_at_ms").and_then(|v| v.as_i64());
-                    event.insert("message_time".into(), message_time(sent, received));
+                    event.insert(
+                        "message_time".into(),
+                        message_time(sent, received, context.timezone),
+                    );
                     event.remove("source_seq");
                 }
             }
@@ -124,7 +131,7 @@ pub(crate) fn context_metadata(
     })
 }
 
-pub(crate) fn event_for_prompt(event: &Event) -> Value {
+pub(crate) fn event_for_prompt(event: &Event, timezone: &str) -> Value {
     const MAX_CONTENT_BYTES: usize = 2048;
     const EXCERPT_BYTES: usize = 1400;
 
@@ -135,6 +142,7 @@ pub(crate) fn event_for_prompt(event: &Event) -> Value {
     data["message_time"] = message_time(
         event.conversation_options.sent_at_ms,
         event.conversation_options.received_ms,
+        timezone,
     );
     let structured = history_content(&event.content);
     let content = structured.as_ref().unwrap_or(&event.content);
@@ -150,33 +158,36 @@ pub(crate) fn event_for_prompt(event: &Event) -> Value {
     data
 }
 
-pub fn current_time(timezone: &str) -> Value {
-    let zone = if timezone == "system" {
+fn resolve_timezone(timezone: &str) -> jiff::tz::TimeZone {
+    if timezone == "system" {
         jiff::tz::TimeZone::system()
     } else {
         jiff::tz::TimeZone::get(timezone).unwrap_or(jiff::tz::TimeZone::UTC)
-    };
-    json!({"local": jiff::Timestamp::now().to_zoned(zone).to_string()})
+    }
 }
 
-pub(crate) fn time_value(ms: Option<i64>, source: &str) -> Value {
+pub fn current_time(timezone: &str) -> Value {
+    json!({"local": jiff::Timestamp::now().to_zoned(resolve_timezone(timezone)).to_string()})
+}
+
+pub(crate) fn time_value(ms: Option<i64>, source: &str, timezone: &str) -> Value {
     let date = ms
         .filter(|&ms| ms > 0)
         .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
     match date {
         Some(date) => {
-            json!({"local": date.to_zoned(jiff::tz::TimeZone::system()).to_string(), "source":source})
+            json!({"local": date.to_zoned(resolve_timezone(timezone)).to_string(), "source":source})
         }
         None => json!({"source":"unknown"}),
     }
 }
 
-pub(crate) fn message_time(sent: Option<i64>, received: Option<i64>) -> Value {
+pub(crate) fn message_time(sent: Option<i64>, received: Option<i64>, timezone: &str) -> Value {
     let reference = received.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
     if let Some(sent) = sent.filter(|&sent| sent > 0 && sent <= reference.saturating_add(300_000)) {
-        time_value(Some(sent), "platform")
+        time_value(Some(sent), "platform", timezone)
     } else {
-        time_value(received, "core_received")
+        time_value(received, "core_received", timezone)
     }
 }
 
@@ -188,19 +199,43 @@ mod time_tests {
     fn message_time_preserves_offline_source_and_ignores_future_clock() {
         let received = 1_800_000_000_000;
         assert_eq!(
-            message_time(Some(received - 86_400_000), Some(received))["source"],
+            message_time(Some(received - 86_400_000), Some(received), "Asia/Shanghai")["source"],
             "platform"
         );
         assert_eq!(
-            message_time(Some(received + 300_001), Some(received))["source"],
+            message_time(Some(received + 300_001), Some(received), "Asia/Shanghai")["source"],
             "core_received"
         );
-        assert_eq!(message_time(None, None)["source"], "unknown");
+        assert_eq!(message_time(None, None, "UTC")["source"], "unknown");
         assert!(
             current_time("Asia/Shanghai")["local"]
                 .as_str()
                 .unwrap()
                 .ends_with("[Asia/Shanghai]")
         );
+    }
+    #[test]
+    fn transcript_and_mention_are_projected_as_text_in_the_configured_timezone() {
+        let event: Event = serde_json::from_value(json!({
+            "account":"bot","conversation":"room","actor":"u2","external_event_id":"audio",
+            "kind":"message","sent_at_ms":1767285000000_i64,
+            "content":{"parts":[
+                {"type":"mention","actor":"u1","name":"小雨"},
+                {"type":"audio","media_ref":"opaque","transcript":{"source":"adapter_asr","text":"好的"}}
+            ]}
+        })).unwrap();
+        let prompt = event_for_prompt(&event, "Asia/Shanghai");
+        assert!(
+            prompt["message_time"]["local"]
+                .as_str()
+                .unwrap()
+                .contains("+08:00[Asia/Shanghai]")
+        );
+        assert_eq!(prompt["content"]["parts"][0]["text"], "[@小雨, actor=u1]");
+        assert_eq!(
+            prompt["content"]["parts"][1]["text"],
+            "[语音转写 adapter_asr] 好的"
+        );
+        assert!(!prompt.to_string().contains("opaque"));
     }
 }

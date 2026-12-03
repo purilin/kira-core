@@ -26,7 +26,7 @@ pub async fn run_contact(
         conversation: trigger.event.conversation.clone(),
     };
     let history = inbox
-        .search_history(&scope, &HistoryQuery::default())
+        .search_history_in_timezone(&scope, &HistoryQuery::default(), driver.timezone())
         .await
         .map_err(|error| error.to_string())?;
     let entries = history["entries"].as_array().cloned().unwrap_or_default();
@@ -61,7 +61,9 @@ fn contact_send(step: &ModelStep) -> Option<(&str, String)> {
         .as_deref()
         .filter(|id| !id.trim().is_empty() && id.len() <= 256)?;
     match builtin_effect(call) {
-        Effect::Send(text) => Some((id, text)),
+        Effect::Send(message) if message.parts.is_empty() && message.reply_to.is_none() => {
+            Some((id, message.text))
+        }
         _ => None,
     }
 }

@@ -1,0 +1,6 @@
+{"type":"hello","version":1,"accounts":["bot"],"tools":["message.send"],"message_send":{"parts":true,"reply":true}}
+{"type":"hello_ack","version":1,"client_id":"client-a","message_send":{"parts":true,"reply":true}}
+{"type":"event","account":"bot","conversation":"room","conversation_kind":"group","actor":"u1","actor_name":"小雨","external_event_id":"m42","kind":"message","hint":"interactive","delivery":"conversational","content":{"text":"@Kira 看这个","parts":[{"type":"mention","actor":"bot","name":"Kira"},{"type":"text","text":"看这个"},{"type":"image","media_ref":"pic-1","mime":"image/png"}]}}
+{"type":"receipt","external_event_id":"m42","seq":42}
+{"type":"action","action_id":73,"account":"bot","conversation":"room","tool":"message.send","arguments":{"text":"@小雨 这是陶杯吗？","reply_to":"m42","parts":[{"type":"mention","actor":"u1","name":"小雨"},{"type":"text","text":" 这是陶杯吗？"}]}}
+{"type":"result","action_id":73,"ok":true,"data":{"message_id":"m43"}}

@@ -21,6 +21,7 @@ pub struct RigDriver {
     model: DynModel<Completion>,
     persona: String,
     timezone: String,
+    max_output_tokens: u64,
     supports_images: bool,
     image_read_mode: ImageReadMode,
 }
@@ -31,6 +32,7 @@ impl RigDriver {
             model,
             persona: DEFAULT_PERSONA.into(),
             timezone: "system".into(),
+            max_output_tokens: 1024,
             supports_images: false,
             image_read_mode: ImageReadMode::default(),
         }
@@ -76,6 +78,7 @@ impl RigDriver {
             model.wire = model.wire.with_facts(ModelFacts::new(spec));
         }
         let mut driver = Self::new(model.erase());
+        driver.max_output_tokens = settings.max_output_tokens;
         driver.supports_images = supports_images;
         driver.image_read_mode = settings.image_read_mode;
         Ok(driver)
@@ -83,6 +86,9 @@ impl RigDriver {
 }
 
 impl ModelDriver for RigDriver {
+    fn timezone(&self) -> &str {
+        &self.timezone
+    }
     fn opens_images_on_demand(&self) -> bool {
         self.supports_images && self.image_read_mode == ImageReadMode::OnDemand
     }
@@ -114,8 +120,11 @@ impl ModelDriver for RigDriver {
     }
 
     async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
-        let completion =
-            request::completion(request, &format!("{HOST_PROMPT}\n\n{}", self.persona))?;
+        let completion = request::completion(
+            request,
+            &format!("{HOST_PROMPT}\n\n{}", self.persona),
+            self.max_output_tokens,
+        )?;
         self.invoke(completion).await
     }
 
@@ -154,6 +163,7 @@ impl RigDriver {
             Some(status) => format!("Rig provider request failed (HTTP {})", status.as_u16()),
             None => "Rig provider request failed".to_owned(),
         })?;
+        tracing::debug!(event = "model.finished", reason = ?response.finish_reason());
         Ok(ModelStep {
             text: response.text(),
             incomplete: response

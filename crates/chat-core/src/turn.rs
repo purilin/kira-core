@@ -29,7 +29,7 @@ pub(crate) struct ToolDecision<'a> {
 }
 
 pub(crate) enum Effect {
-    Send(String),
+    Send(OutgoingMessage),
     External(Box<(CatalogTool, Value)>),
     Found(Value),
     Watch(Watch),
@@ -80,6 +80,61 @@ pub struct Watch {
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutgoingMessage {
+    #[serde(default)]
+    pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parts: Vec<MessagePart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply_to: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessagePart {
+    Text { text: String },
+    Mention { actor: String },
+}
+
+impl OutgoingMessage {
+    fn from_call(args: &Value) -> Option<Self> {
+        if args.to_string().len() > 24 * 1024 {
+            return None;
+        }
+        let mut message: Self = serde_json::from_value(args.clone()).ok()?;
+        if message.parts.len() > 32
+            || message
+                .reply_to
+                .as_ref()
+                .is_some_and(|id| !valid_reference(id))
+        {
+            return None;
+        }
+        if !message.parts.is_empty() {
+            if !message.text.is_empty() {
+                return None;
+            }
+            for part in &message.parts {
+                match part {
+                    MessagePart::Text { text } => message.text.push_str(text),
+                    MessagePart::Mention { actor } if valid_reference(actor) => {
+                        message.text.push('@');
+                        message.text.push_str(actor);
+                    }
+                    MessagePart::Mention { .. } => return None,
+                }
+            }
+        }
+        (!message.text.trim().is_empty() && message.text.len() <= 16384).then_some(message)
+    }
+}
+
+fn valid_reference(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Action {
     pub action_id: i64,
     pub client_id: String,
@@ -87,6 +142,10 @@ pub struct Action {
     pub conversation: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub parts: Vec<MessagePart>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
     #[serde(default)]
     pub tool: Option<String>,
     #[serde(default)]
@@ -312,8 +371,9 @@ where
                 0,
             )
         };
+    let timezone = catalog_for.timezone();
     let mut recent = inbox
-        .recent_context(&pending)
+        .recent_context(&pending, &timezone)
         .await
         .map_err(|e| e.to_string())?;
     let unread: Vec<_> = batch.iter().map(|entry| entry.event.clone()).collect();
@@ -357,7 +417,6 @@ where
             content: json!({"thought":text, "usage":"Something you previously wanted to bring up. Only mention it if it fits what the person is saying now."}),
         });
     }
-    let timezone = catalog_for.timezone();
     let context = TurnContext {
         trigger: &pending.event,
         unread: &unread,
@@ -788,15 +847,9 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
         return Effect::Skip("invalid_arguments");
     };
     match call.name.as_str() {
-        "message_send" => args
-            .as_object()
-            .filter(|args| args.len() == 1)
-            .and_then(|args| args.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.trim().is_empty() && text.len() <= 16384)
-            .map_or(Effect::Skip("invalid_arguments"), |text| {
-                Effect::Send(text.to_owned())
-            }),
+        "message_send" => {
+            OutgoingMessage::from_call(args).map_or(Effect::Skip("invalid_arguments"), Effect::Send)
+        }
         "image_open" => args
             .as_object()
             .filter(|args| args.len() == 1)
