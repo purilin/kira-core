@@ -50,8 +50,9 @@ async fn step(
     last_proactive: &mut Instant,
     last_social_check: &mut Instant,
 ) -> Result<TurnOutcome, String> {
-    let driver =
-        RigDriver::from_settings(&config.model)?.with_persona(&config.persona.system_prompt);
+    let driver = RigDriver::from_settings(&config.model)?
+        .with_persona(&config.persona.system_prompt)
+        .with_timezone(&config.social_contact.timezone);
     let interval = Duration::from_secs(config.attention.background_check_interval_secs);
     let proactive_due = last_proactive.elapsed() >= interval;
     if proactive_due {
@@ -75,7 +76,19 @@ async fn step(
         return Ok(outcome);
     }
     *last_social_check = Instant::now();
-    for route in &config.social_contact.routes {
+    let mut routes = config.social_contact.routes.clone();
+    if config.social_contact.uses_relationships() {
+        let automatic = inbox
+            .relationship_routes()
+            .await
+            .map_err(|e| e.to_string())?;
+        routes.extend(
+            automatic
+                .into_iter()
+                .filter(|route| config.social_contact.person(&route.scope).is_none()),
+        );
+    }
+    for route in routes {
         if !tools.contact_available(&route.person, &route.scope).await {
             continue;
         }

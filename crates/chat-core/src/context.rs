@@ -15,4 +15,5 @@ pub struct TurnContext<'a> {
     pub trigger: &'a Event,
     pub unread: &'a [Event],
     pub history: &'a [HistoryItem],
+    pub timezone: &'a str,
 }

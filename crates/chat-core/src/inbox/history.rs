@@ -9,7 +9,7 @@ impl Inbox {
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "WITH scoped_events AS (
-                SELECT te.rowid AS position, te.turn_id, json_set(e.payload, '$.source_seq', e.seq) AS payload
+                SELECT te.rowid AS position, te.turn_id, json_set(e.payload, '$.source_seq', e.seq, '$.received_ms', e.received_ms) AS payload
                 FROM events e JOIN turn_events te ON te.event_seq = e.seq
                 WHERE e.client_id = ?1 AND e.account = ?2 AND json_extract(e.payload, '$.conversation') = ?3
                   AND te.turn_id != ?4
@@ -17,10 +17,10 @@ impl Inbox {
                  SELECT position, 0 AS outgoing, 0 AS step_no, 0 AS ordinal, payload FROM scoped_events
                  WHERE turn_id NOT IN (SELECT event_seq FROM contact_claims)
                  UNION ALL
-                 SELECT s.position, 1, a.step_no, a.ordinal, a.payload
+                 SELECT s.position, 1, a.step_no, a.ordinal, json_set(a.payload, '$.completed_ms', a.completed_ms, '$.status', a.status)
                  FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s
                  JOIN actions a ON a.event_seq = s.turn_id
-                 WHERE a.status = 'succeeded' AND json_extract(a.payload, '$.tool') IS NULL
+                 WHERE a.status IN ('succeeded','pending','in_flight','rejected','unknown') AND json_extract(a.payload, '$.tool') IS NULL
                  UNION ALL
                  SELECT s.position, 2, a.step_no, a.ordinal,
                      json_object('capability',json_extract(a.payload, '$.tool'),'status',a.status,
@@ -60,7 +60,7 @@ impl Inbox {
                     _ => "participant",
                 },
                 content: if outgoing == 1 {
-                    content.get("text").cloned().unwrap_or(content)
+                    serde_json::json!({"text": content["text"], "delivery_status":content["status"], "message_time":crate::model::time_value((content["status"] == "succeeded").then(|| content["completed_ms"].as_i64()).flatten(), "receipt")})
                 } else {
                     content
                 },
@@ -194,6 +194,7 @@ impl Inbox {
             let entry = serde_json::json!({
                 "actor": &actor[..actor.floor_char_boundary(actor.len().min(256))],
                 "time_ms": received_ms,
+                "message_time": if action == 0 { crate::model::message_time(payload["sent_at_ms"].as_i64(), Some(received_ms)) } else { crate::model::time_value((payload["confirmed"] == 1).then_some(received_ms), "receipt") },
                 "time_source": if action == 0 { "received" } else if payload["confirmed"] == 1 {"confirmed"} else { "turn_trigger" },
                 "id": if action == 0 { format!("event_{seq}") } else { format!("action_{action}") },
                 "external_event_id": (event_id.len() <= 256 && action == 0).then_some(event_id),

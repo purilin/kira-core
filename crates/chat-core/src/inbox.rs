@@ -45,7 +45,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 8 {
+        if version > 9 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -113,6 +113,14 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
         }
+        if version < 9 {
+            sqlx::raw_sql(include_str!("../migrations/0009_relationships.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 9")
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(Self(pool))
     }
@@ -148,18 +156,12 @@ impl Inbox {
     }
 
     pub async fn pending(&self, limit: u32) -> Result<Vec<PendingEvent>, sqlx::Error> {
-        let rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT e.seq, e.client_id, e.payload FROM pending_events p JOIN events e ON p.seq = e.seq              ORDER BY e.seq LIMIT ?",
+        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT e.seq, e.client_id, e.payload, e.received_ms FROM pending_events p JOIN events e ON p.seq = e.seq              ORDER BY e.seq LIMIT ?",
         ).bind(limit).fetch_all(&self.0).await?;
         rows.into_iter()
-            .map(|(seq, client_id, payload)| {
-                let event =
-                    serde_json::from_str(&payload).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-                Ok(PendingEvent {
-                    seq,
-                    client_id,
-                    event,
-                })
+            .map(|(seq, client, payload, received)| {
+                Self::decode_pending(seq, client, &payload, received)
             })
             .collect()
     }
@@ -176,8 +178,11 @@ impl Inbox {
         seq: i64,
         client_id: String,
         payload: &str,
+        received_ms: i64,
     ) -> Result<PendingEvent, sqlx::Error> {
-        let event = serde_json::from_str(payload).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        let mut event: Event =
+            serde_json::from_str(payload).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        event.conversation_options.received_ms = (received_ms > 0).then_some(received_ms);
         Ok(PendingEvent {
             seq,
             client_id,

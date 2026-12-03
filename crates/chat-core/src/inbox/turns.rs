@@ -87,6 +87,9 @@ impl Inbox {
                     )
                     .await?;
                 }
+                (Effect::Relationship { reason, invited }, Some(person)) => {
+                    Self::save_relationship(&mut txn, person, seq, reason, *invited).await?;
+                }
                 (Effect::Preference(pref), Some(person)) => {
                     Self::set_contact_preference(&mut txn, person, pref, now_ms).await?;
                 }
@@ -200,17 +203,22 @@ impl Inbox {
         let Some((id, next_step, attempts, proactive)) = row else {
             return Ok(None);
         };
-        let rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT e.seq, e.client_id, e.payload FROM turn_events te JOIN events e ON e.seq = te.event_seq
+        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT e.seq, e.client_id, e.payload, e.received_ms FROM turn_events te JOIN events e ON e.seq = te.event_seq
              WHERE te.turn_id = ? ORDER BY e.seq",
         ).bind(id).fetch_all(&self.0).await?;
         let mut trigger = None;
         let mut batch = Vec::new();
-        for (seq, client_id, payload) in rows {
+        for (seq, client_id, payload, received) in rows {
             if seq == id {
-                trigger = Some(Self::decode_pending(seq, client_id.clone(), &payload)?);
+                trigger = Some(Self::decode_pending(
+                    seq,
+                    client_id.clone(),
+                    &payload,
+                    received,
+                )?);
             }
-            batch.push(Self::decode_pending(seq, client_id, &payload)?);
+            batch.push(Self::decode_pending(seq, client_id, &payload, received)?);
         }
         let trigger = trigger.ok_or(sqlx::Error::RowNotFound)?;
         let mut exchanges = Vec::new();

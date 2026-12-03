@@ -107,6 +107,7 @@ async fn model_input_preserves_event_order_and_bounds_only_oversized_content() {
             trigger: &unread[1],
             unread: &unread,
             history: &history,
+            timezone: "UTC",
         })
         .await
         .unwrap();
@@ -235,6 +236,7 @@ async fn sends_ordered_native_images_before_replayed_tool_results() {
                 trigger: &trigger,
                 unread: std::slice::from_ref(&trigger),
                 history: &[],
+                timezone: "UTC",
             },
             media_input: Some(&[
                 InputPart::Image {

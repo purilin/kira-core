@@ -1,5 +1,6 @@
 # chatd 用户配置。运行 chatd config path 查看配置、数据库和日志路径。
 config_version = 1
+# timezone = "Asia/Shanghai" # 可选，默认使用系统时区
 
 [model]
 # 兼容 OpenAI Chat Completions 的供应商。密钥从 OPENAI_API_KEY 读取。
@@ -45,11 +46,13 @@ max_batch_wait_ms = 6000
 legacy_message_delivery = "as_hint"
 
 [social_contact]
-# 主动闲聊仅对显式添加的私聊开放。需为 [budget] 设置正数的后台额度。
+# 新安装从实际私聊中建立关系。设置正数的后台额度可启用主动问候。
+# 带旧 routes 的配置默认沿用原名单。设为 true 可启用关系模式。
+# relationship_mode = true
 timezone = "system" # 也可填 "Asia/Shanghai"
 quiet_start_hour = 22
 quiet_end_hour = 9
-# 每个熟人指定一个首选私聊。client_id 见 WS hello_ack，另两项取自该私聊的入站事件。
+# 以下为旧版手工路由的兼容写法。
 # [[social_contact.routes]]
 # person = "me"
 # client_id = "..."

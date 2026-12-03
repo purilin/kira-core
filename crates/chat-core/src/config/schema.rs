@@ -8,6 +8,7 @@ pub const TEMPLATE: &str = include_str!("../../../../config/default.toml");
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub config_version: u32,
+    pub timezone: Option<String>,
     pub model: Model,
     pub persona: Persona,
     pub budget: Budget,
@@ -25,6 +26,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             config_version: 1,
+            timezone: None,
             model: Model::default(),
             persona: Persona::default(),
             budget: Budget::default(),
@@ -215,7 +217,7 @@ impl Default for Turn {
 
 impl Config {
     pub fn parse(source: &str) -> Result<Self, String> {
-        let config: Self = toml::from_str(source).map_err(|error| {
+        let mut config: Self = toml::from_str(source).map_err(|error| {
             let line = error.span().map_or(1, |span| {
                 1 + source.as_bytes()[..span.start.min(source.len())]
                     .iter()
@@ -281,6 +283,9 @@ impl Config {
             || config.turn.max_visible_tools == 0
         {
             return Err("turn: model and tool limits must be positive".into());
+        }
+        if let Some(zone) = &config.timezone {
+            config.social_contact.timezone.clone_from(zone);
         }
         config.social_contact.validate()?;
         Ok(config)

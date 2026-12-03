@@ -201,7 +201,7 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     if discover && (limit != 1 || selection.is_empty()) {
         tools.push(OfferedTool {
             name: "tools_find".into(),
-            description: "Find authorized platform and plugin tools by platform, account, conversation, category and search term. The selected tools can be called on the next step.".into(),
+            description: "Find authorized tools, including public web search when enabled, by platform, account, conversation, category and search term. The selected tools can be called on the next step.".into(),
             schema: json!({"type":"object","properties":{"platform":{"type":"string"},
                 "category":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}),
         });
@@ -230,7 +230,7 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     tools
 }
 
-pub(crate) fn contact_tools() -> [OfferedTool; 2] {
+pub(crate) fn contact_tools() -> [OfferedTool; 3] {
     use serde_json::json;
     [
         OfferedTool {
@@ -248,6 +248,11 @@ pub(crate) fn contact_tools() -> [OfferedTool; 2] {
                 "thought":{"type":"string","minLength":1,"maxLength":256},
                 "expires_in_hours":{"type":"integer","minimum":1,"maximum":168}
             },"required":["thought","expires_in_hours"],"additionalProperties":false}),
-        }
+        },
+        OfferedTool {
+            name: "contact_relationship".into(),
+            description: "Mark the person in this private chat as familiar and suitable for occasional contact, only when sustained friendly exchanges or an explicit invitation support it. Set invited only if they explicitly welcomed proactive contact. Save a short grounded reason.".into(),
+            schema: json!({"type":"object","properties":{"reason":{"type":"string","minLength":1,"maxLength":240},"invited":{"type":"boolean"}},"required":["reason","invited"],"additionalProperties":false}),
+        },
     ]
 }

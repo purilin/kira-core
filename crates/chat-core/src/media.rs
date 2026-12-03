@@ -318,7 +318,7 @@ impl TurnMedia {
                 ));
                 continue;
             };
-            let mut label = json!(event);
+            let mut label = crate::model::event_for_prompt(event);
             label
                 .as_object_mut()
                 .expect("event is an object")

@@ -142,6 +142,10 @@ impl Inbox {
              SELECT m.seq FROM last_message m
              LEFT JOIN contact_preferences pref ON pref.person_key = ?4
              WHERE m.payload ->> '$.conversation_kind' = 'direct'
+               AND (?4 NOT LIKE 'relationship:%' OR EXISTS (
+                   SELECT 1 FROM eligible_contact_relationships rel WHERE rel.person_key = ?4
+                     AND rel.client_id = ?1 AND rel.account = ?2 AND rel.conversation = ?3
+                     AND rel.actor = m.payload ->> '$.actor'))
                AND NOT EXISTS (SELECT 1 FROM room r WHERE r.seq >= m.seq AND
                    COALESCE(r.payload ->> '$.conversation_kind', 'direct') != 'direct')
                AND COALESCE(pref.muted, 0) = 0 AND COALESCE(pref.snooze_until_ms, 0) <= ?5
@@ -198,11 +202,70 @@ impl Inbox {
         if let Some((id, _)) = &thought {
             Self::consume_contact_thought(&mut txn, *id).await?;
         }
-        let trigger = Self::decode_pending(seq, scope.client_id.clone(), &payload)?;
+        let trigger = Self::decode_pending(seq, scope.client_id.clone(), &payload, now_ms)?;
         txn.commit().await?;
         Ok(Some(ContactClaim {
             trigger,
             thought: thought.map(|(_, text)| text),
         }))
+    }
+}
+
+impl Inbox {
+    pub(crate) async fn save_relationship(
+        conn: &mut SqliteConnection,
+        person: &str,
+        source: i64,
+        reason: &str,
+        invited: bool,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO contact_relationships (person_key,evidence_seq,reason,invited)
+            SELECT ?,seq,?,? FROM events WHERE seq = ? AND payload ->> '$.kind' = 'message'
+            AND payload ->> '$.conversation_kind' = 'direct'
+            ON CONFLICT(person_key) DO UPDATE SET evidence_seq=excluded.evidence_seq, reason=excluded.reason, invited=excluded.invited
+            WHERE excluded.evidence_seq >= contact_relationships.evidence_seq")
+            .bind(person).bind(reason).bind(invited).bind(source).execute(conn).await?;
+        Ok(())
+    }
+
+    pub async fn relationship_routes(
+        &self,
+    ) -> Result<Vec<crate::config::ContactRoute>, sqlx::Error> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT r.person_key,r.client_id,r.account,r.conversation
+             FROM eligible_contact_relationships r
+             LEFT JOIN contact_preferences p USING(person_key)
+             WHERE COALESCE(p.muted,0) = 0
+                AND COALESCE(p.snooze_until_ms,0) <= CAST(unixepoch('subsec') * 1000 AS INTEGER)
+             ORDER BY (SELECT max(c.claimed_ms) FROM contact_claims c WHERE c.person_key = r.person_key),
+               r.evidence_seq DESC")
+             .fetch_all(&self.0).await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(person, client_id, account, conversation)| crate::config::ContactRoute {
+                    person,
+                    scope: Scope {
+                        client_id,
+                        account,
+                        conversation,
+                    },
+                },
+            )
+            .collect())
+    }
+
+    pub async fn relationship_available(
+        &self,
+        person: &str,
+        scope: &Scope,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM eligible_contact_relationships r
+            WHERE r.person_key=?1 AND r.client_id=?2 AND r.account=?3 AND r.conversation=?4
+              AND r.actor = (SELECT e.payload ->> '$.actor' FROM events e
+                 WHERE e.client_id=?2 AND e.account=?3 AND json_extract(e.payload,'$.conversation')=?4
+                   AND e.payload ->> '$.kind'='message' ORDER BY e.seq DESC LIMIT 1))")
+            .bind(person).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
+            .fetch_one(&self.0).await
     }
 }

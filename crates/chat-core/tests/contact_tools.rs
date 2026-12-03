@@ -51,6 +51,10 @@ impl ModelDriver for Script {
         let calls = if id == "first" {
             vec![
                 (
+                    "contact_relationship",
+                    json!({"reason":"Explicitly asked me to check in","invited":true}),
+                ),
+                (
                     "contact_remember",
                     json!({"thought":"Ask how the pottery went","expires_in_hours":24}),
                 ),
@@ -124,4 +128,21 @@ async fn same_chat_writes_and_recalls_once_within_ordinary_calls() {
     assert!(!muted);
     assert!(snooze > jiff::Timestamp::now().as_millisecond());
     assert_eq!(multiplier, 2);
+    assert!(
+        inbox.relationship_routes().await.unwrap().is_empty(),
+        "snoozed"
+    );
+    sqlx::query("UPDATE contact_preferences SET snooze_until_ms = 0")
+        .execute(&db)
+        .await
+        .unwrap();
+    let routes = inbox.relationship_routes().await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].scope.conversation, "original");
+    assert!(
+        inbox
+            .relationship_available("a", &routes[0].scope)
+            .await
+            .unwrap()
+    );
 }

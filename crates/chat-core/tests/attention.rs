@@ -404,3 +404,68 @@ async fn conversational_batch_reads_three_events_and_suppresses_retracted_reply(
         .unwrap();
     assert_eq!(status, "superseded");
 }
+
+#[tokio::test]
+async fn ordinary_followup_arriving_during_generation_keeps_queued_reply() {
+    use chat_core::{
+        config::{Attention, Turn},
+        inbox::Event,
+        turn::{ActionStatus, ModelDriver, ModelStep, RequestedCall, TurnOutcome, run_configured},
+    };
+    use serde_json::json;
+    struct Script {
+        inbox: Inbox,
+        next: Event,
+    }
+    impl ModelDriver for Script {
+        async fn step(&self, event: &Event) -> Result<ModelStep, String> {
+            if event.external_event_id == "first" {
+                self.inbox.publish("ws", &self.next).await.unwrap();
+            }
+            Ok(ModelStep {
+                calls: vec![RequestedCall {
+                    id: Some("send".into()),
+                    name: "message_send".into(),
+                    arguments: Some(json!({"text":event.external_event_id})),
+                }],
+                ..Default::default()
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("state")).await.unwrap();
+    let first: Event = serde_json::from_value(json!({
+        "account":"bot","conversation":"dm","actor":"person","external_event_id":"first",
+        "kind":"message","conversation_kind":"direct","delivery":"conversational","content":{"text":"first"}
+    })).unwrap();
+    let mut next = first.clone();
+    next.external_event_id = "next".into();
+    inbox.publish("ws", &first).await.unwrap();
+    let driver = Script {
+        inbox: inbox.clone(),
+        next,
+    };
+    let attention = Attention {
+        direct_quiet_ms: 0,
+        ..Default::default()
+    };
+    let outcome = run_configured(
+        &inbox,
+        &driver,
+        &Budget::default(),
+        (&Turn::default(), &attention),
+        "day",
+        false,
+        |action| async move {
+            assert_eq!(action.text, "first");
+            ActionStatus::Succeeded
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::ActionRecorded);
+    assert_eq!(
+        inbox.pending(5).await.unwrap()[0].event.external_event_id,
+        "next"
+    );
+}

@@ -17,13 +17,15 @@ def event_key(conversation: str, native_event_id: str) -> str:
 
 
 def chat_message(account, conversation, native_id, actor, parts, *, direct=False,
-                 mentioned=False, reply_to=None):
+                 mentioned=False, reply_to=None, sent_at_ms=None):
     event = dict(type="event", account=account, conversation=conversation,
                  external_event_id=event_key(conversation, native_id), actor=actor,
                  kind="message", delivery="conversational",
                  conversation_kind="direct" if direct else "group",
                  hint="interactive" if direct or mentioned else "background",
                  content={"parts": parts})
+    if sent_at_ms is not None:
+        event["sent_at_ms"] = sent_at_ms
     if reply_to is not None:
         event["relates_to"] = event_key(conversation, reply_to)
     return event

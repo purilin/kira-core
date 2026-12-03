@@ -106,6 +106,9 @@ pub(crate) fn context_metadata(
                     entry["content"]["content"] = content;
                 }
                 if let Some(event) = entry["content"].as_object_mut() {
+                    let received = event.remove("received_ms").and_then(|v| v.as_i64());
+                    let sent = event.remove("sent_at_ms").and_then(|v| v.as_i64());
+                    event.insert("message_time".into(), message_time(sent, received));
                     event.remove("source_seq");
                 }
             }
@@ -114,6 +117,7 @@ pub(crate) fn context_metadata(
         .collect();
     json!({
         "history": history,
+        "current_time": current_time(context.timezone),
         "trigger_event_id": context.trigger.external_event_id,
         "platforms": platforms,
         "platform_activity": activity,
@@ -125,6 +129,13 @@ pub(crate) fn event_for_prompt(event: &Event) -> Value {
     const EXCERPT_BYTES: usize = 1400;
 
     let mut data = json!(event);
+    data.as_object_mut()
+        .expect("event object")
+        .remove("sent_at_ms");
+    data["message_time"] = message_time(
+        event.conversation_options.sent_at_ms,
+        event.conversation_options.received_ms,
+    );
     let structured = history_content(&event.content);
     let content = structured.as_ref().unwrap_or(&event.content);
     if content.to_string().len() > MAX_CONTENT_BYTES {
@@ -137,4 +148,59 @@ pub(crate) fn event_for_prompt(event: &Event) -> Value {
         data["content"] = structured;
     }
     data
+}
+
+pub fn current_time(timezone: &str) -> Value {
+    let zone = if timezone == "system" {
+        jiff::tz::TimeZone::system()
+    } else {
+        jiff::tz::TimeZone::get(timezone).unwrap_or(jiff::tz::TimeZone::UTC)
+    };
+    json!({"local": jiff::Timestamp::now().to_zoned(zone).to_string()})
+}
+
+pub(crate) fn time_value(ms: Option<i64>, source: &str) -> Value {
+    let date = ms
+        .filter(|&ms| ms > 0)
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
+    match date {
+        Some(date) => {
+            json!({"local": date.to_zoned(jiff::tz::TimeZone::system()).to_string(), "source":source})
+        }
+        None => json!({"source":"unknown"}),
+    }
+}
+
+pub(crate) fn message_time(sent: Option<i64>, received: Option<i64>) -> Value {
+    let reference = received.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
+    if let Some(sent) = sent.filter(|&sent| sent > 0 && sent <= reference.saturating_add(300_000)) {
+        time_value(Some(sent), "platform")
+    } else {
+        time_value(received, "core_received")
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    #[test]
+    fn message_time_preserves_offline_source_and_ignores_future_clock() {
+        let received = 1_800_000_000_000;
+        assert_eq!(
+            message_time(Some(received - 86_400_000), Some(received))["source"],
+            "platform"
+        );
+        assert_eq!(
+            message_time(Some(received + 300_001), Some(received))["source"],
+            "core_received"
+        );
+        assert_eq!(message_time(None, None)["source"], "unknown");
+        assert!(
+            current_time("Asia/Shanghai")["local"]
+                .as_str()
+                .unwrap()
+                .ends_with("[Asia/Shanghai]")
+        );
+    }
 }

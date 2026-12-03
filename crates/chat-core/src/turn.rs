@@ -35,6 +35,7 @@ pub(crate) enum Effect {
     Watch(Watch),
     Remember { thought: String, hours: u32 },
     Preference(ContactPreference),
+    Relationship { reason: String, invited: bool },
     Skip(&'static str),
 }
 
@@ -43,7 +44,10 @@ impl Effect {
         match self {
             Self::Send(_) | Self::External(_) => "pending",
             Self::Found(_) => "succeeded",
-            Self::Watch(_) | Self::Remember { .. } | Self::Preference(_) => "succeeded",
+            Self::Watch(_)
+            | Self::Remember { .. }
+            | Self::Preference(_)
+            | Self::Relationship { .. } => "succeeded",
             Self::Skip(reason) => reason,
         }
     }
@@ -142,6 +146,12 @@ impl ActionStatus {
 
 pub trait CatalogProvider {
     fn contact_person(&self, _scope: &Scope) -> Option<String> {
+        None
+    }
+    fn timezone(&self) -> String {
+        "system".into()
+    }
+    fn relationship_person(&self, _scope: &Scope, _actor: &str) -> Option<String> {
         None
     }
     fn contact_available(
@@ -277,7 +287,15 @@ where
             };
             let decision = DefaultAttention::decide(
                 Candidate {
-                    hint: pending.event.hint,
+                    hint: if pending.event.kind == "message"
+                        && pending.event.conversation_options.conversation_kind
+                            == Some(crate::event::ConversationKind::Direct)
+                        && pending.event.hint == crate::event::Hint::Background
+                    {
+                        crate::event::Hint::Interactive
+                    } else {
+                        pending.event.hint
+                    },
                     watched,
                     focused,
                 },
@@ -319,7 +337,9 @@ where
             )
         });
     let contact_person = if direct_chat {
-        catalog_for.contact_person(&origin)
+        catalog_for
+            .contact_person(&origin)
+            .or_else(|| catalog_for.relationship_person(&origin, &pending.event.actor))
     } else {
         None
     };
@@ -337,10 +357,12 @@ where
             content: json!({"thought":text, "usage":"Something you previously wanted to bring up. Only mention it if it fits what the person is saying now."}),
         });
     }
+    let timezone = catalog_for.timezone();
     let context = TurnContext {
         trigger: &pending.event,
         unread: &unread,
         history: &recent,
+        timezone: &timezone,
     };
     let catalog = catalog_for.for_scope(&origin).await?;
     let mut selection = resume_selection(&catalog, &exchanges);
@@ -369,6 +391,12 @@ where
             .await
             .map_err(|e| e.to_string())?
         {
+            tracing::info!(
+                event = "turn.budget_exhausted",
+                turn_id = pending.seq,
+                step_no,
+                proactive
+            );
             if step_no == 0 {
                 return Ok(TurnOutcome::BudgetExhausted);
             }
@@ -578,6 +606,11 @@ where
             requested_count = step.calls.len(),
             accepted_count,
             has_actions,
+            text_without_send = !step.text.is_empty()
+                && !decisions
+                    .iter()
+                    .any(|d| matches!(d.effect, Effect::Send(_))),
+            needs_tool_result = needs_result,
             incomplete = step.incomplete
         );
         let continue_turn = needs_result
@@ -587,6 +620,16 @@ where
             && ids
                 .iter()
                 .all(|(id, count)| id.is_some_and(|id| !id.is_empty()) && *count == 1);
+        if needs_result && !continue_turn {
+            tracing::info!(
+                event = "turn.tool_continuation_stopped",
+                turn_id = pending.seq,
+                step_no,
+                remaining_tools = remaining,
+                attempts,
+                incomplete = step.incomplete
+            );
+        }
         inbox
             .finish_turn(
                 &pending,
@@ -776,6 +819,24 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
                     Effect::Remember {
                         thought: text.to_owned(),
                         hours: hours as u32,
+                    }
+                }
+                _ => Effect::Skip("invalid_arguments"),
+            }
+        }
+        "contact_relationship" => {
+            match (
+                args["reason"].as_str().map(str::trim),
+                args["invited"].as_bool(),
+            ) {
+                (Some(reason), Some(invited))
+                    if !reason.is_empty()
+                        && reason.chars().count() <= 240
+                        && args.as_object().is_some_and(|obj| obj.len() == 2) =>
+                {
+                    Effect::Relationship {
+                        reason: reason.to_owned(),
+                        invited,
                     }
                 }
                 _ => Effect::Skip("invalid_arguments"),

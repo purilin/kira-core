@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 #[serde(default, deny_unknown_fields)]
 pub struct SocialContact {
     pub timezone: String,
+    pub relationship_mode: Option<bool>,
     pub quiet_start_hour: u8,
     pub quiet_end_hour: u8,
     pub routes: Vec<ContactRoute>,
@@ -17,6 +18,7 @@ impl Default for SocialContact {
     fn default() -> Self {
         Self {
             timezone: "system".into(),
+            relationship_mode: None,
             quiet_start_hour: 22,
             quiet_end_hour: 9,
             routes: Vec::new(),
@@ -38,6 +40,10 @@ impl SocialContact {
         } else {
             TimeZone::get(&self.timezone)
         }
+    }
+
+    pub fn uses_relationships(&self) -> bool {
+        self.relationship_mode.unwrap_or(self.routes.is_empty())
     }
 
     pub fn person(&self, scope: &Scope) -> Option<&str> {

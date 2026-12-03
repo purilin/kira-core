@@ -8,12 +8,15 @@ impl Inbox {
         options: &Attention,
     ) -> Result<Option<(PendingEvent, Vec<PendingEvent>, bool, bool)>, sqlx::Error> {
         let mut txn = self.0.begin().await?;
-        let row: Option<(i64, String, String, bool, bool, bool)> = sqlx::query_as(
+        let row: Option<(i64, String, String, i64, bool, bool, bool)> = sqlx::query_as(
             "WITH messages AS (
                 SELECT e.*, json_extract(payload, '$.conversation') AS room,
-                    json_extract(payload, '$.hint') AS hint,
+                    CASE WHEN json_extract(payload, '$.kind') = 'message'
+                         AND json_extract(payload, '$.conversation_kind') = 'direct'
+                         AND COALESCE(json_extract(payload, '$.hint'), 'background') = 'background' THEN 'interactive'
+                         ELSE json_extract(payload, '$.hint') END AS hint,
                     COALESCE(json_extract(payload, '$.delivery'),
-                        CASE WHEN ?1 AND json_extract(payload, '$.kind') = 'message'
+                        CASE WHEN json_extract(payload, '$.kind') = 'message' AND (?1 OR (json_extract(payload, '$.conversation_kind') = 'direct' AND COALESCE(json_extract(payload, '$.hint'), 'background') = 'background'))
                             THEN 'conversational' ELSE 'immediate' END) = 'conversational' AS batchable
                 FROM pending_events p JOIN events e ON p.seq = e.seq
              ), candidates AS (
@@ -34,7 +37,7 @@ impl Inbox {
                   PARTITION BY client_id, account, room, batchable
                   ORDER BY seq DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
              )
-             SELECT seq, client_id, payload, focused, watched, batchable FROM candidates
+             SELECT seq, client_id, payload, received_ms, focused, watched, batchable FROM candidates
              WHERE (?2 OR focused OR watched OR hint IN ('wake', 'interactive'))
                AND (NOT batchable OR batch_size >= 32 OR received_ms = 0
                     OR min(last_ms + quiet_time, received_ms + ?5)
@@ -46,30 +49,33 @@ impl Inbox {
         .bind(options.legacy_message_delivery == LegacyDelivery::Conversational)
         .bind(proactive_due).bind(options.direct_quiet_ms).bind(options.group_quiet_ms)
         .bind(options.max_batch_wait_ms).fetch_optional(&mut *txn).await?;
-        let Some((seq, client_id, payload, focused, watched, batchable)) = row else {
+        let Some((seq, client_id, payload, received_ms, focused, watched, batchable)) = row else {
             return Ok(None);
         };
-        let trigger = Self::decode_pending(seq, client_id, &payload)?;
+        let trigger = Self::decode_pending(seq, client_id, &payload, received_ms)?;
         let mut batch = if batchable {
-            let rows: Vec<(i64, String, String)> = sqlx::query_as(
-                "SELECT e.seq, e.client_id, e.payload FROM pending_events p JOIN events e ON p.seq = e.seq
+            let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+                "SELECT e.seq, e.client_id, e.payload, e.received_ms FROM pending_events p JOIN events e ON p.seq = e.seq
                  WHERE e.client_id = ?1 AND e.account = ?2 AND json_extract(e.payload, '$.conversation') = ?3
                    AND (e.seq = ?4 OR json_extract(e.payload, '$.hint') = 'background'
                      OR COALESCE(json_extract(e.payload, '$.delivery'),
-                         CASE WHEN ?5 AND json_extract(e.payload, '$.kind')='message'
+                         CASE WHEN json_extract(e.payload, '$.kind')='message' AND (?5 OR (json_extract(e.payload, '$.conversation_kind')='direct' AND COALESCE(json_extract(e.payload, '$.hint'), 'background')='background'))
                               THEN 'conversational' ELSE 'immediate' END) = 'conversational')
                  ORDER BY e.seq != ?4, abs(e.seq - ?4), e.seq LIMIT 32",
             ).bind(&trigger.client_id).bind(&trigger.event.account).bind(&trigger.event.conversation)
                 .bind(seq).bind(options.legacy_message_delivery == LegacyDelivery::Conversational)
                 .fetch_all(&mut *txn).await?;
             rows.into_iter()
-                .map(|(seq, client, payload)| Self::decode_pending(seq, client, &payload))
+                .map(|(seq, client, payload, received)| {
+                    Self::decode_pending(seq, client, &payload, received)
+                })
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             vec![Self::decode_pending(
                 seq,
                 trigger.client_id.clone(),
                 &payload,
+                received_ms,
             )?]
         };
         batch.sort_unstable_by_key(|entry| entry.seq);

@@ -8,8 +8,8 @@ impl Inbox {
         target: &str,
         before: i64,
     ) -> Result<Option<PendingEvent>, sqlx::Error> {
-        let row: Option<(i64, String)> = sqlx::query_as(
-            "SELECT seq, payload FROM events
+        let row: Option<(i64, String, i64)> = sqlx::query_as(
+            "SELECT seq, payload, received_ms FROM events
              WHERE client_id = ? AND account = ? AND external_id = ? AND seq < ?
                AND json_extract(payload, '$.conversation') = ?
                AND EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
@@ -22,8 +22,10 @@ impl Inbox {
         .bind(&scope.conversation)
         .fetch_optional(&self.0)
         .await?;
-        row.map(|(seq, payload)| Self::decode_pending(seq, scope.client_id.clone(), &payload))
-            .transpose()
+        row.map(|(seq, payload, received)| {
+            Self::decode_pending(seq, scope.client_id.clone(), &payload, received)
+        })
+        .transpose()
     }
 
     pub(crate) async fn image_source_invalidated(&self, seq: i64) -> Result<bool, sqlx::Error> {
@@ -93,8 +95,8 @@ impl Inbox {
         seq: i64,
         through: i64,
     ) -> Result<Option<PendingEvent>, sqlx::Error> {
-        let payload: Option<String> = sqlx::query_scalar(
-            "SELECT payload FROM events WHERE seq = ?1 AND seq <= ?2
+        let payload: Option<(String, i64)> = sqlx::query_as(
+            "SELECT payload, received_ms FROM events WHERE seq = ?1 AND seq <= ?2
               AND client_id = ?3 AND account = ?4 AND payload ->> '$.conversation' = ?5
               AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources WHERE seq = ?1)",
         )
@@ -106,7 +108,9 @@ impl Inbox {
         .fetch_optional(&self.0)
         .await?;
         payload
-            .map(|payload| Self::decode_pending(seq, scope.client_id.clone(), &payload))
+            .map(|(payload, received)| {
+                Self::decode_pending(seq, scope.client_id.clone(), &payload, received)
+            })
             .transpose()
     }
 }

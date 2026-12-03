@@ -4,6 +4,7 @@ mod paths;
 mod platforms;
 mod plugins;
 mod tool_runtime;
+mod web_search;
 mod worker;
 mod workspace;
 
@@ -32,7 +33,23 @@ fn initialize(path: &Path) -> AppResult<()> {
         .create_new(true)
         .open(path)
     {
-        Ok(mut file) => file.write_all(TEMPLATE.as_bytes())?,
+        Ok(mut file) => {
+            let sections = ["model", "persona", "budget"];
+            let defaults = TEMPLATE
+                .split("\n[")
+                .skip(1)
+                .filter(|section| {
+                    sections
+                        .iter()
+                        .any(|name| section.starts_with(&format!("{name}]")))
+                })
+                .collect::<Vec<_>>();
+            writeln!(file, "config_version = 1\n# timezone = \"Asia/Shanghai\"")?;
+            for section in defaults {
+                writeln!(file, "\n[{section}")?;
+            }
+        }
+
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => (),
         Err(error) => return Err(error.into()),
     }
@@ -78,6 +95,20 @@ async fn run() -> AppResult<()> {
             println!("{}", paths.config.display());
         }
         ["config", "example"] => print!("{TEMPLATE}"),
+        ["config", "show"] => {
+            let source = read(&paths.config)?;
+            let config = parse(&paths.config, &source)?;
+            paths.apply_config(&config);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&effective(
+                    &paths,
+                    &config,
+                    &source,
+                    web_search::WebSearch::from_env().is_some()
+                ))?
+            );
+        }
         ["config", "check"] => {
             parse(&paths.config, &read(&paths.config)?)?;
             println!("configuration is valid");
@@ -134,7 +165,7 @@ async fn run() -> AppResult<()> {
         }
         [] | ["serve"] => serve(paths).await?,
         ["--help"] | ["-h"] => println!(
-            "usage: chatd [--config PATH] [serve | config path | config init | config example | config check | clients issue LABEL | clients revoke LABEL | clients grant|ungrant FROM ACCOUNT ROOM TO ACCOUNT ROOM TOOL]"
+            "usage: chatd [--config PATH] [serve | config path | config init | config example | config show | config check | clients issue LABEL | clients revoke LABEL | clients grant|ungrant FROM ACCOUNT ROOM TO ACCOUNT ROOM TOOL]"
         ),
         _ => return Err("unknown command; use chatd --help".into()),
     }
@@ -189,7 +220,9 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         workspace,
         settings.clone(),
     );
+    tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools.search_enabled()));
     let router = gateway::router(inbox.clone(), platforms, plugins);
+    let tools_search_enabled = tools.search_enabled();
     let worker = worker::run(inbox, tools, settings);
     tokio::pin!(worker);
     let server = async move {
@@ -228,6 +261,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
                 logging.update_level(&candidate.logging.level)?;
                 config = candidate;
                 let _ = updates.send(config.clone());
+                tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools_search_enabled));
                 tracing::info!(
                     event = "config.reloaded",
                     config_path = %paths.config.display(),
@@ -240,6 +274,23 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
             }
         }
     }
+}
+
+fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serde_json::Value {
+    serde_json::json!({
+        "config_path": paths.config, "config_version": config.config_version,
+        "revision": &digest(source)[..12],
+        "database": paths.database, "logs": paths.logs, "workspace": paths.workspace,
+        "model": config.model.name, "provider": config.model.provider,
+        "image_input": config.model.images_enabled(), "image_mode": format!("{:?}", config.model.image_read_mode),
+        "custom_persona": config.persona.system_prompt != chat_core::config::DEFAULT_PERSONA,
+        "total_calls":config.budget.total_cloud_calls_per_day,
+        "proactive_calls":config.budget.proactive_cloud_calls_per_day,
+        "pace_replies":config.attention.pace_replies,
+        "relationship_mode":config.social_contact.uses_relationships(),
+        "timezone":config.social_contact.timezone,
+        "web_search":search,
+    })
 }
 
 fn requires_restart(old: &Config, new: &Config) -> bool {
