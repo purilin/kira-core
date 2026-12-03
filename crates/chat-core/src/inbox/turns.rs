@@ -127,7 +127,9 @@ impl Inbox {
                     .await?;
                 }
                 (Effect::Relationship { reason, invited }, Some(person)) => {
-                    Self::save_relationship(&mut txn, person, seq, reason, *invited).await?;
+                    if !Self::save_relationship(&mut txn, person, seq, reason, *invited).await? {
+                        status = "relationship_not_saved";
+                    }
                 }
                 (Effect::Preference(pref), Some(person)) => {
                     Self::set_contact_preference(&mut txn, person, pref, now_ms).await?;

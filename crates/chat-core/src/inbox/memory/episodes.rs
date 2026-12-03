@@ -112,15 +112,8 @@ impl Inbox {
                     };
                     let identity = json!([origin, claim.actor]).to_string();
                     let key = format!("relationship:{:x}", Sha256::digest(identity));
-                    // Existing eligibility rules still require repeated interaction.
-                    sqlx::query(
-                        "INSERT INTO contact_relationships(person_key,evidence_seq,reason,invited)
-                        VALUES (?,?,'repeated conversation',0) ON CONFLICT DO NOTHING",
-                    )
-                    .bind(key)
-                    .bind(last)
-                    .execute(&mut *conn)
-                    .await?;
+                    Inbox::save_relationship(conn, &key, last, "repeated conversation", false)
+                        .await?;
                 }
                 if let Some(edge) = &item.relationship {
                     let peer = edge.peer.trim();

@@ -218,14 +218,15 @@ impl Inbox {
         source: i64,
         reason: &str,
         invited: bool,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("INSERT INTO contact_relationships (person_key,evidence_seq,reason,invited)
-            SELECT ?,seq,?,? FROM events WHERE seq = ? AND payload ->> '$.kind' = 'message'
-            AND payload ->> '$.conversation_kind' = 'direct'
+    ) -> Result<bool, sqlx::Error> {
+        let changed = sqlx::query("INSERT INTO contact_relationships(person_key,evidence_seq,reason,invited)
+            SELECT ?1,seq,?3,?4 FROM contact_nomination_evidence WHERE seq=?2 AND (?4 OR repeated)
             ON CONFLICT(person_key) DO UPDATE SET evidence_seq=excluded.evidence_seq, reason=excluded.reason, invited=excluded.invited
-            WHERE excluded.evidence_seq >= contact_relationships.evidence_seq")
-            .bind(person).bind(reason).bind(invited).bind(source).execute(conn).await?;
-        Ok(())
+            WHERE excluded.evidence_seq>=contact_relationships.evidence_seq
+              AND (excluded.invited OR NOT contact_relationships.invited OR NOT EXISTS (
+                  SELECT 1 FROM contact_nomination_evidence n WHERE n.seq=contact_relationships.evidence_seq))")
+            .bind(person).bind(source).bind(reason).bind(invited).execute(conn).await?;
+        Ok(changed.rows_affected() > 0)
     }
 
     pub async fn relationship_routes(
