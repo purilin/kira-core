@@ -9,7 +9,7 @@
 1. 适配器经 `/v1/connect` 提交事件。网关检查当前连接和账号，应用插件的注意力提示。SQLite 提交事件后才返回 `receipt`。相同客户端、账号、外部事件 ID 的重投沿用第一次的回执。[接入协议](adapter-protocol.md) · [事件类型](../crates/chat-core/src/event.rs) · [入箱](../crates/chat-core/src/inbox.rs)
 2. 工作者在本地选取到期的未读批次，考虑唤醒、关注、焦点和静默窗口。回合可以直接等待。每次真正调用模型前，Core 先在 SQLite 中占用当天额度。[批次查询](../crates/chat-core/src/inbox/batches.rs) · [注意力决策](../crates/chat-core/src/attention.rs) · [回合调度](../crates/chat-core/src/turn.rs)
 3. Core 提供触发事件、按顺序排列的未读事件、会话历史和本步可见工具。启用图片输入时，Core 在额度预留后通过适配器按需取图。Rig 将正文和图片与工具定义、先前的工具调用和结果编码为供应商请求。[模型接口](../crates/chat-core/src/model.rs) · [多模态接入](multimodal-protocol.md) · [Rig 编码](../crates/rig-driver/src/request.rs)
-4. 普通模型文本留在回合内。模型可保持沉默、设置关注或请求多个工具。Core 按返回顺序记录每次调用，每个待派发动作获得独立的 `action_id`。模型步骤、待发动作和后续步骤的恢复信息在同一事务提交。[回合写入与恢复](../crates/chat-core/src/inbox/turns.rs)
+4. 模型可保持沉默、设置关注或请求多个工具。私聊明确求答时，看图或工具续轮结束后若只返回完整正文，Core 会把正文作为一条普通发送动作入队。Core 按返回顺序记录每次调用，每个待派发动作获得独立的 `action_id`。模型步骤、待发动作和后续步骤的恢复信息在同一事务提交。[回合写入与恢复](../crates/chat-core/src/inbox/turns.rs)
 5. 工具运行时在宿主内执行本地插件，或将动作交给对应的在线平台。平台操作在发送前再次检查会话和权限，平台按 `action_id` 回执。重启时已派发但未确认的动作标记为 `unknown`，以免重复发送。[工具运行时](../apps/chatd/src/tool_runtime.rs) · [在线平台](../apps/chatd/src/platforms.rs) · [动作记录](../crates/chat-core/src/inbox/outbox.rs)
 
 ## 改功能从哪里入手

@@ -69,6 +69,22 @@ impl Chatd {
                     "choices":[{"index":0,"finish_reason":if should_open {"tool_calls"} else {"stop"},"message":message}]}),
                 );
             }
+            if messages.contains("history-plain") && !messages.contains("role\":\"tool") {
+                return Json(json!({
+                    "id":"search-history","object":"chat.completion","created":1,"model":"mock-model",
+                    "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
+                        "tool_calls":[{"id":"history","type":"function","function":{"name":"history_search",
+                            "arguments":"{}"}}]}}]
+                }));
+            }
+            if messages.contains("follow-up-plain") || messages.contains("history-plain") {
+                return Json(json!({
+                    "id":"plain-answer","object":"chat.completion","created":1,"model":"mock-model",
+                    "choices":[{"index":0,"finish_reason":"stop","message":{
+                        "role":"assistant","content":"The photo is red."
+                    }}]
+                }));
+            }
             Json(json!({
                 "id":"first-completion","object":"chat.completion","created":1,"model":"mock-model",
                 "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
@@ -566,4 +582,65 @@ async fn attachment_fixture_reaches_model_as_text_without_a_media_request() {
     assert!(text.contains("[附件摘录 adapter · agenda.txt] 讨论投票结果"));
     assert!(!text.contains("opaque-audio"));
     assert!(!text.contains("opaque-file"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_private_image_question_delivers_plain_final_answer() {
+    let (mut host, _) = Chatd::start_with_mode(true, true, "on_demand").await;
+    host.publish(message(
+        "photo-without-reply",
+        "room",
+        "wake",
+        vec![image_part("original")],
+    ));
+    host.requests.recv().await.unwrap();
+    let mut question = message(
+        "follow-up-plain",
+        "room",
+        "wake",
+        vec![json!({"type":"text","text":"what is in the earlier photo?"})],
+    );
+    question["conversation_kind"] = json!("direct");
+    host.publish(question);
+    let fetch = host.media_requests(1);
+    assert_eq!(fetch[0]["external_event_id"], "photo-without-reply");
+    host.requests.recv().await.unwrap();
+    send_image(&mut host.socket, &fetch[0], RED_PNG);
+    let next = tokio::time::timeout(Duration::from_secs(4), host.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(image_urls(user_parts(&next)), [RED_DATA_URL]);
+    let sent = read_json(&mut host.socket);
+    assert_eq!(sent["tool"], "message.send");
+    assert_eq!(sent["conversation"], "room");
+    assert_eq!(sent["arguments"]["text"], "The photo is red.");
+    send_json(
+        &mut host.socket,
+        json!({"type":"result","action_id":sent["action_id"],"ok":true}),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_private_history_question_delivers_plain_final_answer() {
+    let (mut host, _) = Chatd::start(false, false).await;
+    let mut question = message(
+        "history-plain",
+        "room",
+        "wake",
+        vec![json!({"type":"text","text":"Please search our history?"})],
+    );
+    question["conversation_kind"] = json!("direct");
+    host.publish(question);
+    let sent = read_json(&mut host.socket);
+    assert_eq!(sent["tool"], "message.send");
+    assert_eq!(sent["arguments"]["text"], "The photo is red.");
+    send_json(
+        &mut host.socket,
+        json!({"type":"result","action_id":sent["action_id"],"ok":true}),
+    );
+    let first = host.requests.try_recv().unwrap();
+    assert!(first["tools"].to_string().contains("history_search"));
+    let second = host.requests.try_recv().unwrap();
+    assert!(second["messages"].to_string().contains("succeeded"));
 }
