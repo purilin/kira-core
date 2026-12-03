@@ -30,6 +30,8 @@ impl Inbox {
             continue_turn,
             provider_failed,
             image_sources,
+            contact_person,
+            presented_thought,
         } = commit;
         let seq = pending.seq;
         let last = batch.last().map_or(seq, |event| event.seq);
@@ -69,7 +71,27 @@ impl Inbox {
             .bind(seq).bind(source.seq).bind(source.part_index).bind(source.used)
             .execute(&mut *txn).await?;
         }
+        if let Some(thought) = presented_thought {
+            Self::consume_contact_thought(&mut txn, thought).await?;
+        }
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         for (ordinal, decision) in decisions.iter().enumerate() {
+            match (&decision.effect, contact_person) {
+                (Effect::Remember { thought, hours }, Some(person)) => {
+                    Self::save_contact_thought(
+                        &mut txn,
+                        person,
+                        seq,
+                        thought,
+                        now_ms + i64::from(*hours) * 3_600_000,
+                    )
+                    .await?;
+                }
+                (Effect::Preference(pref), Some(person)) => {
+                    Self::set_contact_preference(&mut txn, person, pref, now_ms).await?;
+                }
+                _ => {}
+            }
             let data = match &decision.effect {
                 Effect::Found(results) => Some(results.to_string()),
                 _ => None,

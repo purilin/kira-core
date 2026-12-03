@@ -229,3 +229,25 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     tools.truncate(limit);
     tools
 }
+
+pub(crate) fn contact_tools() -> [OfferedTool; 2] {
+    use serde_json::json;
+    [
+        OfferedTool {
+            name: "contact_preference".into(),
+            description: "Apply this person's explicit feedback about unsolicited contact. Use mute for stop, resume for an explicit restart, snooze with hours for a pause, or less_often/more_often for frequency. Can accompany a reply in the same step.".into(),
+            schema: json!({"type":"object","properties":{
+                "action":{"type":"string","enum":["mute","resume","snooze","less_often","more_often"]},
+                "hours":{"type":"integer","minimum":1,"maximum":8760}
+            },"required":["action"],"additionalProperties":false}),
+        },
+        OfferedTool {
+            name: "contact_remember".into(),
+            description: "Save a single private, short-lived thought grounded in this conversation that may be worth bringing up naturally later. Omit when nothing specific comes to mind. Pick how many hours it will stay relevant. Can accompany a reply in the same step.".into(),
+            schema: json!({"type":"object","properties":{
+                "thought":{"type":"string","minLength":1,"maxLength":256},
+                "expires_in_hours":{"type":"integer","minimum":1,"maximum":168}
+            },"required":["thought","expires_in_hours"],"additionalProperties":false}),
+        }
+    ]
+}

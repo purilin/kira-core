@@ -20,6 +20,7 @@ pub(crate) struct ToolRuntime {
     plugins: Arc<PluginRegistry>,
     workspace: Option<Arc<Workspace>>,
     image_cache: std::sync::Mutex<crate::platforms::image_cache::ImageCache>,
+    settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
     upload_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -29,11 +30,13 @@ impl ToolRuntime {
         platforms: PlatformSessions,
         plugins: Arc<PluginRegistry>,
         workspace: Option<Arc<Workspace>>,
+        settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
     ) -> Self {
         Self {
             inbox,
             platforms,
             plugins,
+            settings,
             workspace,
             image_cache: Default::default(),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -155,6 +158,29 @@ impl ToolRuntime {
 }
 
 impl CatalogProvider for ToolRuntime {
+    fn contact_person(&self, scope: &Scope) -> Option<String> {
+        self.settings
+            .borrow()
+            .social_contact
+            .person(scope)
+            .map(str::to_owned)
+    }
+
+    async fn contact_available(&self, person: &str, scope: &Scope) -> bool {
+        {
+            let config = self.settings.borrow();
+            let now_ms =
+                (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+            if config.budget.proactive_cloud_calls_per_day == 0
+                || config.social_contact.person(scope) != Some(person)
+                || !config.social_contact.allows_time(now_ms)
+            {
+                return false;
+            }
+        }
+        self.platforms.can_send_message(scope).await
+    }
+
     async fn fetch_image(&self, request: &ImageRequest) -> Result<Vec<u8>, ImageStatus> {
         self.platforms.fetch_image(request).await
     }
@@ -334,7 +360,13 @@ mod tests {
             .unwrap();
         let config = Config::parse("[plugins.text]\nenabled = true").unwrap();
         let plugins = Arc::new(crate::plugins::registry(&config).unwrap());
-        let runtime = ToolRuntime::new(inbox, PlatformSessions::default(), plugins, None);
+        let runtime = ToolRuntime::new(
+            inbox,
+            PlatformSessions::default(),
+            plugins,
+            None,
+            tokio::sync::watch::channel(config).1,
+        );
         let origin = Scope {
             client_id: "adapter".into(),
             account: "a".into(),

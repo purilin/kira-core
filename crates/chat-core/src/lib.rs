@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod catalog;
 pub mod config;
+pub mod contact_turn;
 pub mod context;
 pub mod event;
 pub mod inbox;

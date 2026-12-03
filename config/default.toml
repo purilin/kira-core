@@ -44,6 +44,18 @@ max_batch_wait_ms = 6000
 # 如果旧客户端将普通聊天都标为 wake，可改为 "conversational"。
 legacy_message_delivery = "as_hint"
 
+[social_contact]
+# 主动闲聊仅对显式添加的私聊开放。需为 [budget] 设置正数的后台额度。
+timezone = "system" # 也可填 "Asia/Shanghai"
+quiet_start_hour = 22
+quiet_end_hour = 9
+# 每个熟人指定一个首选私聊。client_id 见 WS hello_ack，另两项取自该私聊的入站事件。
+# [[social_contact.routes]]
+# person = "me"
+# client_id = "..."
+# account = "..."
+# conversation = "..."
+
 [turn]
 # 每轮上限，下一轮生效。
 max_model_calls = 4

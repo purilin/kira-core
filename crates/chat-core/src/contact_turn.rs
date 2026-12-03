@@ -1,0 +1,67 @@
+//! One decision for a durably claimed, budgeted social contact opportunity.
+
+use crate::{
+    catalog::Scope,
+    inbox::{ContactClaim, HistoryQuery, Inbox},
+    model::{ModelDriver, ModelStep},
+    turn::{Effect, TurnOutcome, builtin_effect},
+};
+use serde_json::Value;
+
+/// Bounded, chronological entries from the contact's single conversation.
+pub struct ContactRequest {
+    pub history: Vec<Value>,
+    pub thought: Option<String>,
+}
+
+pub async fn run_contact(
+    inbox: &Inbox,
+    driver: &impl ModelDriver,
+    claim: ContactClaim,
+) -> Result<TurnOutcome, String> {
+    let trigger = &claim.trigger;
+    let scope = Scope {
+        client_id: trigger.client_id.clone(),
+        account: trigger.event.account.clone(),
+        conversation: trigger.event.conversation.clone(),
+    };
+    let history = inbox
+        .search_history(&scope, &HistoryQuery::default())
+        .await
+        .map_err(|error| error.to_string())?;
+    let entries = history["entries"].as_array().cloned().unwrap_or_default();
+    let request = ContactRequest {
+        history: entries.into_iter().rev().collect(),
+        thought: claim.thought,
+    };
+    let result = driver.contact(&request).await;
+    let step = result.as_ref().ok();
+    let send = step.and_then(contact_send);
+    let recorded = inbox
+        .finish_contact(trigger, step, send)
+        .await
+        .map_err(|error| error.to_string())?;
+    result?;
+    Ok(if recorded {
+        TurnOutcome::ActionRecorded
+    } else {
+        TurnOutcome::Silent
+    })
+}
+
+fn contact_send(step: &ModelStep) -> Option<(&str, String)> {
+    let [call] = step.calls.as_slice() else {
+        return None;
+    };
+    if step.incomplete || call.name != "message_send" {
+        return None;
+    }
+    let id = call
+        .id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty() && id.len() <= 256)?;
+    match builtin_effect(call) {
+        Effect::Send(text) => Some((id, text)),
+        _ => None,
+    }
+}

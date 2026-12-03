@@ -191,6 +191,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         .register(
             client.clone(),
             Session {
+                message_send: tools.contains("message.send"),
                 id: session,
                 replaced: sender,
                 actions,
@@ -272,7 +273,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         }
                         (tool, arguments, Some(spec.output_schema.clone()))
                     } else {
-                        if !tools.contains("message.send") {
+                        if !tools.contains("message.send")
+                            || !matches!(gateway.inbox.message_superseded(action.action_id).await, Ok(false)) {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
                         }

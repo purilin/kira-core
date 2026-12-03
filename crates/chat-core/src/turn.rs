@@ -1,6 +1,6 @@
 use crate::{
     attention::{Candidate, Decision, DefaultAttention},
-    catalog::{Catalog, CatalogTool, Scope, matches_schema, offer_tools},
+    catalog::{Catalog, CatalogTool, Scope, contact_tools, matches_schema, offer_tools},
     config::{Attention, Budget, Turn},
     context::{HistoryItem, TurnContext},
     inbox::Inbox,
@@ -19,6 +19,8 @@ pub(crate) struct StepCommit<'a> {
     pub keep_focus: bool,
     pub continue_turn: bool,
     pub provider_failed: bool,
+    pub contact_person: Option<&'a str>,
+    pub presented_thought: Option<i64>,
 }
 
 pub(crate) struct ToolDecision<'a> {
@@ -31,6 +33,8 @@ pub(crate) enum Effect {
     External(Box<(CatalogTool, Value)>),
     Found(Value),
     Watch(Watch),
+    Remember { thought: String, hours: u32 },
+    Preference(ContactPreference),
     Skip(&'static str),
 }
 
@@ -39,10 +43,20 @@ impl Effect {
         match self {
             Self::Send(_) | Self::External(_) => "pending",
             Self::Found(_) => "succeeded",
-            Self::Watch(_) => "succeeded",
+            Self::Watch(_) | Self::Remember { .. } | Self::Preference(_) => "succeeded",
             Self::Skip(reason) => reason,
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ContactPreference {
+    Mute,
+    Resume,
+    Snooze { hours: u32 },
+    LessOften,
+    MoreOften,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -127,6 +141,17 @@ impl ActionStatus {
 }
 
 pub trait CatalogProvider {
+    fn contact_person(&self, _scope: &Scope) -> Option<String> {
+        None
+    }
+    fn contact_available(
+        &self,
+        _person: &str,
+        _scope: &Scope,
+    ) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
     fn for_scope(&self, _scope: &Scope) -> impl Future<Output = Result<Catalog, String>> + Send;
     fn extend_context(&self, _scope: &Scope) -> Vec<HistoryItem> {
         Vec::new()
@@ -286,6 +311,32 @@ where
             .filter(|item| item.content.to_string().len() <= 2048)
             .take(4),
     );
+    let direct_chat = pending.event.kind == "message"
+        && batch.iter().all(|entry| {
+            matches!(
+                entry.event.conversation_options.conversation_kind,
+                Some(crate::event::ConversationKind::Direct)
+            )
+        });
+    let contact_person = if direct_chat {
+        catalog_for.contact_person(&origin)
+    } else {
+        None
+    };
+    let thought = if let Some(person) = contact_person.as_deref().filter(|_| exchanges.is_empty()) {
+        inbox
+            .contact_thought(person, &origin, jiff::Timestamp::now().as_millisecond())
+            .await
+            .map_err(|err| err.to_string())?
+    } else {
+        None
+    };
+    if let Some((_, text)) = &thought {
+        recent.push(HistoryItem {
+            role: "private_thought",
+            content: json!({"thought":text, "usage":"Something you previously wanted to bring up. Only mention it if it fits what the person is saying now."}),
+        });
+    }
     let context = TurnContext {
         trigger: &pending.event,
         unread: &unread,
@@ -405,6 +456,13 @@ where
                 schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
             });
         }
+        if contact_person.is_some() {
+            offered.extend(
+                contact_tools()
+                    .into_iter()
+                    .take(limit.saturating_sub(offered.len())),
+            );
+        }
         if step_no > 0
             && media
                 .as_ref()
@@ -442,6 +500,8 @@ where
                                 keep_focus: false,
                                 continue_turn: false,
                                 provider_failed: true,
+                                contact_person: None,
+                                presented_thought: None,
                                 image_sources: &[],
                             },
                         )
@@ -539,6 +599,11 @@ where
                     keep_focus: !proactive,
                     continue_turn,
                     provider_failed: false,
+                    contact_person: contact_person.as_deref(),
+                    presented_thought: thought
+                        .as_ref()
+                        .filter(|_| step_no == 0 && !step.incomplete)
+                        .map(|(id, _)| *id),
                     image_sources: media.as_ref().map_or(&[], |input| &input.sources),
                 },
             )
@@ -675,7 +740,7 @@ fn find_tools(
     Effect::Found(json!(matches))
 }
 
-fn builtin_effect(call: &RequestedCall) -> Effect {
+pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
     let Some(args) = &call.arguments else {
         return Effect::Skip("invalid_arguments");
     };
@@ -698,6 +763,45 @@ fn builtin_effect(call: &RequestedCall) -> Effect {
             .map_or(Effect::Skip("invalid_arguments"), |id| {
                 Effect::Found(json!({"id":id,"image_status":"requested"}))
             }),
+        "contact_remember" => {
+            let text = args["thought"].as_str().map(str::trim);
+            match (
+                args.as_object().map(|o| o.len()),
+                text,
+                args["expires_in_hours"].as_u64(),
+            ) {
+                (Some(2), Some(text), Some(hours @ 1..=168))
+                    if !text.is_empty() && text.chars().count() <= 256 =>
+                {
+                    Effect::Remember {
+                        thought: text.to_owned(),
+                        hours: hours as u32,
+                    }
+                }
+                _ => Effect::Skip("invalid_arguments"),
+            }
+        }
+        "contact_preference" => {
+            let pref = serde_json::from_value::<ContactPreference>(args.clone()).ok();
+            match pref {
+                Some(ContactPreference::Snooze { hours }) if !(1..=8760).contains(&hours) => {
+                    Effect::Skip("invalid_arguments")
+                }
+                Some(pref)
+                    if args.as_object().is_some_and(|o| {
+                        o.len()
+                            == if matches!(pref, ContactPreference::Snooze { .. }) {
+                                2
+                            } else {
+                                1
+                            }
+                    }) =>
+                {
+                    Effect::Preference(pref)
+                }
+                _ => Effect::Skip("invalid_arguments"),
+            }
+        }
         "attention_watch" => serde_json::from_value::<Watch>(args.clone())
             .ok()
             .filter(|watch| {
@@ -725,13 +829,26 @@ where
     Fut: Future<Output = ActionStatus>,
 {
     let mut sent = false;
-    while let Some((turn_id, step_no, ordinal, action)) = inbox
+    while let Some((turn_id, step_no, ordinal, action, contact_person)) = inbox
         .claim_action(attention)
         .await
         .map_err(|e| e.to_string())?
     {
         let action_id = action.action_id;
-        let result = dispatch(action).await;
+        let result = if let Some(person) = contact_person {
+            if runtime.contact_available(&person, &action.target()).await
+                && inbox
+                    .contact_current(turn_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                dispatch(action).await
+            } else {
+                ActionStatus::Rejected
+            }
+        } else {
+            dispatch(action).await
+        };
         if matches!(result, ActionStatus::Deferred) {
             sent = true;
             continue;

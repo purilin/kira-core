@@ -50,14 +50,7 @@ pub(super) fn completion(
     let mut completion = CompletionRequest::new(user_message(request))
         .preamble(preamble)
         .max_tokens(1024);
-    for tool in request.tools {
-        let name = ToolName::new(tool.name.clone()).map_err(|_| "invalid offered tool name")?;
-        completion = completion.tool(ToolDefinition::new(
-            name,
-            tool.description.clone(),
-            tool.schema.clone(),
-        ));
-    }
+    completion = add_tools(completion, request.tools)?;
     for exchange in request.exchanges {
         let mut calls = Vec::new();
         let mut results = Vec::new();
@@ -83,6 +76,21 @@ pub(super) fn completion(
                 AssistantMessage::new(calls),
             )));
         completion.chat_history.extend(results);
+    }
+    Ok(completion)
+}
+
+pub(super) fn add_tools(
+    mut completion: CompletionRequest,
+    tools: &[chat_core::catalog::OfferedTool],
+) -> Result<CompletionRequest, String> {
+    for tool in tools {
+        let name = ToolName::new(tool.name.clone()).map_err(|_| "invalid offered tool name")?;
+        completion = completion.tool(ToolDefinition::new(
+            name,
+            tool.description.clone(),
+            tool.schema.clone(),
+        ));
     }
     Ok(completion)
 }

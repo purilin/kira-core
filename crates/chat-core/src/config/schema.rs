@@ -15,6 +15,7 @@ pub struct Config {
     pub logging: Logging,
     pub storage: Storage,
     pub workspace: Workspace,
+    pub social_contact: super::SocialContact,
     pub attention: Attention,
     pub turn: Turn,
     pub plugins: BTreeMap<String, toml::Table>,
@@ -31,6 +32,7 @@ impl Default for Config {
             logging: Logging::default(),
             storage: Storage::default(),
             workspace: Workspace::default(),
+            social_contact: Default::default(),
             attention: Attention::default(),
             turn: Turn::default(),
             plugins: BTreeMap::new(),
@@ -280,6 +282,7 @@ impl Config {
         {
             return Err("turn: model and tool limits must be positive".into());
         }
+        config.social_contact.validate()?;
         Ok(config)
     }
 }

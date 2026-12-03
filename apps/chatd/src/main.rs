@@ -187,6 +187,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         platforms.clone(),
         plugins.clone(),
         workspace,
+        settings.clone(),
     );
     let router = gateway::router(inbox.clone(), platforms, plugins);
     let worker = worker::run(inbox, tools, settings);

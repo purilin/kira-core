@@ -18,6 +18,14 @@ pub trait ModelDriver {
         false
     }
 
+    /// Drivers can opt in to host-initiated contact. Silence is the default.
+    fn contact(
+        &self,
+        _request: &crate::contact_turn::ContactRequest,
+    ) -> impl Future<Output = Result<ModelStep, String>> + Send {
+        std::future::ready(Ok(ModelStep::default()))
+    }
+
     fn step(&self, event: &Event) -> impl Future<Output = Result<ModelStep, String>> + Send;
 
     fn step_with_context(

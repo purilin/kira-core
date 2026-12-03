@@ -2,7 +2,7 @@ use crate::tool_runtime::ToolRuntime;
 use chat_core::{
     config::Config,
     inbox::Inbox,
-    turn::{TurnOutcome, run_with_catalog},
+    turn::{CatalogProvider, TurnOutcome, run_with_catalog},
 };
 use rig_driver::RigDriver;
 use std::time::Duration;
@@ -13,10 +13,19 @@ use tokio::{
 
 pub async fn run(inbox: Inbox, tools: ToolRuntime, settings: watch::Receiver<Config>) {
     let mut last_proactive = Instant::now();
+    let mut last_social_check = last_proactive;
     loop {
         let config = settings.borrow().clone();
         if !config.model.name.trim().is_empty() {
-            match step(&inbox, &tools, &config, &mut last_proactive).await {
+            match step(
+                &inbox,
+                &tools,
+                &config,
+                &mut last_proactive,
+                &mut last_social_check,
+            )
+            .await
+            {
                 Ok(TurnOutcome::Silent) => {
                     tracing::info!(event = "turn.finished", outcome = "silent")
                 }
@@ -39,6 +48,7 @@ async fn step(
     tools: &ToolRuntime,
     config: &Config,
     last_proactive: &mut Instant,
+    last_social_check: &mut Instant,
 ) -> Result<TurnOutcome, String> {
     let driver =
         RigDriver::from_settings(&config.model)?.with_persona(&config.persona.system_prompt);
@@ -48,7 +58,7 @@ async fn step(
         *last_proactive = Instant::now();
     }
     let day = time::OffsetDateTime::now_utc().date().to_string();
-    run_with_catalog(
+    let outcome = run_with_catalog(
         inbox,
         &driver,
         &config.budget,
@@ -57,5 +67,34 @@ async fn step(
         tools,
         |action| tools.dispatch(action),
     )
-    .await
+    .await?;
+    if outcome != TurnOutcome::Idle
+        || last_social_check.elapsed() < interval
+        || config.budget.proactive_cloud_calls_per_day == 0
+    {
+        return Ok(outcome);
+    }
+    *last_social_check = Instant::now();
+    for route in &config.social_contact.routes {
+        if !tools.contact_available(&route.person, &route.scope).await {
+            continue;
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+        if let Some(claim) = inbox
+            .claim_contact(
+                &route.person,
+                &route.scope,
+                now_ms,
+                &now.date().to_string(),
+                &config.budget,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            tracing::info!(event = "contact.claimed", turn_id = claim.turn_id());
+            return chat_core::contact_turn::run_contact(inbox, &driver, claim).await;
+        }
+    }
+    Ok(outcome)
 }

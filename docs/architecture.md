@@ -20,3 +20,24 @@
 | 调整阅读节奏 | 修改批次选择或注意力决策，外部适配器继续使用 `hint` 和 `delivery` 表达紧急程度与交互方式。[注意力测试](../crates/chat-core/tests/attention.rs) | 后台预算为零时仍能响应唤醒，连续消息合并，撤回能抑制待发回复。 |
 
 `Inbox` 是共用的 SQLite 入口。客户端与授权、未读选择、历史、回合提交和动作派发分在各自的实现文件中。改持久化语义时一起检查重投、断线或重启后的行为。[存储实现](../crates/chat-core/src/inbox/) · [迁移与恢复测试](../crates/chat-core/tests/inbox.rs)
+
+## 私聊中的主动联系
+
+先在 `[budget]` 里留出主动调用额度（例如每天 1 次），再在 `config.toml` 写入目标私聊。每个人选一个首选会话。复制 WS `hello_ack.client_id` 和该私聊入站事件的 `account`、`conversation`。适配器须标注 `conversation_kind = "direct"` 并声明 `message.send`。路由和时区都支持热更新。
+
+```toml
+[social_contact]
+timezone = "Asia/Shanghai"
+quiet_start_hour = 22
+quiet_end_hour = 9
+
+[[social_contact.routes]]
+person = "me"
+client_id = "替换为 hello_ack 中的 ID"
+account = "替换为适配器账号"
+conversation = "替换为私聊 ID"
+```
+
+双方已有一次成功交流，且最近一天没有互动后，Core 才会在空闲时按后台检查周期考虑主动联系。离线、静默时段、没有额度或尚未收到上次问候的回应时均跳过。每个人每七天最多获得一次主动判断机会，模型选择沉默也算一次。对话里可以请她暂停、恢复或降低频率，移除配置中的路由可直接关闭。新配置的默认路由为空、主动额度为零。
+
+普通对话里，模型可以顺手保留一个有期限的想法。你先开口时，她可以在当前私聊接着聊；你没开口时，她可以用它发起对话，也可以简单问好。Core 在事务里同时预留额度、认领机会，生成时或等待发送时收到同一会话的新消息会阻止旧问候发出。正在投递但未确认的动作沿用原有恢复规则，重启后不重发。该机制用于偶尔闲聊，精确定时提醒另见主动联系开发计划。

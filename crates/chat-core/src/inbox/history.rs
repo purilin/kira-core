@@ -15,6 +15,7 @@ impl Inbox {
                   AND te.turn_id != ?4
              ), timeline AS (
                  SELECT position, 0 AS outgoing, 0 AS step_no, 0 AS ordinal, payload FROM scoped_events
+                 WHERE turn_id NOT IN (SELECT event_seq FROM contact_claims)
                  UNION ALL
                  SELECT s.position, 1, a.step_no, a.ordinal, a.payload
                  FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s

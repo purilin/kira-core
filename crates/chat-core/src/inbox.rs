@@ -1,6 +1,8 @@
 //! SQLite entry point. The private modules share one pool and the existing turn transactions.
 mod batches;
 mod clients;
+mod contact;
+pub use contact::ContactClaim;
 mod history;
 pub use history::HistoryQuery;
 mod media;
@@ -43,7 +45,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 7 {
+        if version > 8 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -100,6 +102,14 @@ impl Inbox {
             .execute(&mut *transaction)
             .await?;
             sqlx::query("PRAGMA user_version = 7")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 8 {
+            sqlx::raw_sql(include_str!("../migrations/0008_social_contact.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 8")
                 .execute(&mut *transaction)
                 .await?;
         }
@@ -181,6 +191,16 @@ impl Inbox {
         proactive: bool,
         budget: &crate::config::Budget,
     ) -> Result<bool, sqlx::Error> {
+        let mut conn = self.0.acquire().await?;
+        Self::reserve_cloud_call_on(&mut conn, utc_day, proactive, budget).await
+    }
+
+    async fn reserve_cloud_call_on(
+        conn: &mut sqlx::SqliteConnection,
+        utc_day: &str,
+        proactive: bool,
+        budget: &crate::config::Budget,
+    ) -> Result<bool, sqlx::Error> {
         let units = i64::from(proactive);
         let result = sqlx::query(
             "INSERT INTO cloud_usage(utc_day, total, proactive)
@@ -198,7 +218,7 @@ impl Inbox {
         .bind(budget.proactive_cloud_calls_per_day)
         .bind(budget.total_cloud_calls_per_day)
         .bind(budget.proactive_cloud_calls_per_day)
-        .execute(&self.0)
+        .execute(conn)
         .await?;
         Ok(result.rows_affected() == 1)
     }

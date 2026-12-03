@@ -39,6 +39,7 @@ pub(crate) struct Session {
     pub(crate) actions: mpsc::Sender<Dispatch>,
     pub(crate) media: Option<mpsc::Sender<MediaDispatch>>,
     pub(crate) file_upload: bool,
+    pub(crate) message_send: bool,
     pub(crate) label: String,
     pub(crate) accounts: HashSet<String>,
     pub(crate) capabilities: HashMap<String, ToolSpec>,
@@ -108,6 +109,14 @@ impl PlatformSessions {
             })
             .collect();
         (platforms, tools)
+    }
+
+    pub(crate) async fn can_send_message(&self, scope: &Scope) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(&scope.client_id)
+            .is_some_and(|s| s.message_send && s.accounts.contains(&scope.account))
     }
 
     pub(crate) async fn supports_upload(&self, scope: &Scope) -> bool {

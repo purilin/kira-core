@@ -1,4 +1,4 @@
-use super::Inbox;
+use super::{Inbox, PendingEvent};
 use crate::{
     media::MAX_PARTS_PER_EVENT,
     turn::{Action, ActionStatus},
@@ -6,8 +6,90 @@ use crate::{
 use serde_json::Value;
 
 impl Inbox {
+    pub(crate) async fn contact_current(&self, turn: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM blocked_contact_claims WHERE event_seq = ?)",
+        )
+        .bind(turn)
+        .fetch_one(&self.0)
+        .await
+    }
+
+    /// The adapter session can receive a new message while the action waits in its dispatch channel.
+    pub async fn message_superseded(&self, action_id: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM actions a JOIN blocked_contact_claims b ON b.event_seq = a.event_seq WHERE a.action_id = ?)",
+        )
+        .bind(action_id)
+        .fetch_one(&self.0)
+        .await
+    }
+
+    pub(crate) async fn finish_contact(
+        &self,
+        trigger: &PendingEvent,
+        step: Option<&crate::model::ModelStep>,
+        send: Option<(&str, String)>,
+    ) -> Result<bool, sqlx::Error> {
+        let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM contact_claims c JOIN turns t ON t.event_seq = c.event_seq
+               WHERE c.event_seq = ? AND t.outcome = 'contact_claimed'
+               AND c.event_seq NOT IN (SELECT event_seq FROM blocked_contact_claims))",
+        ).bind(trigger.seq).fetch_one(&mut *txn).await?;
+        let mut outcome = if step.is_some() {
+            "silent"
+        } else {
+            "provider_failed"
+        };
+        let mut recorded = false;
+        if let Some((id, text)) = send.filter(|_| current) {
+            let payload = serde_json::json!({
+                "client_id": trigger.client_id, "account": trigger.event.account,
+                "conversation": trigger.event.conversation, "text": text
+            });
+            sqlx::query("INSERT INTO tool_calls(event_seq, step_no, ordinal, call_id, name, status, arguments)
+                         VALUES (?, 0, 0, ?, 'message_send', 'pending', ?)")
+                .bind(trigger.seq).bind(id).bind(serde_json::json!({"text": text}).to_string())
+                .execute(&mut *txn).await?;
+            sqlx::query(
+                "INSERT INTO actions(event_seq, step_no, ordinal, payload, status)
+                         VALUES (?, 0, 0, ?, 'pending')",
+            )
+            .bind(trigger.seq)
+            .bind(payload.to_string())
+            .execute(&mut *txn)
+            .await?;
+            outcome = "action_recorded";
+            recorded = true;
+        }
+        sqlx::query(
+            "UPDATE turns SET outcome = ?, input_tokens = ?, output_tokens = ?
+                     WHERE event_seq = ? AND outcome = 'contact_claimed'",
+        )
+        .bind(outcome)
+        .bind(
+            step.and_then(|s| s.input_tokens)
+                .and_then(|v| i64::try_from(v).ok()),
+        )
+        .bind(
+            step.and_then(|s| s.output_tokens)
+                .and_then(|v| i64::try_from(v).ok()),
+        )
+        .bind(trigger.seq)
+        .execute(&mut *txn)
+        .await?;
+        txn.commit().await?;
+        Ok(recorded)
+    }
+
     pub async fn recover_actions(&self) -> Result<(), sqlx::Error> {
         let mut txn = self.0.begin().await?;
+        sqlx::query(
+            "UPDATE turns SET outcome = 'contact_interrupted' WHERE outcome = 'contact_claimed'",
+        )
+        .execute(&mut *txn)
+        .await?;
         sqlx::query("UPDATE actions SET status = 'unknown' WHERE status = 'in_flight'")
             .execute(&mut *txn)
             .await?;
@@ -18,7 +100,7 @@ impl Inbox {
     pub(crate) async fn claim_action(
         &self,
         attention: &crate::config::Attention,
-    ) -> Result<Option<(i64, i64, i64, Action)>, sqlx::Error> {
+    ) -> Result<Option<(i64, i64, i64, Action, Option<String>)>, sqlx::Error> {
         let pending: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM actions WHERE status = 'pending')")
                 .fetch_one(&self.0)
@@ -27,6 +109,10 @@ impl Inbox {
             return Ok(None);
         }
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE actions SET status = 'superseded'
+                     WHERE status = 'pending' AND event_seq IN (SELECT event_seq FROM blocked_contact_claims)")
+            .execute(&mut *txn)
+            .await?;
         sqlx::query(
             "UPDATE actions AS a SET status = 'superseded'
             WHERE a.status = 'pending'
@@ -111,7 +197,7 @@ impl Inbox {
             ).bind(legacy).execute(&mut *txn).await?;
             Self::sync_action_results(&mut txn).await?;
         }
-        let row: Option<(i64, i64, i64, String)> = sqlx::query_as(
+        let row: Option<(i64, i64, i64, String, Option<String>)> = sqlx::query_as(
             "UPDATE actions SET status = 'in_flight' WHERE action_id = (
                 SELECT a.action_id FROM actions a JOIN events trigger ON trigger.seq = a.event_seq
                 WHERE a.status = 'pending' AND NOT EXISTS (
@@ -138,13 +224,14 @@ impl Inbox {
                                 > CAST(unixepoch('subsec') * 1000 AS INTEGER)
                     )))
                 ORDER BY a.action_id LIMIT 1
-            ) RETURNING event_seq, step_no, ordinal, json_set(payload, '$.action_id', action_id)")
+            ) RETURNING event_seq, step_no, ordinal, json_set(payload, '$.action_id', action_id),
+                (SELECT person_key FROM contact_claims c WHERE c.event_seq = actions.event_seq)")
             .bind(attention.pace_replies).bind(legacy)
             .fetch_optional(&mut *txn).await?;
         let parsed = row
-            .map(|(turn_id, step, ordinal, payload)| {
+            .map(|(turn_id, step, ordinal, payload, person)| {
                 serde_json::from_str(&payload)
-                    .map(|action| (turn_id, step, ordinal, action))
+                    .map(|action| (turn_id, step, ordinal, action, person))
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))
             })
             .transpose()?;
