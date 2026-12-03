@@ -48,6 +48,16 @@ impl Chatd {
     }
 
     async fn start_with_mode(allow_images: bool, offer_fetch: bool, mode: &str) -> (Self, Value) {
+        Self::start_with_media(allow_images, offer_fetch, false, mode, false).await
+    }
+
+    async fn start_with_media(
+        allow_images: bool,
+        offer_fetch: bool,
+        attachments: bool,
+        mode: &str,
+        managed: bool,
+    ) -> (Self, Value) {
         async fn completion(
             State(requests): State<mpsc::UnboundedSender<Value>>,
             Json(body): Json<Value>,
@@ -58,6 +68,31 @@ impl Chatd {
             let wait = messages.contains("photo-without-reply")
                 && !messages.contains("what is in the earlier photo");
             requests.send(body).unwrap();
+            if messages.contains("test-save-photo") || messages.contains("test-save-document") {
+                let (id, path) = if messages.contains("test-save-photo") {
+                    ("img_1_0", "saved.png")
+                } else {
+                    ("att_1_0", "docs/original.bin")
+                };
+                let saved = messages.contains("size_bytes")
+                    && messages.contains(path)
+                    && messages.contains("succeeded");
+                let (name, args) = if messages.contains("attachment_unavailable") {
+                    ("message_send", json!({"text":"附件已失效。"}))
+                } else if saved {
+                    (
+                        "message_send",
+                        json!({"text":"已保存，也读到了后面的补充。"}),
+                    )
+                } else {
+                    ("attachment_save", json!({"id":id,"path":path}))
+                };
+                return Json(
+                    json!({"id":"save","object":"chat.completion","created":1,"model":"mock-model",
+                    "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
+                    "tool_calls":[{"id":"call-save","type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}),
+                );
+            }
             if messages.contains("我到家了") {
                 return Json(json!({
                     "id":"text-answer","object":"chat.completion","created":1,"model":"mock-model",
@@ -160,6 +195,12 @@ impl Chatd {
         if offer_fetch {
             hello["media"] = json!({"fetch":true});
         }
+        if attachments {
+            hello["media"] = json!({"fetch":offer_fetch, "attachments":true});
+        }
+        if managed {
+            hello["authorization"] = json!({"version":1,"revision":"r1","standard":{"message.send":"user","media.fetch":"user"}});
+        }
         send_json(&mut socket, hello);
         let hello_ack = read_json(&mut socket);
         assert_eq!(hello_ack["type"], "hello_ack");
@@ -237,12 +278,16 @@ fn message(id: &str, conversation: &str, hint: &str, parts: Vec<Value>) -> Value
 }
 
 fn send_image(socket: &mut Adapter, request: &Value, image: &[u8]) {
+    send_media(socket, request, "image/png", image)
+}
+
+fn send_media(socket: &mut Adapter, request: &Value, mime: &str, image: &[u8]) {
     let request_id = request["request_id"].as_str().unwrap();
     let id = Uuid::parse_str(request_id).unwrap();
     send_json(
         socket,
         json!({"type":"media.begin","request_id":request_id,
-        "mime":"image/png","size_bytes":image.len()}),
+        "mime":mime,"size_bytes":image.len()}),
     );
     for (index, bytes) in image.chunks(30).enumerate() {
         let mut frame = id.as_bytes().to_vec();
@@ -672,4 +717,145 @@ async fn ordinary_private_chat_delivers_first_step_text_without_another_model_ca
     );
     assert!(host.requests.try_recv().is_ok());
     assert!(host.requests.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saves_original_document_with_a_text_only_model() {
+    let (mut host, ack) = Chatd::start_with_media(false, false, true, "on_demand", false).await;
+    assert_eq!(ack["media"]["attachments"], true);
+    let bytes = b"%PDF-1.7\x00\xfd\xff";
+    let mut msg = message(
+        "test-save-document",
+        "room",
+        "wake",
+        vec![
+            json!({"type":"file","name":"example.pdf","mime":"application/pdf","media_ref":"private-reference"}),
+        ],
+    );
+    msg["conversation_kind"] = json!("direct");
+    msg["content"]["text"] = json!("save this attachment");
+    host.publish(msg);
+    let first = host.requests.recv().await.unwrap();
+    let context = first["messages"].to_string();
+    assert!(context.contains("att_1_0"));
+    assert!(!context.contains("private-reference"));
+    let transfer = read_json(&mut host.socket);
+    assert_eq!(transfer["type"], "media.request");
+    assert_eq!(transfer["kind"], "attachment");
+    assert_eq!(transfer["media_ref"], "private-reference");
+    send_media(&mut host.socket, &transfer, "application/pdf", bytes);
+    let reply = read_json(&mut host.socket);
+    assert_eq!(reply["tool"], "message.send");
+    assert_eq!(
+        std::fs::read(host._dir.path().join("workspace/docs/original.bin")).unwrap(),
+        bytes
+    );
+    let next = host.requests.recv().await.unwrap();
+    assert!(!next["messages"].to_string().contains("%PDF"));
+    assert!(next["messages"].to_string().contains("docs/original.bin"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_document_is_not_published_after_transfer() {
+    let (mut host, _) = Chatd::start_with_media(false, false, true, "inline", false).await;
+    let mut msg = message(
+        "test-save-document",
+        "room",
+        "wake",
+        vec![json!({"type":"file","media_ref":"document-ref","mime":"application/octet-stream"})],
+    );
+    msg["conversation_kind"] = json!("direct");
+    host.publish(msg);
+    let transfer = read_json(&mut host.socket);
+    assert_eq!(transfer["kind"], "attachment");
+    host.publish(json!({"type":"event","account":"bot","conversation":"room","external_event_id":"withdraw",
+        "actor":"alice","kind":"message.retract","relates_to":"test-save-document","conversation_kind":"direct","content":{}}));
+    send_media(
+        &mut host.socket,
+        &transfer,
+        "application/octet-stream",
+        b"document bytes",
+    );
+    // The withdrawal may also suppress the final response. Observe the durable action result.
+    let db = chat_core::inbox::Inbox::open(&host._dir.path().join("media.sqlite3"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(action) = db.admin_action(1).await.unwrap()
+                && action["status"] == "rejected"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !host
+            ._dir
+            .path()
+            .join("workspace/docs/original.bin")
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_adapter_role_blocks_an_attachment_in_transit() {
+    let (mut host, _) = Chatd::start_with_media(false, false, true, "inline", true).await;
+    let mut msg = message(
+        "test-save-document",
+        "room",
+        "wake",
+        vec![json!({"type":"file","media_ref":"document-ref","mime":"application/octet-stream"})],
+    );
+    msg["conversation_kind"] = json!("direct");
+    msg["authz"] = json!({"role":"user","revision":"r1"});
+    host.publish(msg);
+    let transfer = loop {
+        let frame = read_json(&mut host.socket);
+        if frame["type"] == "media.request" {
+            break frame;
+        }
+        assert_eq!(frame["type"], "authz.check");
+        assert_eq!(frame["check"]["actors"], json!(["alice"]));
+        send_json(
+            &mut host.socket,
+            json!({"type":"authz.result","request_id":frame["request_id"],"allowed":true,"role":"user","revision":"r1"}),
+        );
+    };
+    assert_eq!(transfer["authorization"]["revision"], "r1");
+    send_json(
+        &mut host.socket,
+        json!({"type":"authz.changed","account":"bot","revision":"r2"}),
+    );
+    send_media(
+        &mut host.socket,
+        &transfer,
+        "application/octet-stream",
+        b"revoked bytes",
+    );
+    let db = chat_core::inbox::Inbox::open(&host._dir.path().join("media.sqlite3"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(action) = db.admin_action(1).await.unwrap()
+                && action["status"] == "rejected"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !host
+            ._dir
+            .path()
+            .join("workspace/docs/original.bin")
+            .exists()
+    );
 }

@@ -67,7 +67,7 @@ impl MediaRequest {
                 _ => return Err(ImageStatus::Unsupported),
             })
         } else {
-            return Err(ImageStatus::Unavailable);
+            return Err(ImageStatus::Unsupported);
         };
         if source
             .size_bytes
@@ -353,7 +353,7 @@ mod tests {
         };
         assert!(matches!(
             MediaRequest::attachment(&source, images_only),
-            Err(ImageStatus::Unavailable)
+            Err(ImageStatus::Unsupported)
         ));
         let attachments_only = MediaCapabilities {
             fetch: false,

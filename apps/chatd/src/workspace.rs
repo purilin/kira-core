@@ -25,12 +25,61 @@ const PAGE_SIZE: usize = 10;
 
 pub(crate) struct Workspace(OwnedFd);
 
+pub(crate) struct StagedFile {
+    dir: OwnedFd,
+    name: String,
+    temp: String,
+}
+
+impl StagedFile {
+    /// Publish a complete file without replacing anything concurrently saved to this path.
+    pub(crate) fn publish_new(self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        fs::renameat_with(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            self.name.as_str(),
+            fs::RenameFlags::NOREPLACE,
+        )?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        fs::linkat(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            self.name.as_str(),
+            AtFlags::empty(),
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty());
+    }
+}
+
 impl Workspace {
     pub(crate) const TARGET: &str = "host:workspace";
 
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
         Ok(Self(fs::open(path, DIRECTORY, Mode::empty())?))
+    }
+
+    pub(crate) const SAVE_ATTACHMENT: &str = "workspace.save_attachment";
+
+    pub(crate) fn save_attachment_spec() -> ToolSpec {
+        ToolSpec {
+            id: Self::SAVE_ATTACHMENT.into(), category: "files".into(), effect: EffectKind::Write,
+            min_role: None,
+            description: "Save the original incoming image or attachment to a file in the shared workspace.".into(),
+            usage: "Pass the attachment ID from this conversation or history_search and a new relative file path, including the filename. Parent directories are created. One call transfers the bytes directly. Wait for the result before confirming.".into(),
+            input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":48},
+                "path":{"type":"string","minLength":1,"maxLength":1024}},"required":["id","path"],"additionalProperties":false}),
+            output_schema: json!({"type":"object"}),
+        }
     }
 
     pub(crate) const UPLOAD: &str = "workspace.upload";
@@ -236,10 +285,30 @@ impl Workspace {
     }
 
     fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        let staged = self.stage(path, data, false)?;
+        fs::renameat(
+            &staged.dir,
+            staged.temp.as_str(),
+            &staged.dir,
+            staged.name.as_str(),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn valid_destination(path: &str) -> bool {
+        components(path).is_ok_and(|parts| !parts.is_empty())
+    }
+
+    pub(crate) fn stage_attachment(&self, path: &str, bytes: &[u8]) -> io::Result<StagedFile> {
+        self.stage(path, bytes, true)
+    }
+
+    fn stage(&self, path: &str, data: &[u8], new_file: bool) -> io::Result<StagedFile> {
         let mut parts = components(path)?;
         let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
-        let dir = self.directory(parts, false)?;
+        let dir = self.directory(parts, new_file)?;
         match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) if new_file => return Err(io::ErrorKind::AlreadyExists.into()),
             Ok(stat)
                 if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
                     && stat.st_nlink == 1 => {}
@@ -254,17 +323,15 @@ impl Workspace {
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?;
-        let result = (|| {
-            let mut file = File::from(fd);
-            file.write_all(data)?;
-            file.sync_all()?;
-            fs::renameat(&dir, temp.as_str(), &dir, name)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::unlinkat(&dir, temp.as_str(), AtFlags::empty());
-        }
-        result
+        let staged = StagedFile {
+            dir,
+            name: name.to_owned(),
+            temp,
+        };
+        let mut file = File::from(fd);
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(staged)
     }
 
     fn directory(&self, parts: Vec<&str>, create: bool) -> io::Result<OwnedFd> {
@@ -305,6 +372,34 @@ fn components(path: &str) -> io::Result<Vec<&str>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn competing_attachment_saves_publish_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let first = workspace
+            .stage_attachment("nested/image.bin", &[0, 255])
+            .unwrap();
+        let second = workspace
+            .stage_attachment("nested/image.bin", b"other")
+            .unwrap();
+        first.publish_new().unwrap();
+        assert_eq!(
+            second.publish_new().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("nested/image.bin")).unwrap(),
+            [0, 255]
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("nested"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(workspace.stage_attachment("../escape", b"").is_err());
+    }
 
     #[test]
     fn shared_files_survive_reopening_and_stay_inside_the_root() {

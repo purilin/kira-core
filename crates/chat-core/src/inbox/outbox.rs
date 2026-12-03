@@ -210,7 +210,7 @@ impl Inbox {
                AND (SELECT p.status FROM actions p WHERE p.event_seq = a.event_seq
                    AND (p.step_no, p.ordinal) < (a.step_no, a.ordinal)
                    AND json_extract(p.payload, '$.client_id') = 'host:workspace'
-                   AND json_extract(p.payload, '$.tool') = 'workspace.write'
+                   AND json_extract(p.payload, '$.tool') IN ('workspace.write','workspace.save_attachment')
                    AND json_extract(p.payload, '$.arguments.path') = json_extract(a.payload, '$.arguments.path')
                    ORDER BY p.step_no DESC, p.ordinal DESC LIMIT 1)
                    NOT IN ('succeeded', 'pending', 'in_flight')",

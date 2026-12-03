@@ -58,9 +58,15 @@ impl ToolRuntime {
             target.client_id.starts_with("host:") || target.client_id.starts_with("plugin:");
         let policy = self.settings.borrow().permissions.internal.clone();
         let tool = action.tool.as_deref().unwrap_or("message.send");
-        let upload = tool == Workspace::UPLOAD;
-        let actual_target = if upload { &origin } else { &target };
-        let platform_operation = if upload { "file.upload" } else { tool };
+        let transfer = match (target.client_id.as_str(), tool) {
+            (Workspace::TARGET, Workspace::UPLOAD) => Some(("file.upload", "workspace.read")),
+            (Workspace::TARGET, Workspace::SAVE_ATTACHMENT) => {
+                Some(("media.fetch", "workspace.write"))
+            }
+            _ => None,
+        };
+        let actual_target = if transfer.is_some() { &origin } else { &target };
+        let platform_operation = transfer.map_or(tool, |(operation, _)| operation);
         let (Ok(origin_managed), Ok(target_managed)) = (
             self.inbox.adapter_roles_required(&origin.client_id).await,
             self.inbox
@@ -117,7 +123,9 @@ impl ToolRuntime {
         };
         if internal
             && (!policy.allows(&origin.client_id, origin_role, tool)
-                || upload && !policy.allows(&origin.client_id, origin_role, "workspace.read"))
+                || transfer.is_some_and(|(_, permission)| {
+                    !policy.allows(&origin.client_id, origin_role, permission)
+                }))
         {
             return false;
         }
@@ -210,6 +218,9 @@ impl ToolRuntime {
             let Some(workspace) = self.workspace.clone() else {
                 return ActionStatus::Rejected;
             };
+            if action.tool.as_deref() == Some(Workspace::SAVE_ATTACHMENT) {
+                return self.save_attachment(workspace, action).await;
+            }
             if action.tool.as_deref() == Some(Workspace::UPLOAD) {
                 let Some(origin) = action.origin.as_ref() else {
                     return ActionStatus::Rejected;
@@ -268,6 +279,73 @@ impl ToolRuntime {
                 .unwrap_or(ActionStatus::Rejected)
         } else {
             self.platforms.dispatch(action, None).await
+        }
+    }
+
+    async fn save_attachment(&self, workspace: Arc<Workspace>, mut action: Action) -> ActionStatus {
+        let spec = Workspace::save_attachment_spec();
+        let Some(args) = action
+            .arguments
+            .as_ref()
+            .filter(|args| matches_schema(args, &spec.input_schema))
+        else {
+            return ActionStatus::Rejected;
+        };
+        let Some(origin) = action.origin.clone() else {
+            return ActionStatus::Rejected;
+        };
+        let id = args["id"].as_str().expect("validated id").to_owned();
+        let path = args["path"].as_str().expect("validated path").to_owned();
+        let reject = |code: &str| ActionStatus::RejectedWith(json!({"code":code}));
+        if action.effect != Some(EffectKind::Write) || !Workspace::valid_destination(&path) {
+            return reject("invalid_path");
+        }
+        if !self.platforms.supports_attachment_fetch(&origin).await {
+            return reject("attachment_fetch_unsupported");
+        }
+        let Ok(Some(source)) = self
+            .inbox
+            .action_attachment_source(&origin, &id, action.action_id)
+            .await
+        else {
+            return reject("attachment_unavailable");
+        };
+        let bytes = match self
+            .platforms
+            .fetch_attachment(&source, action.authority.as_ref())
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(reason) => return reject(reason.as_str()),
+        };
+        let size = bytes.len();
+        let destination = path.clone();
+        let staged =
+            tokio::task::spawn_blocking(move || workspace.stage_attachment(&destination, &bytes))
+                .await;
+        let staged = match staged {
+            Ok(Ok(staged)) => staged,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return reject("already_exists");
+            }
+            _ => return reject("file_operation_failed"),
+        };
+        // Either the user or the adapter may withdraw access while bytes are in transit.
+        if !self.authorize_action(&mut action).await {
+            return reject("permission_denied");
+        }
+        if !matches!(
+            self.inbox
+                .action_attachment_source(&origin, &id, action.action_id)
+                .await,
+            Ok(Some(_))
+        ) {
+            return reject("attachment_unavailable");
+        }
+        match staged.publish_new() {
+            Ok(()) => ActionStatus::SucceededWith(json!({"path":path,"size_bytes":size})),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => reject("already_exists"),
+            Err(_) => reject("file_operation_failed"),
         }
     }
 
@@ -512,7 +590,15 @@ impl CatalogProvider for ToolRuntime {
             let allowed = if tool.target.client_id.starts_with("host:")
                 || tool.target.client_id.starts_with("plugin:")
             {
-                policy.allows(&scope.client_id, role, &tool.spec.id)
+                let write_allowed = tool.spec.id != Workspace::SAVE_ATTACHMENT
+                    || (policy.allows(&scope.client_id, role, "workspace.write")
+                        && (!managed
+                            || self
+                                .platforms
+                                .minimum(scope, "media.fetch")
+                                .await
+                                .is_some_and(|minimum| revision.is_some() && role >= minimum)));
+                write_allowed && policy.allows(&scope.client_id, role, &tool.spec.id)
             } else if &tool.target == scope && managed {
                 revision.is_some() && tool.spec.min_role.is_some_and(|minimum| role >= minimum)
             } else if &tool.target != scope && (managed || tool.spec.min_role.is_some()) {
@@ -618,11 +704,16 @@ impl CatalogProvider for ToolRuntime {
                 ..scope.clone()
             };
             let mut specs = Workspace::specs();
+            specs.push(Workspace::save_attachment_spec());
             if self.platforms.supports_upload(scope).await {
                 specs.push(Workspace::upload_spec());
             }
             tools.extend(specs.into_iter().map(|spec| CatalogTool {
-                model_name: tool_name("local", &target, &spec.id),
+                model_name: if spec.id == Workspace::SAVE_ATTACHMENT {
+                    chat_core::catalog::ATTACHMENT_SAVE.into()
+                } else {
+                    tool_name("local", &target, &spec.id)
+                },
                 platform: "workspace".into(),
                 target: target.clone(),
                 spec,

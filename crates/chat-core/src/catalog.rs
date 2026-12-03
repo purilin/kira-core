@@ -196,6 +196,70 @@ pub fn matches_schema(value: &Value, schema: &Value) -> bool {
         })
 }
 
+pub const ATTACHMENT_SAVE: &str = "attachment_save";
+
+impl Catalog {
+    pub(crate) fn select_attachment_tools(
+        &self,
+        events: &[crate::event::Event],
+        selection: &mut Vec<CatalogTool>,
+    ) {
+        fn parts(event: &crate::event::Event) -> impl Iterator<Item = &Value> {
+            event.content["parts"].as_array().into_iter().flatten()
+        }
+        let has_attachment = events
+            .iter()
+            .any(|event| parts(event).any(|part| part["media_ref"].is_string()));
+        let wants_file = |text: &str| {
+            let text = text.to_lowercase();
+            [
+                "保存",
+                "存图",
+                "存到",
+                "存下",
+                "存入",
+                "存起来",
+                "文件夹",
+                "附件",
+                "下载",
+                "save",
+                "download",
+                "attachment",
+                "workspace",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
+        };
+        if !has_attachment
+            && !events.iter().any(|event| {
+                event.content["text"].as_str().is_some_and(wants_file)
+                    || parts(event).any(|part| part["text"].as_str().is_some_and(wants_file))
+            })
+        {
+            return;
+        }
+        let Some(save) = self
+            .tools
+            .iter()
+            .find(|tool| tool.model_name == ATTACHMENT_SAVE)
+        else {
+            return;
+        };
+        let history = self
+            .tools
+            .iter()
+            .find(|tool| !has_attachment && tool.model_name == "history_search");
+        for tool in std::iter::once(save).chain(history) {
+            if !selection
+                .iter()
+                .any(|selected| selected.model_name == tool.model_name)
+            {
+                selection.push(tool.clone());
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OfferedTool {
     pub name: String,

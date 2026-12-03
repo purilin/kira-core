@@ -557,6 +557,7 @@ where
     };
     let catalog = catalog_for.for_turn(&origin, &unread).await?;
     let mut selection = resume_selection(&catalog, &exchanges);
+    catalog.select_attachment_tools(&unread, &mut selection);
     let has_adapter = catalog.tools.iter().any(CatalogTool::is_adapter)
         || exchanges
             .iter()
@@ -594,6 +595,7 @@ where
         ];
         for (name, cues) in desired {
             if cues.iter().any(|cue| text.contains(cue))
+                && !selection.iter().any(|selected| selected.model_name == name)
                 && let Some(tool) = catalog.tools.iter().find(|tool| tool.model_name == name)
             {
                 selection.push(tool.clone());
@@ -729,7 +731,8 @@ where
             }));
         let slots = limit - usize::from(offer_image);
         let legacy_platform_step = selection.iter().any(CatalogTool::is_adapter);
-        let offer_platform = has_adapter && slots >= 3 && !legacy_platform_step;
+        let offer_platform =
+            has_adapter && slots >= 3 + usize::from(!selection.is_empty()) && !legacy_platform_step;
         let mut offered = offer_tools(
             &selection,
             slots - 2 * usize::from(offer_platform),

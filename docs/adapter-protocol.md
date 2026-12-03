@@ -66,6 +66,10 @@ Core 在已授权能力中按平台、类别和查询词筛选，并返回操作
 
 ## 上传共享文件
 
+收到文件或图片时，适配器在 `content.parts` 的对应段提供 `media_ref`。例如 `{"type":"file","name":"作业.pdf","mime":"application/pdf","media_ref":"adapter-ref-42"}`。支持取原件的适配器在 hello 中声明 `"media":{"attachments":true}`，响应 Core 的分块请求。已支持 `media.fetch` 的适配器可以沿用原协议保存 PNG 和 JPEG。协商、限额和 Python 回调见[媒体协议](multimodal-protocol.md)。
+
+模型用 `attachment_save({"id":"att_42_0","path":"作业/周一.pdf"})` 把当前会话的原件存进共享工作目录。Core 创建缺少的父目录，目标已存在时返回 `already_exists`。模型可以从消息或同会话 `history_search` 获得 ID，保存结果只有相对路径和字节数。启用角色模式时，保存同时受 Core 的 `workspace.save_attachment`、`workspace.write` 和适配器的 `media.fetch` 权限约束。
+
 支持文件发送的适配器可在 hello 的 `tools` 中加入 `file.upload`。Kira 通过 `tools_find` 查找 `workspace.upload` 时，Core 会检查当前会话的适配器是否支持上传。
 
 ```json
