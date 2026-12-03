@@ -163,9 +163,11 @@ impl Inbox {
                 JOIN events newer ON newer.client_id = original.client_id AND newer.account = original.account
                   AND json_extract(newer.payload, '$.conversation') = json_extract(original.payload, '$.conversation')
                 WHERE te.turn_id = a.event_seq
-                  AND newer.seq > (SELECT max(event_seq) FROM turn_events WHERE turn_id = te.turn_id)
+                  AND newer.seq > original.seq
+                  AND newer.seq >= (SELECT max(event_seq) FROM turn_events WHERE turn_id=te.turn_id)
                   AND (
                     (json_extract(newer.payload, '$.relates_to') = original.external_id
+                      AND NOT EXISTS (SELECT 1 FROM turn_events seen WHERE seen.turn_id=te.turn_id AND seen.event_seq=newer.seq)
                       AND json_extract(newer.payload, '$.kind') IN ('message.edit','message.retract','interaction.cancel'))
                     OR (json_extract(newer.payload, '$.actor') = json_extract(original.payload, '$.actor')
                       AND json_extract(newer.payload, '$.kind') = 'message'

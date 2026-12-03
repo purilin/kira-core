@@ -1,12 +1,87 @@
 use super::{Inbox, PendingEvent};
 use crate::config::{Attention, LegacyDelivery};
 
+const MAX_BATCH: usize = 32;
+
 impl Inbox {
+    /// Only a contiguous prefix can join a running conversation. Once a tool has
+    /// run, keep its results with the actors and authority that requested it.
+    pub(super) async fn new_chat(
+        conn: &mut sqlx::SqliteConnection,
+        trigger: &PendingEvent,
+        batch: &[PendingEvent],
+        has_exchanges: bool,
+        snapshot_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<PendingEvent>, sqlx::Error> {
+        if !(trigger.event.kind == "message"
+            || (trigger.event.kind == "attachment" && trigger.event.content["parts"].is_array()))
+            || batch.len() >= MAX_BATCH
+        {
+            return Ok(Vec::new());
+        }
+        let last = batch.last().map_or(trigger.seq, |e| e.seq);
+        let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT e.seq, e.client_id, e.projected_payload, e.received_ms
+             FROM events_model_projection e JOIN pending_events p ON e.seq=p.seq
+             WHERE e.client_id=?1 AND e.account=?2 AND json_extract(e.payload,'$.conversation')=?3
+               AND e.seq > ?4 AND e.payload ->> '$.kind' = 'message'
+               AND EXISTS (SELECT 1 FROM events newer JOIN pending_events n ON newer.seq=n.seq
+                   WHERE newer.client_id=?1 AND newer.account=?2 AND json_extract(newer.payload,'$.conversation')=?3
+                     AND newer.seq > ?6 AND newer.payload ->> '$.kind'='message')
+             ORDER BY e.seq LIMIT ?5",
+        )
+        .bind(&trigger.client_id)
+        .bind(&trigger.event.account)
+        .bind(&trigger.event.conversation)
+        .bind(last)
+        .bind(limit.min(MAX_BATCH - batch.len()) as i64)
+        .bind(snapshot_seq)
+        .fetch_all(conn)
+        .await?;
+        let mut additions = Vec::new();
+        for (seq, client, payload, received) in rows {
+            let entry = Self::decode_pending(seq, client, &payload, received)?;
+            let kind = entry.event.conversation_options.conversation_kind;
+            let same_authority = |old: &PendingEvent| {
+                old.event.actor == entry.event.actor
+                    && old.event.conversation_options.conversation_kind == kind
+                    && authority(&old.event) == authority(&entry.event)
+            };
+            let fresh_group = !has_exchanges && kind == Some(crate::event::ConversationKind::Group);
+            if kind != trigger.event.conversation_options.conversation_kind
+                || (!fresh_group && !batch.iter().any(same_authority))
+            {
+                break;
+            }
+            additions.push(entry);
+        }
+        Ok(additions)
+    }
+
+    pub(crate) async fn has_new_chat(
+        &self,
+        trigger: &PendingEvent,
+        batch: &[PendingEvent],
+    ) -> Result<bool, sqlx::Error> {
+        let mut conn = self.0.acquire().await?;
+        Ok(!Self::new_chat(
+            &mut conn,
+            trigger,
+            batch,
+            true,
+            batch.last().map_or(trigger.seq, |e| e.seq),
+            1,
+        )
+        .await?
+        .is_empty())
+    }
+
     pub(crate) async fn next_for_turn(
         &self,
         proactive_due: bool,
         options: &Attention,
-    ) -> Result<Option<(PendingEvent, Vec<PendingEvent>, bool, bool)>, sqlx::Error> {
+    ) -> Result<Option<(PendingEvent, Vec<PendingEvent>, bool, bool, i64)>, sqlx::Error> {
         let mut txn = self.0.begin().await?;
         let row: Option<(i64, String, String, i64, bool, bool, bool)> = sqlx::query_as(
             "WITH messages AS (
@@ -19,6 +94,12 @@ impl Inbox {
                         CASE WHEN json_extract(payload, '$.kind') = 'message' AND (?1 OR (json_extract(payload, '$.conversation_kind') = 'direct' AND COALESCE(json_extract(payload, '$.hint'), 'background') = 'background'))
                             THEN 'conversational' ELSE 'immediate' END) = 'conversational' AS batchable
                 FROM pending_events p JOIN events e ON p.seq = e.seq
+                WHERE json_extract(e.payload, '$.kind') <> 'message' OR NOT EXISTS (
+                    SELECT 1 FROM turn_continuations active JOIN events origin ON origin.seq=active.turn_id
+                    WHERE origin.client_id=e.client_id AND origin.account=e.account
+                      AND origin.payload ->> '$.conversation'=e.payload ->> '$.conversation'
+                      AND (origin.payload ->> '$.kind'='message'
+                        OR (origin.payload ->> '$.kind'='attachment' AND json_type(origin.payload,'$.content.parts')='array')))
              ), candidates AS (
                 SELECT m.*,
                     EXISTS(SELECT 1 FROM focus f WHERE f.client_id = m.client_id
@@ -54,13 +135,14 @@ impl Inbox {
             return Ok(None);
         };
         let trigger = Self::decode_pending(seq, client_id, &payload, received_ms)?;
-        let mut batch = if batchable {
+        let mut batch = if batchable && trigger.event.kind == "message" {
             let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
                 "SELECT e.seq, e.client_id,
                      (SELECT projected_payload FROM events_model_projection WHERE seq = e.seq), e.received_ms
                  FROM pending_events p JOIN events e ON p.seq = e.seq
                  WHERE e.client_id = ?1 AND e.account = ?2 AND json_extract(e.payload, '$.conversation') = ?3
-                   AND (e.seq = ?4 OR json_extract(e.payload, '$.hint') = 'background'
+                   AND (e.seq = ?4 OR (json_extract(e.payload, '$.hint') = 'background'
+                        AND COALESCE(e.payload ->> '$.delivery', '') <> 'immediate')
                      OR COALESCE(json_extract(e.payload, '$.delivery'),
                          CASE WHEN json_extract(e.payload, '$.kind')='message' AND (?5 OR (json_extract(e.payload, '$.conversation_kind')='direct' AND COALESCE(json_extract(e.payload, '$.hint'), 'background')='background'))
                               THEN 'conversational' ELSE 'immediate' END) = 'conversational')
@@ -82,8 +164,11 @@ impl Inbox {
             )?]
         };
         batch.sort_unstable_by_key(|entry| entry.seq);
+        let snapshot_seq = sqlx::query_scalar("SELECT max(seq) FROM events")
+            .fetch_one(&mut *txn)
+            .await?;
         txn.commit().await?;
-        Ok(Some((trigger, batch, focused, watched)))
+        Ok(Some((trigger, batch, focused, watched, snapshot_seq)))
     }
 }
 
@@ -95,4 +180,12 @@ impl Inbox {
                 OR (e.payload ->> '$.kind'='message' AND e.payload ->> '$.conversation_kind'='direct'))")
             .fetch_one(&self.0).await
     }
+}
+
+fn authority(event: &crate::event::Event) -> Option<(crate::permissions::Role, &str)> {
+    event
+        .conversation_options
+        .authz
+        .as_ref()
+        .map(|auth| (auth.role, auth.revision.as_str()))
 }

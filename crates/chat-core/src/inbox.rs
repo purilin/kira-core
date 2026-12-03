@@ -15,6 +15,7 @@ pub use history::HistoryQuery;
 mod media;
 mod outbox;
 mod turns;
+pub(crate) use turns::{Continuation, StepResult};
 
 use crate::catalog::Scope;
 // Keep the original event imports available to adapter and plugin authors.

@@ -12,6 +12,15 @@ pub(crate) struct Continuation {
     pub proactive: bool,
     pub exchanges: Vec<ToolExchange>,
     pub attempts: usize,
+    pub has_actions: bool,
+    pub snapshot_seq: i64,
+    pub committed_inputs: usize,
+}
+
+pub(crate) enum StepResult {
+    Applied,
+    Refresh,
+    Stopped,
 }
 
 impl Inbox {
@@ -22,9 +31,12 @@ impl Inbox {
         step: &ModelStep,
         decisions: &[ToolDecision<'_>],
         commit: StepCommit<'_>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<StepResult, sqlx::Error> {
         let StepCommit {
             step_no,
+            attempts,
+            can_refresh,
+            snapshot_seq,
             proactive,
             keep_focus,
             continue_turn,
@@ -36,7 +48,13 @@ impl Inbox {
         } = commit;
         let seq = pending.seq;
         let last = batch.last().map_or(seq, |event| event.seq);
-        let mut txn = self.0.begin().await?;
+        // Serialize the final inbox check with publishing input and enqueuing effects.
+        let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let stale = !provider_failed
+            && !Self::new_chat(&mut txn, pending, batch, step_no > 0, snapshot_seq, 1)
+                .await?
+                .is_empty();
+        let decisions = if stale { &[] } else { decisions };
         let has_actions = decisions
             .iter()
             .any(|decision| matches!(decision.effect, Effect::Send(_) | Effect::External(_)));
@@ -51,6 +69,8 @@ impl Inbox {
             .bind(seq)
             .bind(if provider_failed {
                 "provider_failed"
+            } else if stale {
+                "superseded"
             } else if step.incomplete {
                 "incomplete"
             } else if has_actions {
@@ -64,7 +84,7 @@ impl Inbox {
             .bind(step.output_tokens.and_then(|n| i64::try_from(n).ok()))
             .execute(&mut *txn)
             .await?;
-        for source in image_sources {
+        for source in image_sources.iter().filter(|_| !stale) {
             sqlx::query(
                 "INSERT INTO turn_image_sources(turn_id, source_seq, part_index, used) VALUES (?, ?, ?, ?)
                  ON CONFLICT(turn_id, source_seq, part_index) DO UPDATE SET used = max(used, excluded.used)",
@@ -72,7 +92,9 @@ impl Inbox {
             .bind(seq).bind(source.seq).bind(source.part_index).bind(source.used)
             .execute(&mut *txn).await?;
         }
-        Self::record_memory_dependencies(&mut txn, seq, memory_dependencies).await?;
+        if !stale {
+            Self::record_memory_dependencies(&mut txn, seq, memory_dependencies).await?;
+        }
         let memory_invalid = if !memory_dependencies.facts.is_empty()
             || memory_dependencies.summary.is_some()
             || !memory_dependencies.episodes.is_empty()
@@ -88,8 +110,9 @@ impl Inbox {
                 .execute(&mut *txn)
                 .await?;
         }
-        let continue_turn = continue_turn && !memory_invalid;
-        if let Some(thought) = presented_thought.filter(|_| !memory_invalid) {
+        let refresh = stale && can_refresh && !memory_invalid;
+        let continue_turn = refresh || (!stale && continue_turn && !memory_invalid);
+        if let Some(thought) = presented_thought.filter(|_| !memory_invalid && !stale) {
             Self::consume_contact_thought(&mut txn, thought).await?;
         }
         let now_ms = jiff::Timestamp::now().as_millisecond();
@@ -173,18 +196,26 @@ impl Inbox {
                     .bind(seq).bind(step_no).bind(ordinal as i64).bind(payload.to_string()).bind(now_ms).execute(&mut *txn).await?;
             }
         }
-        if step_no == 0 {
-            for event in batch {
-                sqlx::query("INSERT INTO turn_events(turn_id, event_seq) VALUES (?, ?)")
-                    .bind(seq)
+        // Only consume input that was actually presented to this model step.
+        let mut added = false;
+        for event in batch {
+            let inserted = sqlx::query(
+                "INSERT INTO turn_events(turn_id, event_seq) SELECT ?1, ?2
+                 WHERE NOT EXISTS (SELECT 1 FROM turn_events WHERE turn_id=?1 AND event_seq=?2)",
+            )
+            .bind(seq)
+            .bind(event.seq)
+            .execute(&mut *txn)
+            .await?;
+            if inserted.rows_affected() > 0 {
+                sqlx::query("DELETE FROM pending_events WHERE seq=?")
                     .bind(event.seq)
                     .execute(&mut *txn)
                     .await?;
-                sqlx::query("DELETE FROM pending_events WHERE seq = ?")
-                    .bind(event.seq)
-                    .execute(&mut *txn)
-                    .await?;
+                added = true;
             }
+        }
+        if added {
             sqlx::query(
             "DELETE FROM watches WHERE expires_at <= unixepoch() OR EXISTS(
               SELECT 1 FROM turn_events te JOIN events e ON e.seq = te.event_seq
@@ -223,9 +254,17 @@ impl Inbox {
             ).bind(last).bind(seq).execute(&mut *txn).await?;
         }
         if continue_turn {
-            sqlx::query("INSERT INTO turn_continuations(turn_id, next_step, attempts, proactive)
-                VALUES (?, ?, 1, ?) ON CONFLICT(turn_id) DO UPDATE SET next_step = excluded.next_step")
-                .bind(seq).bind(step_no + 1).bind(proactive).execute(&mut *txn).await?;
+            sqlx::query(
+                "INSERT INTO turn_continuations(turn_id, next_step, attempts, proactive)
+                VALUES (?, ?, ?, ?) ON CONFLICT(turn_id) DO UPDATE SET
+                    next_step=excluded.next_step, attempts=excluded.attempts",
+            )
+            .bind(seq)
+            .bind(if refresh { step_no } else { step_no + 1 })
+            .bind(attempts as i64)
+            .bind(proactive)
+            .execute(&mut *txn)
+            .await?;
         } else {
             sqlx::query("DELETE FROM turn_continuations WHERE turn_id = ?")
                 .bind(seq)
@@ -233,21 +272,41 @@ impl Inbox {
                 .await?;
         }
         txn.commit().await?;
+        if stale {
+            tracing::info!(
+                event = "turn.stale_step_discarded",
+                turn_id = seq,
+                step_no,
+                will_refresh = refresh
+            );
+        }
         if has_actions && !memory_invalid {
             self.1.outbox.notify_one();
         }
-        Ok(!memory_invalid)
+        Ok(if refresh {
+            StepResult::Refresh
+        } else if stale || memory_invalid {
+            StepResult::Stopped
+        } else {
+            StepResult::Applied
+        })
     }
 
-    pub(crate) async fn continuation(&self) -> Result<Option<Continuation>, sqlx::Error> {
-        let row: Option<(i64, i64, i64, bool)> = sqlx::query_as(
-            "SELECT turn_id, next_step, attempts, proactive FROM turn_continuations AS t
-             WHERE NOT EXISTS (SELECT 1 FROM actions a WHERE a.event_seq = t.turn_id
+    pub(crate) async fn continuation(
+        &self,
+        turn_id: Option<i64>,
+    ) -> Result<Option<Continuation>, sqlx::Error> {
+        let row: Option<(i64, i64, i64, bool, bool)> = sqlx::query_as(
+            "SELECT turn_id, next_step, attempts, proactive,
+                 EXISTS(SELECT 1 FROM actions WHERE event_seq=t.turn_id)
+             FROM turn_continuations AS t
+             WHERE (?1 IS NULL OR turn_id=?1) AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.event_seq = t.turn_id
                 AND a.status IN ('pending', 'in_flight')) ORDER BY turn_id LIMIT 1",
         )
+        .bind(turn_id)
         .fetch_optional(&self.0)
         .await?;
-        let Some((id, next_step, attempts, proactive)) = row else {
+        let Some((id, next_step, attempts, proactive, has_actions)) = row else {
             return Ok(None);
         };
         let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
@@ -268,6 +327,20 @@ impl Inbox {
             batch.push(Self::decode_pending(seq, client_id, &payload, received)?);
         }
         let trigger = trigger.ok_or(sqlx::Error::RowNotFound)?;
+        let additions = {
+            let mut conn = self.0.acquire().await?;
+            Self::new_chat(
+                &mut conn,
+                &trigger,
+                &batch,
+                next_step > 0,
+                batch.last().map_or(id, |e| e.seq),
+                usize::MAX,
+            )
+            .await?
+        };
+        let committed_inputs = batch.len();
+        batch.extend(additions);
         let mut exchanges = Vec::new();
         for step_no in 0..next_step {
             let calls: Vec<(Option<String>, String, Option<String>)> = sqlx::query_as(
@@ -291,11 +364,14 @@ impl Inbox {
             exchanges.push(ToolExchange { calls, results });
         }
         Ok(Some(Continuation {
+            snapshot_seq: batch.last().map_or(id, |e| e.seq),
+            committed_inputs,
             trigger,
             batch,
             proactive,
             exchanges,
             attempts: attempts as usize,
+            has_actions,
         }))
     }
 

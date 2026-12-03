@@ -404,16 +404,22 @@ pub(crate) struct TurnMedia {
     pub(crate) sources: Vec<ImageSource>,
 }
 
-impl TurnMedia {
-    pub(crate) async fn prepare(
+pub(crate) struct EagerSelection<'a> {
+    pub enabled: bool,
+    pub saved: &'a [ImageSource],
+    pub new_inputs: &'a [PendingEvent],
+}
+
+impl OpenImages {
+    pub(crate) async fn prepare_eager(
+        &mut self,
         inbox: &Inbox,
         runtime: &impl CatalogProvider,
         scope: &Scope,
         batch: &[PendingEvent],
         metadata: impl FnOnce() -> Value + Send,
-        images_enabled: bool,
-        resume: Option<&[ImageSource]>,
-    ) -> Result<Option<Self>, sqlx::Error> {
+        selection: EagerSelection<'_>,
+    ) -> Result<Option<TurnMedia>, sqlx::Error> {
         let timezone = runtime.timezone();
         let mut references = BTreeMap::new();
         for source in batch {
@@ -437,7 +443,7 @@ impl TurnMedia {
             return Ok(None);
         }
         let mut candidates = Vec::new();
-        if images_enabled {
+        if selection.enabled {
             let sequences = references.keys().rev().copied().chain(
                 batch
                     .iter()
@@ -456,11 +462,26 @@ impl TurnMedia {
             }
         }
 
-        let mut sources = resume.map(<[_]>::to_vec).unwrap_or_default();
+        // Keep previously chosen inputs first when a tool continuation also
+        // picks up a new attachment. The image limit applies to the whole turn.
+        candidates.sort_by_key(|(key, _)| !selection.saved.iter().any(|s| s.key() == *key));
+        let mut sources = selection.saved.to_vec();
         let mut fetch = Vec::new();
         let mut replies = BTreeMap::new();
         for (key, request) in candidates {
-            if resume.is_some() && !sources.iter().any(|source| source.key() == key) {
+            let saved = selection.saved.iter().any(|source| source.key() == key);
+            if !saved
+                && !selection.new_inputs.iter().any(|item| {
+                    item.seq == key.0
+                        || item.event.conversation_options.relates_to.as_deref()
+                            == Some(request.external_event_id.as_str())
+                })
+            {
+                continue;
+            }
+            if !self.images.contains_key(&key)
+                && self.images.len() + fetch.len() >= MAX_IMAGES_PER_TURN
+            {
                 continue;
             }
             if inbox.image_source_invalidated(key.0).await? {
@@ -473,16 +494,23 @@ impl TurnMedia {
                 replies.insert(key, Err(ImageStatus::Unavailable));
                 continue;
             }
-            if resume.is_none() {
+            if !saved {
                 sources.push(ImageSource {
                     seq: key.0,
                     part_index: key.1,
                     used: false,
                 });
             }
-            fetch.push((key, request));
-            if fetch.len() == MAX_IMAGES_PER_TURN {
-                break;
+            if let Some(cached) = self.images.get(&key) {
+                let result = cached.clone().map(|(_, bytes)| bytes);
+                if result.is_ok()
+                    && let Some(source) = sources.iter_mut().find(|source| source.key() == key)
+                {
+                    source.used = true;
+                }
+                replies.insert(key, result);
+            } else {
+                fetch.push((key, request));
             }
         }
         let deadline = Instant::now() + IMAGE_TIMEOUT;
@@ -491,17 +519,17 @@ impl TurnMedia {
                 let result = timeout_at(deadline, runtime.fetch_image(request))
                     .await
                     .unwrap_or(Err(ImageStatus::Timeout));
-                (key, result)
+                (key, request.mime, result)
             }))
             .await;
         let invalidated = inbox
             .invalidated_image_sources(
                 received
                     .iter()
-                    .filter_map(|(key, result)| result.is_ok().then_some(key.0)),
+                    .filter_map(|(key, _, result)| result.is_ok().then_some(key.0)),
             )
             .await?;
-        for (key, result) in received {
+        for (key, mime, result) in received {
             let result = match result {
                 Ok(bytes) if bytes.len() > MAX_IMAGE_BYTES => Err(ImageStatus::TooLarge),
                 Ok(_) if invalidated.contains(&key.0) => Err(ImageStatus::Unavailable),
@@ -521,6 +549,8 @@ impl TurnMedia {
                     Err(status) => status.as_str(),
                 }
             );
+            self.images
+                .insert(key, result.clone().map(|bytes| (mime, bytes)));
             replies.insert(key, result);
         }
 
@@ -588,7 +618,7 @@ impl TurnMedia {
                             }),
                             Some(Err(status)) => output.push(image_placeholder(status)),
                             None => {
-                                let (status, reason) = if images_enabled {
+                                let (status, reason) = if selection.enabled {
                                     (ImageStatus::NotSelected, "not_selected")
                                 } else {
                                     (ImageStatus::Unsupported, "model_images_disabled")
@@ -606,7 +636,7 @@ impl TurnMedia {
                 }
             }
         }
-        Ok(Some(Self {
+        Ok(Some(TurnMedia {
             parts: output,
             sources,
         }))

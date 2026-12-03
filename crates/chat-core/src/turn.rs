@@ -3,8 +3,8 @@ use crate::{
     catalog::{Catalog, CatalogTool, Scope, contact_tools, matches_schema, offer_tools},
     config::{Attention, Budget, Turn},
     context::{HistoryItem, TurnContext},
-    inbox::{Inbox, MemoryDependencies},
-    media::{ImageRequest, ImageSource, ImageStatus, OpenImages, TurnMedia, parse_image_id},
+    inbox::{Continuation, Inbox, MemoryDependencies, StepResult},
+    media::{EagerSelection, ImageRequest, ImageSource, ImageStatus, OpenImages, parse_image_id},
     model::{ModelRequest, ToolExchange, context_metadata},
     platform_api,
 };
@@ -17,6 +17,9 @@ pub(crate) struct StepCommit<'a> {
     pub image_sources: &'a [ImageSource],
     pub memory_dependencies: &'a MemoryDependencies,
     pub step_no: i64,
+    pub attempts: usize,
+    pub can_refresh: bool,
+    pub snapshot_seq: i64,
     pub proactive: bool,
     pub keep_focus: bool,
     pub continue_turn: bool,
@@ -368,18 +371,12 @@ where
     {
         return Ok(TurnOutcome::ActionRecorded);
     }
-    let (pending, batch, proactive, mut exchanges, mut attempts) =
-        if let Some(active) = inbox.continuation().await.map_err(|e| e.to_string())? {
-            (
-                active.trigger,
-                active.batch,
-                active.proactive,
-                active.exchanges,
-                active.attempts,
-            )
+    let mut turn =
+        if let Some(active) = inbox.continuation(None).await.map_err(|e| e.to_string())? {
+            active
         } else {
             let proactive_due = proactive_due && budget.proactive_cloud_calls_per_day > 0;
-            let Some((pending, batch, focused, watched)) = inbox
+            let Some((pending, batch, focused, watched, snapshot_seq)) = inbox
                 .next_for_turn(proactive_due, settings.1)
                 .await
                 .map_err(|e| e.to_string())?
@@ -405,14 +402,80 @@ where
             if decision == Decision::Wait {
                 return Ok(TurnOutcome::Idle);
             }
-            (
-                pending,
+            Continuation {
+                trigger: pending,
                 batch,
-                decision == Decision::Proactive,
-                Vec::new(),
-                0,
-            )
+                proactive: decision == Decision::Proactive,
+                exchanges: Vec::new(),
+                attempts: 0,
+                has_actions: false,
+                committed_inputs: 0,
+                snapshot_seq,
+            }
         };
+    let mut opened = OpenImages::default();
+    let config = RunConfig {
+        day,
+        budget,
+        turn: settings.0,
+        attention: settings.1,
+    };
+    loop {
+        let id = turn.trigger.seq;
+        if let Some(outcome) = run_batch(
+            inbox,
+            driver,
+            &config,
+            catalog_for,
+            &mut opened,
+            &mut dispatch,
+            turn,
+        )
+        .await?
+        {
+            return Ok(outcome);
+        }
+        // Rebuild every input derived from the unread batch, including the tool
+        // catalog, result authorization, memory dependencies and media metadata.
+        turn = inbox
+            .continuation(Some(id))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "refreshed turn unavailable".to_owned())?;
+    }
+}
+
+struct RunConfig<'a> {
+    day: &'a str,
+    budget: &'a Budget,
+    turn: &'a Turn,
+    attention: &'a Attention,
+}
+
+/// None means a newer chat snapshot is ready for the same durable turn.
+async fn run_batch<F, Fut>(
+    inbox: &Inbox,
+    driver: &impl ModelDriver,
+    config: &RunConfig<'_>,
+    catalog_for: &impl CatalogProvider,
+    opened: &mut OpenImages,
+    dispatch: &mut F,
+    turn: Continuation,
+) -> Result<Option<TurnOutcome>, String>
+where
+    F: FnMut(Action) -> Fut,
+    Fut: Future<Output = ActionStatus>,
+{
+    let Continuation {
+        trigger: pending,
+        batch,
+        proactive,
+        mut exchanges,
+        mut attempts,
+        has_actions,
+        snapshot_seq,
+        committed_inputs,
+    } = turn;
     for (number, exchange) in exchanges.iter_mut().enumerate() {
         catalog_for
             .filter_results(pending.seq, number as i64, &mut exchange.results)
@@ -420,10 +483,20 @@ where
     }
     let timezone = catalog_for.timezone();
     let mut recent = inbox
-        .recent_context(&pending, &timezone, settings.0)
+        .recent_context(&pending, &timezone, config.turn)
         .await
         .map_err(|e| e.to_string())?;
     let unread: Vec<_> = batch.iter().map(|entry| entry.event.clone()).collect();
+    if unread.len() > 1
+        && unread
+            .iter()
+            .all(|event| matches!(event.kind.as_str(), "message" | "attachment"))
+    {
+        recent.push(HistoryItem {
+            role: "turn_guidance",
+            content: json!("Read all unread messages in order, including corrections. If a reply is appropriate, address them together in one message unless separate sends were requested."),
+        });
+    }
     let origin = Scope {
         client_id: pending.client_id.clone(),
         account: pending.event.account.clone(),
@@ -564,7 +637,7 @@ where
             .flat_map(|step| &step.calls)
             .any(|call| matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL));
     let has_local = catalog.tools.iter().any(|tool| !tool.is_adapter());
-    if exchanges.is_empty() && settings.0.max_visible_tools >= 5 {
+    if exchanges.is_empty() && config.turn.max_visible_tools >= 5 {
         let text = pending.event.content.to_string().to_lowercase();
         let desired = [
             (
@@ -602,11 +675,11 @@ where
             }
         }
     }
-    let mut remaining = settings
-        .0
+    let mut remaining = config
+        .turn
         .max_tool_calls
         .saturating_sub(exchanges.iter().map(|step| step.calls.len()).sum::<usize>());
-    let mut sent = false;
+    let mut sent = has_actions;
     let mut prepared = false;
     let allow_images = catalog_for
         .permits_builtin(&origin, &unread, "image_open")
@@ -621,10 +694,9 @@ where
     let allow_memory = catalog_for
         .permits_builtin(&origin, &unread, "memory_manage")
         .await;
-    let mut opened = OpenImages::default();
     let mut media = None;
 
-    while attempts < settings.0.max_model_calls && remaining > 0 {
+    while attempts < config.turn.max_model_calls && remaining > 0 {
         let step_no = exchanges.len();
         if step_no > 0
             && allow_images
@@ -648,7 +720,7 @@ where
             }
         }
         if !inbox
-            .reserve_cloud_call(day, proactive, budget)
+            .reserve_cloud_call(config.day, proactive, config.budget)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -658,18 +730,18 @@ where
                 step_no,
                 proactive
             );
-            if step_no == 0 {
-                return Ok(TurnOutcome::BudgetExhausted);
+            if attempts == 0 {
+                return Ok(Some(TurnOutcome::BudgetExhausted));
             }
             break;
         }
-        attempts += 1;
-        if step_no > 0 {
+        if attempts > 0 {
             inbox
                 .count_continuation_attempt(pending.seq)
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        attempts += 1;
         if on_demand {
             media = Some(
                 opened
@@ -686,29 +758,35 @@ where
             );
         } else if !prepared {
             let saved = if step_no > 0 {
-                Some(
-                    inbox
-                        .turn_image_sources(pending.seq)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                )
+                inbox
+                    .turn_image_sources(pending.seq)
+                    .await
+                    .map_err(|e| e.to_string())?
             } else {
-                None
+                Vec::new()
             };
-            media = TurnMedia::prepare(
-                inbox,
-                catalog_for,
-                &origin,
-                &batch,
-                || context_metadata(&context, &catalog.platforms, &catalog.activity),
-                allow_images && driver.supports_images(),
-                saved.as_deref(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            media = opened
+                .prepare_eager(
+                    inbox,
+                    catalog_for,
+                    &origin,
+                    &batch,
+                    || context_metadata(&context, &catalog.platforms, &catalog.activity),
+                    EagerSelection {
+                        enabled: allow_images && driver.supports_images(),
+                        saved: &saved,
+                        new_inputs: if step_no == 0 {
+                            &batch
+                        } else {
+                            &batch[committed_inputs..]
+                        },
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
             prepared = true;
         }
-        let limit = settings.0.max_visible_tools;
+        let limit = config.turn.max_visible_tools;
         let offer_image = on_demand
             && limit >= 3
             && (batch.iter().any(|item| {
@@ -800,6 +878,9 @@ where
                             &[],
                             StepCommit {
                                 step_no: step_no as i64,
+                                attempts,
+                                can_refresh: false,
+                                snapshot_seq,
                                 proactive,
                                 keep_focus: false,
                                 continue_turn: false,
@@ -895,6 +976,18 @@ where
                 step_no
             );
         }
+        if decisions.iter().any(|decision| {
+            decision.request.name == crate::catalog::ATTACHMENT_SAVE
+                && matches!(decision.effect, Effect::External(_))
+        }) {
+            // The file can expire or be withdrawn during transfer. Let the next
+            // step compose its reply after receiving the real save result.
+            for decision in &mut decisions {
+                if matches!(decision.effect, Effect::Send(_)) {
+                    decision.effect = Effect::Failed(crate::model::AWAIT_ATTACHMENT_RESULT);
+                }
+            }
+        }
         remaining = remaining.saturating_sub(decisions.len());
         let accepted_count = decisions
             .iter()
@@ -926,7 +1019,7 @@ where
         );
         let continue_turn = needs_result
             && remaining > 0
-            && attempts < settings.0.max_model_calls
+            && attempts < config.turn.max_model_calls
             && !step.incomplete
             && ids
                 .iter()
@@ -953,6 +1046,9 @@ where
                 &decisions,
                 StepCommit {
                     step_no: step_no as i64,
+                    attempts,
+                    can_refresh: attempts < config.turn.max_model_calls,
+                    snapshot_seq,
                     proactive,
                     keep_focus: !proactive,
                     continue_turn,
@@ -968,17 +1064,14 @@ where
             )
             .await
             .map_err(|e| e.to_string())?;
-        if !applied {
-            tracing::info!(
-                event = "turn.memory_source_invalid",
-                turn_id = pending.seq,
-                step_no
-            );
-            break;
+        match applied {
+            StepResult::Applied => {}
+            StepResult::Refresh => return Ok(None),
+            StepResult::Stopped => break,
         }
         sent |= has_actions;
         if !catalog_for.independent_outbox() {
-            sent |= drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await?;
+            sent |= drain_outbox(inbox, catalog_for, config.attention, dispatch).await?;
         }
         if !continue_turn {
             break;
@@ -988,7 +1081,14 @@ where
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok(TurnOutcome::ActionRecorded);
+            return Ok(Some(TurnOutcome::ActionRecorded));
+        }
+        if inbox
+            .has_new_chat(&pending, &batch)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(None);
         }
         let mut results = inbox
             .tool_results(pending.seq, step_no as i64)
@@ -1005,7 +1105,7 @@ where
             selection = next_selection;
         }
     }
-    if !exchanges.is_empty() {
+    if attempts > 0 {
         inbox
             .abandon_continuation(pending.seq)
             .await
@@ -1019,7 +1119,7 @@ where
     tracing::info!(event = "turn.completed", turn_id = pending.seq, outcome = ?outcome,
         batch_size = batch.len());
     catalog_for.finished(&origin, pending.seq, &outcome);
-    Ok(outcome)
+    Ok(Some(outcome))
 }
 
 fn resume_selection(catalog: &Catalog, exchanges: &[ToolExchange]) -> Vec<CatalogTool> {

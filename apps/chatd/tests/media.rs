@@ -87,6 +87,21 @@ impl Chatd {
                 } else {
                     ("attachment_save", json!({"id":id,"path":path}))
                 };
+                if messages.contains("coissued") {
+                    if saved {
+                        return Json(
+                            json!({"id":"finish-save","object":"chat.completion","created":1,"model":"mock-model",
+                            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"原件已存好。"}}]}),
+                        );
+                    }
+                    return Json(
+                        json!({"id":"coissued","object":"chat.completion","created":1,"model":"mock-model",
+                        "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+                            {"id":"premature","type":"function","function":{"name":"message_send","arguments":"{\"text\":\"premature\"}"}},
+                            {"id":"save","type":"function","function":{"name":name,"arguments":args.to_string()}}
+                        ]}}]}),
+                    );
+                }
                 return Json(
                     json!({"id":"save","object":"chat.completion","created":1,"model":"mock-model",
                     "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
@@ -720,6 +735,77 @@ async fn ordinary_private_chat_delivers_first_step_text_without_another_model_ca
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saving_an_image_reads_followups_before_sending_one_reply() {
+    let (mut host, _) = Chatd::start(false, true).await;
+    let mut original = message(
+        "test-save-photo",
+        "room",
+        "wake",
+        vec![image_part("original")],
+    );
+    original["conversation_kind"] = json!("direct");
+    original["content"]["text"] = json!("帮我把图存到工作文件夹");
+    host.publish(original);
+    let first = tokio::time::timeout(Duration::from_secs(5), host.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "attachment_save"),
+        "saving a visible attachment should require no tool search"
+    );
+    let request = host.media_requests(1).remove(0);
+    for (id, text) in [
+        ("follow-1", "文件名就用 saved.png"),
+        ("follow-2", "存好告诉我一声"),
+    ] {
+        let mut later = message(id, "room", "interactive", vec![]);
+        later["conversation_kind"] = json!("direct");
+        later["delivery"] = json!("conversational");
+        later["content"] = json!({"text":text});
+        host.publish(later);
+    }
+    send_image(&mut host.socket, &request, RED_PNG);
+    let next = tokio::time::timeout(Duration::from_secs(5), host.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let prompt = next["messages"].to_string();
+    for text in ["文件名就用 saved.png", "存好告诉我一声", "size_bytes"] {
+        assert!(prompt.contains(text), "{prompt}");
+    }
+    let reply = read_json(&mut host.socket);
+    assert_eq!(reply["tool"], "message.send");
+    assert_eq!(reply["arguments"]["text"], "已保存，也读到了后面的补充。");
+    send_json(
+        &mut host.socket,
+        json!({"type":"result","action_id":reply["action_id"],"ok":true}),
+    );
+    assert_eq!(
+        std::fs::read(host._dir.path().join("workspace/saved.png")).unwrap(),
+        RED_PNG
+    );
+    let db = chat_core::inbox::Inbox::open(&host._dir.path().join("media.sqlite3"))
+        .await
+        .unwrap();
+    assert!(db.pending(1).await.unwrap().is_empty());
+    let turn = db.admin_turn(1).await.unwrap().unwrap();
+    assert_eq!(
+        turn["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["name"] == "message_send" && tool["status"] != "superseded")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saves_original_document_with_a_text_only_model() {
     let (mut host, ack) = Chatd::start_with_media(false, false, true, "on_demand", false).await;
     assert_eq!(ack["media"]["attachments"], true);
@@ -858,4 +944,22 @@ async fn a_revoked_adapter_role_blocks_an_attachment_in_transit() {
             .join("workspace/docs/original.bin")
             .exists()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn save_result_precedes_confirmation_even_when_model_requests_both_together() {
+    let (mut host, _) = Chatd::start(false, true).await;
+    let mut msg = message(
+        "test-save-photo-coissued",
+        "room",
+        "wake",
+        vec![image_part("original")],
+    );
+    msg["conversation_kind"] = json!("direct");
+    host.publish(msg);
+    let transfer = host.media_requests(1).remove(0);
+    send_image(&mut host.socket, &transfer, RED_PNG);
+    let reply = read_json(&mut host.socket);
+    assert_eq!(reply["tool"], "message.send");
+    assert_eq!(reply["arguments"]["text"], "原件已存好。");
 }

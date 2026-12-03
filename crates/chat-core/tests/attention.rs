@@ -515,28 +515,40 @@ async fn conversational_batch_reads_three_events_and_suppresses_retracted_reply(
 }
 
 #[tokio::test]
-async fn ordinary_followup_arriving_during_generation_keeps_queued_reply() {
+async fn followups_arriving_during_generation_replace_the_stale_draft() {
     use chat_core::{
         config::{Attention, Turn},
+        context::TurnContext,
         inbox::Event,
-        turn::{ActionStatus, ModelDriver, ModelStep, RequestedCall, TurnOutcome, run_configured},
+        turn::{ActionStatus, ModelDriver, ModelStep, TurnOutcome, run_configured},
     };
     use serde_json::json;
-    struct Script {
-        inbox: Inbox,
-        next: Event,
-    }
+
+    struct Script(Inbox);
     impl ModelDriver for Script {
-        async fn step(&self, event: &Event) -> Result<ModelStep, String> {
-            if event.external_event_id == "first" {
-                self.inbox.publish("ws", &self.next).await.unwrap();
-            }
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn step_with_context(&self, ctx: &TurnContext<'_>) -> Result<ModelStep, String> {
+            let ids: Vec<_> = ctx
+                .unread
+                .iter()
+                .map(|e| e.external_event_id.as_str())
+                .collect();
+            let text = match ids.as_slice() {
+                ["first"] => {
+                    for id in ["second", "third"] {
+                        let mut next = ctx.trigger.clone();
+                        next.external_event_id = id.into();
+                        self.0.publish("ws", &next).await.unwrap();
+                    }
+                    "stale"
+                }
+                ["first", "second", "third"] => "combined",
+                _ => panic!("unexpected input {ids:?}"),
+            };
             Ok(ModelStep {
-                calls: vec![RequestedCall {
-                    id: Some("send".into()),
-                    name: "message_send".into(),
-                    arguments: Some(json!({"text":event.external_event_id})),
-                }],
+                text: text.into(),
                 ..Default::default()
             })
         }
@@ -547,35 +559,87 @@ async fn ordinary_followup_arriving_during_generation_keeps_queued_reply() {
         "account":"bot","conversation":"dm","actor":"person","external_event_id":"first",
         "kind":"message","conversation_kind":"direct","delivery":"conversational","content":{"text":"first"}
     })).unwrap();
-    let mut next = first.clone();
-    next.external_event_id = "next".into();
     inbox.publish("ws", &first).await.unwrap();
-    let driver = Script {
-        inbox: inbox.clone(),
-        next,
-    };
     let attention = Attention {
         direct_quiet_ms: 0,
+        pace_replies: false,
         ..Default::default()
     };
+    let mut sent = Vec::new();
     let outcome = run_configured(
         &inbox,
-        &driver,
+        &Script(inbox.clone()),
         &Budget::default(),
         (&Turn::default(), &attention),
         "day",
         false,
-        |action| async move {
-            assert_eq!(action.text, "first");
-            ActionStatus::Succeeded
+        |action| {
+            sent.push(action.text);
+            std::future::ready(ActionStatus::Succeeded)
         },
     )
     .await
     .unwrap();
     assert_eq!(outcome, TurnOutcome::ActionRecorded);
+    assert_eq!(sent, ["combined"]);
+    assert!(inbox.pending(5).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn continuous_input_respects_the_model_limit_and_keeps_unseen_messages() {
+    use chat_core::{
+        config::{Attention, Turn},
+        context::TurnContext,
+        inbox::Event,
+        turn::{ModelDriver, ModelStep, TurnOutcome, run_configured},
+    };
+    use serde_json::json;
+    struct Busy(Inbox);
+    impl ModelDriver for Busy {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn step_with_context(&self, ctx: &TurnContext<'_>) -> Result<ModelStep, String> {
+            assert!(ctx.unread.len() <= 2);
+            let mut next = ctx.trigger.clone();
+            next.external_event_id = (ctx.unread.len() + 1).to_string();
+            self.0.publish("ws", &next).await.unwrap();
+            Ok(ModelStep {
+                text: "obsolete".into(),
+                ..Default::default()
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("state")).await.unwrap();
+    let first: Event = serde_json::from_value(json!({
+        "account":"bot","conversation":"dm","actor":"person","external_event_id":"1",
+        "kind":"message","conversation_kind":"direct","delivery":"immediate","content":{"text":"first"}
+    })).unwrap();
+    inbox.publish("ws", &first).await.unwrap();
+    let turn = Turn {
+        max_model_calls: 2,
+        ..Default::default()
+    };
+    let outcome = run_configured(
+        &inbox,
+        &Busy(inbox.clone()),
+        &Budget::default(),
+        (&turn, &Attention::default()),
+        "day",
+        false,
+        |_| async { panic!("dispatched an obsolete reply") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Silent);
+    let pending = inbox.pending(5).await.unwrap();
     assert_eq!(
-        inbox.pending(5).await.unwrap()[0].event.external_event_id,
-        "next"
+        pending
+            .iter()
+            .map(|e| e.event.external_event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["3"]
     );
 }
 
@@ -689,6 +753,12 @@ async fn a_history_question_exposes_search_without_a_discovery_round() {
     use serde_json::json;
     struct History;
     impl CatalogProvider for History {
+        async fn fetch_image(
+            &self,
+            _: &chat_core::media::ImageRequest,
+        ) -> Result<Vec<u8>, chat_core::media::ImageStatus> {
+            Ok(vec![42])
+        }
         async fn for_scope(&self, origin: &Scope) -> Result<Catalog, String> {
             Ok(Catalog {
                 tools: vec![CatalogTool {
@@ -714,6 +784,9 @@ async fn a_history_question_exposes_search_without_a_discovery_round() {
         }
     }
     impl ModelDriver for History {
+        fn supports_images(&self) -> bool {
+            true
+        }
         async fn step(&self, _: &Event) -> Result<ModelStep, String> {
             unreachable!()
         }
@@ -721,6 +794,7 @@ async fn a_history_question_exposes_search_without_a_discovery_round() {
             assert!(request.tools.iter().any(|t| t.name == "message_send"));
             if request.exchanges.is_empty() {
                 assert!(request.tools.iter().any(|t| t.name == "history_search"));
+                assert_eq!(request.context.unread.len(), 1);
                 return Ok(ModelStep {
                     calls: vec![RequestedCall {
                         id: Some("history".into()),
@@ -730,6 +804,15 @@ async fn a_history_question_exposes_search_without_a_discovery_round() {
                     ..Default::default()
                 });
             }
+            assert_eq!(request.context.unread.len(), 2);
+            assert!(
+                request
+                    .media_input
+                    .unwrap()
+                    .iter()
+                    .any(|part| matches!(part,
+                chat_core::media::InputPart::Image {bytes, ..} if bytes == &[42]))
+            );
             assert_eq!(request.exchanges.len(), 1);
             assert_eq!(request.exchanges[0].results[0]["data"]["answer"], "pottery");
             Ok(ModelStep::default())
@@ -745,6 +828,11 @@ async fn a_history_question_exposes_search_without_a_discovery_round() {
     }))
     .unwrap();
     db.publish("client", &event).await.unwrap();
+    let mut photo = event.clone();
+    photo.external_event_id = "photo".into();
+    photo.content = json!({"parts":[{"type":"image","mime":"image/png","media_ref":"new-photo"}]});
+    let photo = &photo;
+    let inbox = &db;
     run_with_catalog(
         &db,
         &History,
@@ -754,6 +842,7 @@ async fn a_history_question_exposes_search_without_a_discovery_round() {
         &History,
         |action| async move {
             assert_eq!(action.tool.as_deref(), Some("history_search"));
+            inbox.publish("client", photo).await.unwrap();
             ActionStatus::SucceededWith(json!({"answer":"pottery"}))
         },
     )

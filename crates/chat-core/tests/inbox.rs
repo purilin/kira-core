@@ -219,6 +219,15 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
                 }
                 2 => return Err("fixture provider disconnected".into()),
                 3 => {
+                    assert_eq!(
+                        request
+                            .context
+                            .unread
+                            .iter()
+                            .map(|e| e.external_event_id.as_str())
+                            .collect::<Vec<_>>(),
+                        ["event-1", "second", "third"],
+                    );
                     assert_eq!(request.exchanges.len(), 2);
                     assert_eq!(request.exchanges[1].calls[0].id.as_deref(), Some("read"));
                     assert_eq!(request.exchanges[1].results[0]["data"]["winner"], "Friday");
@@ -242,11 +251,13 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
     let trace = Mutex::new(Vec::new());
     let calls = AtomicUsize::new(0);
     let script = Script(&calls);
+    let read_action = Mutex::new(None);
     let make_dispatch = || {
         |action: chat_core::turn::Action| {
             let status = if let Some(name) = action.tool {
                 trace.lock().unwrap().push(name);
-                ActionStatus::SucceededWith(json!({"winner":"Friday"}))
+                *read_action.lock().unwrap() = Some(action.action_id);
+                ActionStatus::Deferred
             } else {
                 trace.lock().unwrap().push(action.text);
                 ActionStatus::Succeeded
@@ -296,6 +307,8 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
         .unwrap();
     let mut event = event("a");
     event.hint = Hint::Wake;
+    event.kind = "attachment".into();
+    event.content = json!({"parts":[{"type":"file","name":"poll.txt"}]});
     inbox.publish("a", &event).await.unwrap();
     let result = run_with_catalog(
         &inbox,
@@ -307,8 +320,75 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
         make_dispatch(),
     )
     .await;
+    assert_eq!(result.unwrap(), TurnOutcome::ActionRecorded);
+    event.kind = "message".into();
+    for id in ["second", "third"] {
+        event.external_event_id = id.into();
+        inbox.publish("a", &event).await.unwrap();
+    }
+    // Do not widen the audience of an already committed tool result, or
+    // leapfrog an incompatible speaker to claim later messages.
+    let mut guest = event.clone();
+    guest.actor = "other-person".into();
+    guest.external_event_id = "guest".into();
+    inbox.publish("a", &guest).await.unwrap();
+    event.external_event_id = "after-guest".into();
+    inbox.publish("a", &event).await.unwrap();
+
+    struct Button;
+    impl ModelDriver for Button {
+        async fn step(&self, event: &Event) -> Result<ModelStep, String> {
+            assert_eq!(event.kind, "interaction.button");
+            Ok(ModelStep::default())
+        }
+    }
+    let mut click = guest;
+    click.kind = "interaction.button".into();
+    click.external_event_id = "button".into();
+    inbox.publish("a", &click).await.unwrap();
+    assert_eq!(
+        run_with_catalog(
+            &inbox,
+            &Button,
+            &budget,
+            (&turn, &attention),
+            ("2026-12-02", false),
+            &catalog,
+            make_dispatch()
+        )
+        .await
+        .unwrap(),
+        TurnOutcome::Silent
+    );
+    let waiting = run_with_catalog(
+        &inbox,
+        &script,
+        &budget,
+        (&turn, &attention),
+        ("2026-12-02", false),
+        &catalog,
+        make_dispatch(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(waiting, TurnOutcome::Idle);
+    let id = read_action.lock().unwrap().unwrap();
+    inbox
+        .record_action(id, &ActionStatus::SucceededWith(json!({"winner":"Friday"})))
+        .await
+        .unwrap();
+    let result = run_with_catalog(
+        &inbox,
+        &script,
+        &budget,
+        (&turn, &attention),
+        ("2026-12-02", false),
+        &catalog,
+        make_dispatch(),
+    )
+    .await;
     assert_eq!(result.unwrap_err(), "fixture provider disconnected");
-    assert!(inbox.pending(10).await.unwrap().is_empty());
+    assert_eq!(inbox.pending(10).await.unwrap().len(), 4);
     inbox.close().await;
 
     let inbox = Inbox::open(&path).await.unwrap();
@@ -327,6 +407,15 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
     assert_eq!(result, TurnOutcome::ActionRecorded);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(trace.into_inner().unwrap(), ["poll.get", "Friday"]);
+    let pending = inbox.pending(10).await.unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|e| e.event.external_event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["guest", "after-guest"]
+    );
+    assert_eq!(inbox.action_actors(id).await.unwrap(), ["person"]);
 }
 
 #[tokio::test]

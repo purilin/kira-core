@@ -76,6 +76,8 @@ pub struct ModelRequest<'a> {
     pub activity: &'a [PlatformActivity],
 }
 
+pub(crate) const AWAIT_ATTACHMENT_RESULT: &str = "await_attachment_result";
+
 impl ModelRequest<'_> {
     /// Shared by the host and the driver when choosing how to deliver a final answer.
     pub fn accepts_plain_reply(&self) -> bool {
@@ -88,11 +90,16 @@ impl ModelRequest<'_> {
         direct_message(self.context.trigger)
             && self.context.unread.iter().all(direct_message)
             && !self.context.unread.iter().any(requests_silence)
-            && !self
-                .exchanges
-                .iter()
-                .flat_map(|step| &step.calls)
-                .any(|call| matches!(call.name.as_str(), "message_send" | "attention_watch"))
+            && !self.exchanges.iter().any(|step| {
+                step.calls.iter().enumerate().any(|(index, call)| {
+                    call.name == "attention_watch"
+                        || (call.name == "message_send"
+                            && !step
+                                .results
+                                .get(index)
+                                .is_some_and(|r| r["status"] == AWAIT_ATTACHMENT_RESULT))
+                })
+            })
     }
 
     /// Conversation metadata and bounded event content for a model's text input.
