@@ -198,6 +198,7 @@ pub(crate) fn event_for_prompt(event: &Event, timezone: &str) -> Value {
     data.as_object_mut()
         .expect("event object")
         .remove("sent_at_ms");
+    data.as_object_mut().expect("event object").remove("authz");
     data["message_time"] = message_time(
         event.conversation_options.sent_at_ms,
         event.conversation_options.received_ms,

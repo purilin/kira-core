@@ -147,6 +147,8 @@ fn valid_reference(value: &str) -> bool {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Action {
     pub action_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<crate::permissions::ActionAuthorization>,
     pub client_id: String,
     pub account: String,
     pub conversation: String,
@@ -237,6 +239,29 @@ pub trait CatalogProvider {
     }
 
     fn for_scope(&self, _scope: &Scope) -> impl Future<Output = Result<Catalog, String>> + Send;
+    fn for_turn(
+        &self,
+        scope: &Scope,
+        _events: &[crate::event::Event],
+    ) -> impl Future<Output = Result<Catalog, String>> + Send {
+        self.for_scope(scope)
+    }
+    fn permits_builtin(
+        &self,
+        _scope: &Scope,
+        _events: &[crate::event::Event],
+        _tool: &str,
+    ) -> impl Future<Output = bool> + Send {
+        std::future::ready(true)
+    }
+    fn filter_results(
+        &self,
+        _turn_id: i64,
+        _step: i64,
+        _results: &mut [Value],
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     fn extend_context(&self, _scope: &Scope) -> Vec<HistoryItem> {
         Vec::new()
     }
@@ -388,6 +413,11 @@ where
                 0,
             )
         };
+    for (number, exchange) in exchanges.iter_mut().enumerate() {
+        catalog_for
+            .filter_results(pending.seq, number as i64, &mut exchange.results)
+            .await;
+    }
     let timezone = catalog_for.timezone();
     let mut recent = inbox
         .recent_context(&pending, &timezone, settings.0)
@@ -477,7 +507,7 @@ where
         history: &recent,
         timezone: &timezone,
     };
-    let catalog = catalog_for.for_scope(&origin).await?;
+    let catalog = catalog_for.for_turn(&origin, &unread).await?;
     let mut selection = resume_selection(&catalog, &exchanges);
     let has_adapter = catalog.tools.iter().any(CatalogTool::is_adapter)
         || exchanges
@@ -528,7 +558,16 @@ where
         .saturating_sub(exchanges.iter().map(|step| step.calls.len()).sum::<usize>());
     let mut sent = false;
     let mut prepared = false;
-    let on_demand = driver.opens_images_on_demand();
+    let allow_images = catalog_for
+            .permits_builtin(&origin, &unread, "image_open")
+            .await;
+    let on_demand = allow_images && driver.opens_images_on_demand();
+    let allow_wait = catalog_for
+        .permits_builtin(&origin, &unread, "attention_watch")
+        .await;
+    let allow_memory = catalog_for
+        .permits_builtin(&origin, &unread, "memory_manage")
+        .await;
     let mut opened = OpenImages::default();
     let mut media = None;
 
@@ -601,7 +640,7 @@ where
                 &origin,
                 &batch,
                 || context_metadata(&context, &catalog.platforms, &catalog.activity),
-                driver.supports_images(),
+                allow_images && driver.supports_images(),
                 saved.as_deref(),
             )
             .await
@@ -647,15 +686,22 @@ where
                 schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
             });
         }
-        if direct_chat && offered.len() < limit {
+        if !allow_wait {
+            offered.retain(|tool| tool.name != "attention_watch");
+        }
+        if allow_memory && direct_chat && offered.len() < limit {
             offered.push(crate::catalog::memory_tool());
         }
         if contact_person.is_some() {
-            offered.extend(
-                contact_tools()
-                    .into_iter()
-                    .take(limit.saturating_sub(offered.len())),
-            );
+            for tool in contact_tools() {
+                if offered.len() < limit
+                    && catalog_for
+                        .permits_builtin(&origin, &unread, &tool.name)
+                        .await
+                {
+                    offered.push(tool);
+                }
+            }
         }
         if step_no > 0
             && media
@@ -878,10 +924,13 @@ where
         {
             return Ok(TurnOutcome::ActionRecorded);
         }
-        let results = inbox
+        let mut results = inbox
             .tool_results(pending.seq, step_no as i64)
             .await
             .map_err(|e| e.to_string())?;
+        catalog_for
+            .filter_results(pending.seq, step_no as i64, &mut results)
+            .await;
         exchanges.push(ToolExchange {
             calls: step.calls,
             results,

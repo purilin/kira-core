@@ -1,5 +1,6 @@
 //! Online platform capabilities and the channel to each active client session.
 
+pub(crate) mod authorization;
 pub(crate) mod image_cache;
 pub(crate) mod media;
 
@@ -43,6 +44,10 @@ pub(crate) struct Session {
     pub(crate) label: String,
     pub(crate) accounts: HashSet<String>,
     pub(crate) capabilities: HashMap<String, ToolSpec>,
+    pub(crate) authorization: Option<(
+        authorization::Authorization,
+        mpsc::Sender<authorization::Query>,
+    )>,
 }
 
 pub(crate) struct PlatformCapability {
@@ -125,9 +130,45 @@ impl PlatformSessions {
                 .then_some((origin.clone(), id))
             })
             .collect::<Vec<_>>();
+        let managed_local = sessions
+            .get(&origin.client_id)
+            .into_iter()
+            .filter(|session| session.authorization.is_some())
+            .flat_map(|session| session.capabilities.keys())
+            .map(|id| (origin.clone(), id.clone()));
+        let routed = sessions
+            .get(&origin.client_id)
+            .and_then(|session| session.authorization.as_ref())
+            .into_iter()
+            .flat_map(|(auth, _)| &auth.routes)
+            .filter_map(|target| {
+                let session = sessions.get(&target.client_id)?;
+                session.authorization.as_ref()?;
+                session
+                    .accounts
+                    .contains(&target.account)
+                    .then_some((target, session))
+            })
+            .flat_map(|(target, session)| {
+                session
+                    .capabilities
+                    .keys()
+                    .map(move |id| (target.clone(), id.clone()))
+            });
+        let mut seen = HashSet::new();
         let tools = grants
             .into_iter()
             .chain(local)
+            .chain(managed_local)
+            .chain(routed)
+            .filter(|(target, id)| {
+                seen.insert((
+                    target.client_id.clone(),
+                    target.account.clone(),
+                    target.conversation.clone(),
+                    id.clone(),
+                ))
+            })
             .filter_map(|(target, id)| {
                 let session = sessions.get(&target.client_id)?;
                 if !session.accounts.contains(&target.account) {
@@ -142,6 +183,86 @@ impl PlatformSessions {
             })
             .collect();
         (platforms, tools)
+    }
+
+    pub(crate) async fn route_is_open(&self, origin: &Scope, target: &Scope) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(&origin.client_id)
+            .and_then(|session| session.authorization.as_ref())
+            .is_some_and(|(auth, _)| auth.routes.contains(target))
+    }
+
+    pub(crate) async fn conversation_result(&self, scope: &Scope, operation: &str) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(&scope.client_id)
+            .and_then(|session| session.authorization.as_ref())
+            .is_some_and(|(auth, _)| auth.conversation_results.iter().any(|id| id == operation))
+    }
+
+    pub(crate) async fn role_revision(&self, scope: &Scope) -> Option<String> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(&scope.client_id)?;
+        session.accounts.contains(&scope.account).then_some(())?;
+        Some(session.authorization.as_ref()?.0.revision.clone())
+    }
+
+    pub(crate) async fn role_changed(&self, client: &str, id: Uuid, revision: String) {
+        if let Some(session) = self.sessions.lock().await.get_mut(client)
+            && session.id == id
+            && let Some((auth, _)) = &mut session.authorization
+        {
+            auth.revision = revision;
+        }
+    }
+
+    pub(crate) async fn minimum(
+        &self,
+        scope: &Scope,
+        tool: &str,
+    ) -> Option<chat_core::permissions::Role> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(&scope.client_id)?;
+        let auth = &session.authorization.as_ref()?.0;
+        session
+            .capabilities
+            .get(tool)
+            .and_then(|spec| spec.min_role)
+            .or_else(|| auth.standard.get(tool).copied())
+    }
+
+    pub(crate) async fn check(
+        &self,
+        evaluator: &Scope,
+        check: authorization::Check,
+    ) -> Option<authorization::Decision> {
+        let (id, revision, queue) = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions.get(&evaluator.client_id)?;
+            if !session.accounts.contains(&evaluator.account) {
+                return None;
+            }
+            let (auth, queue) = session.authorization.as_ref()?;
+            (session.id, auth.revision.clone(), queue.clone())
+        };
+        let (reply, result) = oneshot::channel();
+        queue
+            .try_send(authorization::Query {
+                id: Uuid::new_v4(),
+                check,
+                reply,
+            })
+            .ok()?;
+        let decision = tokio::time::timeout(Duration::from_secs(1), result)
+            .await
+            .ok()?
+            .ok()?;
+        let session = self.current(&evaluator.client_id, id).await?;
+        let auth = &session.authorization.as_ref()?.0;
+        (decision.revision == revision && auth.revision == revision).then_some(decision)
     }
 
     pub(crate) async fn can_send_message(&self, scope: &Scope) -> bool {

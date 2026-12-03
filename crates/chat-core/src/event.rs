@@ -29,6 +29,8 @@ pub struct Event {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ConversationOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authz: Option<crate::permissions::EventAuthorization>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_kind: Option<ConversationKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,

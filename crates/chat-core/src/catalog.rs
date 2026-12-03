@@ -23,6 +23,8 @@ pub struct ToolSpec {
     pub input_schema: Value,
     pub output_schema: Value,
     pub effect: EffectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_role: Option<crate::permissions::Role>,
     #[serde(default)]
     pub usage: String,
 }

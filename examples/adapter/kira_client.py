@@ -46,7 +46,8 @@ class PlatformRejected(Exception):
 
 
 class KiraClient:
-    def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, upload_file=None, send_structured=None):
+    def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, upload_file=None, send_structured=None,
+                 authorization=None, authorize=None, capabilities=(), invoke=None):
         endpoint = urlsplit(base_url)
         if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.path not in ("", "/"):
             raise ValueError("base_url must be the HTTP(S) gateway origin")
@@ -57,6 +58,10 @@ class KiraClient:
         self.send_structured = send_structured
         self.resolve_image = resolve_image
         self.upload_file = upload_file
+        self.authorization = authorization
+        self.authorize = authorize
+        self.capabilities = list(capabilities)
+        self.invoke = invoke
 
     async def run(self, events, on_receipt=None):
         """Run one connection. Supply an async iterator of stable-ID event frames."""
@@ -65,9 +70,14 @@ class KiraClient:
             tools.append("file.upload")
         async with ClientSession(headers=self.headers) as http:
             async with http.ws_connect(self.base_url + "/v1/connect") as socket:
-                await socket.send_json(dict(type="hello", version=1, accounts=self.accounts,
-                                            tools=tools, media={"fetch": self.resolve_image is not None},
-                                            message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)}))
+                hello = dict(type="hello", version=1, accounts=self.accounts,
+                             tools=tools, media={"fetch": self.resolve_image is not None},
+                             message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)})
+                if self.authorization:
+                    hello["authorization"] = self.authorization
+                if self.capabilities:
+                    hello["capabilities"] = self.capabilities
+                await socket.send_json(hello)
                 ack = await asyncio.wait_for(socket.receive_json(), 10)
                 if ack.get("type") != "hello_ack":
                     raise ConnectionError(f"Handshake failed: {ack.get('code')}")
@@ -93,6 +103,12 @@ class KiraClient:
                             await on_receipt(item)
                         elif kind == "error":
                             raise ConnectionError(f"Gateway error: {item.get('code')}")
+                        elif kind == "authz.check":
+                            check = item["check"]
+                            decision = await self.authorize(check) if self.authorize else {
+                                "allowed": False, "role": "guest", "revision": self.authorization["revision"]
+                            }
+                            await socket.send_json(dict(decision, type="authz.result", request_id=item["request_id"]))
                         elif kind in ("action", "media.request"):
                             operation = (self._action(http, socket, item) if kind == "action"
                                          else self._media(socket, item, ack.get("media")))
@@ -131,7 +147,18 @@ class KiraClient:
         args = action["arguments"]
         action_id = action["action_id"]
         message_id = None
+        data = None
         try:
+            if self.authorization:
+                authority = action.get("authorization")
+                if authority is None or self.authorize is None:
+                    raise PlatformRejected("missing authority")
+                decision = await self.authorize(dict(
+                    authority, target={"account": action["account"], "conversation": action["conversation"]},
+                    operation=action["tool"], arguments=args, action_id=action_id,
+                ))
+                if not decision["allowed"] or decision["revision"] != authority["revision"]:
+                    raise PlatformRejected("authorization changed")
             if action["tool"] == "message.send":
                 if self.send_structured and ("parts" in args or "reply_to" in args):
                     message_id = await self.send_structured(action["account"], action["conversation"], args, action_id)
@@ -147,6 +174,8 @@ class KiraClient:
                         raise PlatformRejected("download unavailable or content length did not match")
                     await self.upload_file(action["account"], action["conversation"], args["filename"],
                                            response.content, action_id)
+            elif self.invoke:
+                data = await self.invoke(action)
             else:
                 raise PlatformRejected("unsupported tool")
         except PlatformRejected:
@@ -156,6 +185,8 @@ class KiraClient:
             return
         else:
             result = dict(type="result", action_id=action_id, ok=True)
+            if data is not None:
+                result["data"] = data
             if isinstance(message_id, str):
                 result["data"] = {"message_id": message_id}
             await socket.send_json(result)

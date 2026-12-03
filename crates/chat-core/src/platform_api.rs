@@ -248,6 +248,7 @@ mod tests {
                     input_schema: json!({"type":"object","properties":{"id":{"type":"string"}},
                         "required":["id"],"additionalProperties":false}),
                     output_schema: json!({"type":"string"}),
+                    min_role: None,
                     effect: EffectKind::Read,
                     usage: "Example: {\"id\":\"p1\"}".into(),
                 },

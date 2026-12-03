@@ -269,6 +269,7 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
                 description: "Poll results".into(),
                 input_schema: json!({"type":"object"}),
                 output_schema: json!({"type":"object"}),
+                min_role: None,
                 effect: EffectKind::Read,
                 usage: String::new(),
             },

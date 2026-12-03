@@ -1,3 +1,4 @@
+use crate::platforms::authorization::{Authorization, Decision};
 mod files;
 
 use crate::{
@@ -70,11 +71,24 @@ enum Frame {
         #[serde(default)]
         capabilities: Vec<ToolSpec>,
         #[serde(default)]
+        authorization: Option<Authorization>,
+        #[serde(default)]
         media: MediaCapabilities,
         #[serde(default)]
         message_send: MessageSendCapabilities,
     },
     Event(Event),
+    #[serde(rename = "authz.result")]
+    AuthResult {
+        request_id: Uuid,
+        #[serde(flatten)]
+        decision: Decision,
+    },
+    #[serde(rename = "authz.changed")]
+    AuthChanged {
+        account: String,
+        revision: String,
+    },
     Result {
         action_id: i64,
         ok: bool,
@@ -168,11 +182,37 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         capabilities,
         media,
         mut message_send,
+        authorization,
     }) = serde_json::from_str(&text)
     else {
         send(&mut socket, json!({"type":"error","code":"invalid_hello"})).await;
         return;
     };
+    let valid_revision = |revision: &str| !revision.is_empty() && revision.len() <= 128;
+    let roles = authorization.is_some();
+    let pinned = gateway.inbox.adapter_roles_required(&client).await;
+    if !matches!(pinned, Ok(false)) && !roles
+        || authorization.as_ref().is_some_and(|auth| {
+            auth.routes.len() > 8
+                || auth.conversation_results.len() > 64
+                || auth.version != 1
+                || !valid_revision(&auth.revision)
+                || auth.standard.keys().any(|tool| {
+                    !matches!(
+                        tool.as_str(),
+                        "message.send" | "file.upload" | "media.fetch"
+                    )
+                })
+                || capabilities.iter().any(|spec| spec.min_role.is_none())
+        })
+    {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"invalid_authorization"}),
+        )
+        .await;
+        return;
+    }
     let mut available = HashMap::new();
     if capabilities.len() > 64
         || capabilities.iter().any(|spec| {
@@ -191,6 +231,11 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let Ok(Some(label)) = gateway.inbox.client_label(&client).await else {
         return;
     };
+    if roles && gateway.inbox.require_adapter_roles(&client).await.is_err() {
+        return;
+    }
+    let (authorization_tx, mut authorization_rx) = mpsc::channel(16);
+    let mut checks = HashMap::<Uuid, oneshot::Sender<Decision>>::new();
     let session = Uuid::new_v4();
     let (sender, mut replaced) = oneshot::channel();
     let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
@@ -211,6 +256,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 label,
                 accounts: accounts.clone(),
                 capabilities: available.clone(),
+                authorization: authorization.map(|auth| (auth, authorization_tx)),
             },
         )
         .await;
@@ -228,6 +274,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             "max_image_bytes": MAX_IMAGE_BYTES
         });
     }
+    if roles {
+        ack["authorization"] = json!({"version":1});
+    }
     if send(&mut socket, ack).await {
         tracing::info!(event = "adapter.connected", client_id = %client, media_fetch = media.fetch);
         let mut timer = tokio::time::interval_at(
@@ -235,6 +284,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             Duration::from_secs(15),
         );
         loop {
+            checks.retain(|_, sender| !sender.is_closed());
             results.retain(|_, result| !result.sender.is_closed());
             uploads.retain(|_, upload| !upload.completion.is_closed());
             let next_deadline = uploads.values().map(|upload| upload.deadline).min();
@@ -253,6 +303,15 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
                         || socket.send(Message::Ping(Default::default())).await.is_err() {
                         break;
+                    }
+                }
+                request = authorization_rx.recv(), if roles => {
+                    if let Some(query) = request {
+                        if query.reply.is_closed() || checks.len() >= 32 { continue; }
+                        if !send(&mut socket, json!({
+                            "type":"authz.check","request_id":query.id,"check":query.check
+                        })).await { break; }
+                        checks.insert(query.id, query.reply);
                     }
                 }
                 outbound = pending_actions.recv() => {
@@ -290,7 +349,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             continue;
                         }
                         if Some(spec.effect) != action.effect || !matches_schema(&arguments, &spec.input_schema)
-                            || !matches!(gateway.inbox.can_call_tool(origin, &target, tool, spec.effect).await, Ok(true)) {
+                            || (!roles && !matches!(gateway.inbox.can_call_tool(origin, &target, tool, spec.effect).await, Ok(true))) {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
                         }
@@ -310,8 +369,21 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         let _ = completion.send(ActionStatus::Rejected);
                         continue;
                     }
-                    if !send(&mut socket, json!({"type":"action", "tool":tool, "action_id":id,
-                       "account":action.account, "conversation":action.conversation, "arguments":arguments})).await {
+                    let mut frame = json!({"type":"action", "tool":tool, "action_id":id,
+                       "account":action.account, "conversation":action.conversation, "arguments":arguments});
+                    if roles {
+                        let Some(authority) = action.authority else {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        };
+                        let target = Scope { client_id:client.clone(), account:action.account.clone(), conversation:action.conversation.clone() };
+                        if gateway.platforms.role_revision(&target).await.as_deref() != Some(&authority.revision) {
+                            let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"permission_changed"})));
+                            continue;
+                        }
+                        frame["authorization"] = json!(authority);
+                    }
+                    if !send(&mut socket, frame).await {
                         break;
                     }
                     tracing::info!(event = "action.dispatched", action_id = id, tool);
@@ -365,7 +437,17 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                     let _ = result.send(status);
                                 }
                             }
-                            Ok(Frame::Event(event)) => {
+                            Ok(Frame::AuthResult { request_id, decision }) if roles => {
+                                if let Some(reply) = checks.remove(&request_id) {
+                                    let _ = reply.send(decision);
+                                }
+                            }
+                            Ok(Frame::AuthChanged { account, revision })
+                                if roles && accounts.contains(&account) && valid_revision(&revision) => {
+                                gateway.platforms.role_changed(&client, session, revision).await;
+                            }
+                            Ok(Frame::Event(mut event)) => {
+                                if !roles { event.conversation_options.authz = None; }
                                 let response = handle_event(&gateway, &client, &digest, session, &accounts, &event).await;
                                 if !send(&mut socket, response).await { break; }
                             }

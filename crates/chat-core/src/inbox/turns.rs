@@ -335,6 +335,7 @@ impl Inbox {
                     (&action.origin, &action.tool, action.effect)
                     && !action.client_id.starts_with("host:")
                     && !action.client_id.starts_with("plugin:")
+                    && !self.adapter_roles_required(&action.client_id).await?
                     && !self
                         .can_call_tool(origin, &action.target(), tool, effect)
                         .await?

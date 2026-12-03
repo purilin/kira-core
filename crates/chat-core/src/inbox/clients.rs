@@ -162,3 +162,63 @@ impl Inbox {
             .bind(&origin.client_id).bind(&origin.account).bind(tool).fetch_one(&self.0).await
     }
 }
+
+impl Inbox {
+    pub async fn require_adapter_roles(&self, client_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO role_adapters VALUES (?) ON CONFLICT DO NOTHING")
+            .bind(client_id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn adapter_roles_required(&self, client_id: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM role_adapters WHERE client_id=?)")
+            .bind(client_id)
+            .fetch_one(&self.0)
+            .await
+    }
+
+    pub async fn action_actors(&self, action_id: i64) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT DISTINCT e.payload ->> '$.actor'
+            FROM actions a JOIN turn_events t ON t.turn_id=a.event_seq JOIN events e ON e.seq=t.event_seq
+            WHERE a.action_id=? AND NOT EXISTS (
+                SELECT 1 FROM contact_claims c WHERE c.event_seq=a.event_seq)
+            ORDER BY 1 LIMIT 33")
+            .bind(action_id).fetch_all(&self.0).await
+    }
+}
+
+impl Inbox {
+    pub async fn action_is_private(&self, id: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT coalesce(e.payload ->> '$.conversation_kind'='direct',0)
+            FROM actions a JOIN events e ON e.seq=a.event_seq WHERE a.action_id=?",
+        )
+        .bind(id)
+        .fetch_one(&self.0)
+        .await
+    }
+
+    pub async fn step_actions(
+        &self,
+        turn: i64,
+        step: i64,
+    ) -> Result<Vec<(usize, crate::turn::Action)>, sqlx::Error> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT ordinal,json_set(payload,'$.action_id',action_id)
+            FROM actions WHERE event_seq=? AND step_no=? ORDER BY ordinal",
+        )
+        .bind(turn)
+        .bind(step)
+        .fetch_all(&self.0)
+        .await?;
+        rows.into_iter()
+            .map(|(ordinal, payload)| {
+                serde_json::from_str(&payload)
+                    .map(|action| (ordinal as usize, action))
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+            })
+            .collect()
+    }
+}

@@ -19,6 +19,7 @@ impl Plugin for Text {
             description: "Count the Unicode code points in text.".into(),
             usage: String::new(),
             effect: EffectKind::Read,
+            min_role: None,
             input_schema: json!({"type":"object","properties":{"text":{"type":"string"}},
                 "required":["text"],"additionalProperties":false}),
             output_schema: json!({"type":"object","properties":{"length":{"type":"integer"}},

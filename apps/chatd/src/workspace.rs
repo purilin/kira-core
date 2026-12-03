@@ -38,6 +38,7 @@ impl Workspace {
     pub(crate) fn upload_spec() -> ToolSpec {
         ToolSpec {
             id: Self::UPLOAD.into(), category: "files".into(), effect: EffectKind::Write,
+            min_role: None,
             description: "Upload a file from the shared workspace to the current conversation.".into(),
             usage: "Use a relative path. Confirm that a prior write succeeded before uploading the same path.".into(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","maxLength":1024}},"required":["path"],"additionalProperties":false}),
@@ -71,6 +72,7 @@ impl Workspace {
             description: description.into(),
             usage: "Shared by all Kira conversations. Use a relative path.".into(),
             effect,
+            min_role: None,
             input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
             output_schema: json!({"type":"object"}),
         };

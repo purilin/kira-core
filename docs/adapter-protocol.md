@@ -116,3 +116,11 @@ Core 把派生文字限制在每段至多 1400 UTF-8 字节，继续按段数、
 `chatd clients grant-local-read LABEL ACCOUNT TOOL` 为这个适配器账号开放一个已知的只读工具。
 每次执行时，来源与目标必须是同一个账号下的同一个会话，当前连接也必须声明该工具为
 `read`。撤销使用 `ungrant-local-read`。其他作用域仍需要精确授权。模型用 `platform_docs` 查阅已授权的平台操作，并用 `platform_call` 调用。历史查询、公网搜索等本地工具可以在相关请求里直接提供，也可以通过 `tools_find` 查找。
+
+### 用户角色
+
+适配器可在 `hello` 声明 `authorization:{"version":1,"revision":"r1","standard":{"message.send":"guest"}}`，扩展能力各声明 `min_role`。角色由低到高为 `guest`、`user`、`admin`。平台为事件附加 `authz:{"role":"user","revision":"r1"}`。策略改变时发送 `{"type":"authz.changed","account":"bot","revision":"r2"}`，修订适用于当前连接的整个清单。
+
+Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数组、目标、操作、参数和动作号。判断整组发言人，返回最低角色及交集许可。空发言人数组表示 Kira 主动执行。查询宿主工具角色使用操作 `core.role`。适配器回复 `{"type":"authz.result","request_id":"同一请求ID","role":"user","allowed":true,"revision":"r2"}`。角色模式的 `action.authorization` 带来源、主体和修订，适配器根据实际参数在执行前再次检查。宿主管理员可在 `[permissions.internal]` 启用 `mode="roles"`，通过 `min_role` 和 `trusted_role_ceiling` 两个子表管理本地工具。
+
+角色模式的 `authorization.routes` 可声明最多八个允许访问的目标，每项包含 `client_id`、`account`、`conversation`。两端均启用角色模式时，由双方分别确认该目标与操作。同一连接的 `authorization.conversation_results` 可列出允许结果进入群聊上下文的能力 ID。
