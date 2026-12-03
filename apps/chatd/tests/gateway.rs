@@ -96,6 +96,15 @@ fn authenticated_websocket_preserves_receipts_across_session_replacement() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_completion_dispatches_three_sends() {
+    exercise_three_sends(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_adapter_rechecks_permissions_before_each_send() {
+    exercise_three_sends(true).await;
+}
+
+async fn exercise_three_sends(managed: bool) {
     use axum::{Json, Router, routing::post};
     use serde_json::{Value, json};
     use tungstenite::{Message, client::IntoClientRequest};
@@ -186,10 +195,13 @@ async fn one_completion_dispatches_three_sends() {
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
     }
+    let mut hello = json!({"type":"hello","version":1,"accounts":["a"],"tools":["message.send"]});
+    if managed {
+        hello["authorization"] =
+            json!({"version":1,"revision":"r1","standard":{"message.send":"user"}});
+    }
     socket
-        .send(Message::Text(
-            r#"{"type":"hello","version":1,"accounts":["a"],"tools":["message.send"]}"#.into(),
-        ))
+        .send(Message::Text(hello.to_string().into()))
         .unwrap();
     assert!(
         socket
@@ -199,7 +211,14 @@ async fn one_completion_dispatches_three_sends() {
             .unwrap()
             .contains("hello_ack")
     );
-    socket.send(Message::Text(r#"{"type":"event","account":"a","conversation":"room","external_event_id":"1","kind":"message","actor":"test","hint":"wake","delivery":"conversational","conversation_kind":"direct","content":{}}"#.into())).unwrap();
+    let mut event = json!({"type":"event","account":"a","conversation":"room","external_event_id":"1",
+        "kind":"message","actor":"test","hint":"wake","delivery":"conversational","conversation_kind":"direct","content":{}});
+    if managed {
+        event["authz"] = json!({"role":"user","revision":"r1"});
+    }
+    socket
+        .send(Message::Text(event.to_string().into()))
+        .unwrap();
     assert!(
         socket
             .read()
@@ -211,6 +230,38 @@ async fn one_completion_dispatches_three_sends() {
     let mut ids = std::collections::HashSet::new();
     let mut last_ack = None;
     for part in 1..=3 {
+        if managed {
+            let check: Value =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(check["type"], "authz.check");
+            assert_eq!(check["check"]["operation"], "message.send");
+            assert_eq!(check["check"]["actors"], json!(["test"]));
+            let declined = part == 2;
+            if declined {
+                socket
+                    .send(Message::Text(
+                        json!({"type":"authz.changed","account":"a","revision":"r2"})
+                            .to_string()
+                            .into(),
+                    ))
+                    .unwrap();
+            }
+            socket.send(Message::Text(json!({
+                "type":"authz.result","request_id":check["request_id"],"allowed":true,
+                "role":if declined {"guest"} else {"user"},"revision":if declined {"r2"} else {"r1"}
+            }).to_string().into())).unwrap();
+            if declined {
+                let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() else {
+                    panic!("local socket")
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(1500)))
+                    .unwrap();
+                assert!(matches!(socket.read(), Err(tungstenite::Error::Io(_))));
+                provider_server.abort();
+                return;
+            }
+        }
         let action: Value =
             serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
         if let Some(sent) = last_ack {

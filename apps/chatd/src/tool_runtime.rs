@@ -411,6 +411,25 @@ impl CatalogProvider for ToolRuntime {
         let Ok(managed) = self.inbox.adapter_roles_required(&scope.client_id).await else {
             return false;
         };
+        if tool == "message_send" {
+            if !managed {
+                return true;
+            }
+            let Some(minimum) = self.platforms.minimum(scope, "message.send").await else {
+                return false;
+            };
+            let revision = self.platforms.role_revision(scope).await;
+            return revision.is_some()
+                && events.iter().all(|event| {
+                    event
+                        .conversation_options
+                        .authz
+                        .as_ref()
+                        .filter(|auth| revision.as_deref() == Some(&auth.revision))
+                        .map_or(chat_core::permissions::Role::Guest, |auth| auth.role)
+                        >= minimum
+                });
+        }
         if policy.mode == Mode::Legacy && (tool != "image_open" || !managed) {
             return true;
         }
@@ -508,13 +527,17 @@ impl CatalogProvider for ToolRuntime {
                     arguments: None,
                     action_id: None,
                 };
+                let routed = !managed
+                    || tool.spec.min_role.is_none()
+                    || self.platforms.route_is_open(scope, &tool.target).await;
                 let origin_allows = !managed
                     || self
                         .platforms
                         .check(scope, check())
                         .await
                         .is_some_and(|d| d.allowed);
-                origin_allows
+                routed
+                    && origin_allows
                     && if let Some(min) = tool.spec.min_role {
                         self.platforms
                             .check(&tool.target, check())

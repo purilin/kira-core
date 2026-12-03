@@ -559,9 +559,12 @@ where
     let mut sent = false;
     let mut prepared = false;
     let allow_images = catalog_for
-            .permits_builtin(&origin, &unread, "image_open")
-            .await;
+        .permits_builtin(&origin, &unread, "image_open")
+        .await;
     let on_demand = allow_images && driver.opens_images_on_demand();
+    let allow_send = catalog_for
+        .permits_builtin(&origin, &unread, "message_send")
+        .await;
     let allow_wait = catalog_for
         .permits_builtin(&origin, &unread, "attention_watch")
         .await;
@@ -573,6 +576,14 @@ where
 
     while attempts < settings.0.max_model_calls && remaining > 0 {
         let step_no = exchanges.len();
+        if step_no > 0
+            && allow_images
+            && !catalog_for
+                .permits_builtin(&origin, &unread, "image_open")
+                .await
+        {
+            break;
+        }
         if step_no > 0 {
             let image_invalid = inbox
                 .turn_images_invalidated(pending.seq)
@@ -686,6 +697,9 @@ where
                 schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
             });
         }
+        if !allow_send {
+            offered.retain(|tool| tool.name != "message_send");
+        }
         if !allow_wait {
             offered.retain(|tool| tool.name != "attention_watch");
         }
@@ -755,7 +769,8 @@ where
         for call in &step.calls {
             *ids.entry(call.id.as_deref()).or_insert(0) += 1;
         }
-        let plain_reply = (!proactive
+        let plain_reply = (allow_send
+            && !proactive
             && request.accepts_plain_reply()
             && !step.incomplete
             && step.calls.is_empty()
