@@ -268,6 +268,20 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
     let turn = Turn::default();
     let attention = Attention::default();
     let inbox = Inbox::open(&path).await.unwrap();
+    inbox.issue("a", "source", "source-digest").await.unwrap();
+    inbox
+        .issue("beta", "target", "target-digest")
+        .await
+        .unwrap();
+    let origin = Scope {
+        client_id: "a".into(),
+        account: "a".into(),
+        conversation: "room".into(),
+    };
+    inbox
+        .set_tool_grant(&origin, &catalog.tools[0].target, "poll.get", true)
+        .await
+        .unwrap();
     let mut event = event("a");
     event.hint = Hint::Wake;
     inbox.publish("a", &event).await.unwrap();
@@ -384,4 +398,54 @@ async fn history_search_filters_and_paginates_within_one_conversation() {
     let second = inbox.search_history(&scope, &filters).await.unwrap();
     assert_eq!(second["entries"][0]["text"], "中文第一条");
     assert!(second["next_before"].is_null());
+}
+
+#[tokio::test]
+async fn local_read_grants_never_cross_a_conversation_or_authorize_writes() {
+    use chat_core::catalog::{EffectKind, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("state.sqlite3"))
+        .await
+        .unwrap();
+    db.issue("client", "test", "digest").await.unwrap();
+    let origin = Scope {
+        client_id: "client".into(),
+        account: "bot".into(),
+        conversation: "one".into(),
+    };
+    let next = Scope {
+        conversation: "two".into(),
+        ..origin.clone()
+    };
+    db.set_same_scope_read("client", "bot", "poll.get", true)
+        .await
+        .unwrap();
+    assert!(
+        db.can_call_tool(&origin, &origin, "poll.get", EffectKind::Read)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.can_call_tool(&next, &next, "poll.get", EffectKind::Read)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.can_call_tool(&origin, &next, "poll.get", EffectKind::Read)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.can_call_tool(&origin, &origin, "poll.get", EffectKind::Write)
+            .await
+            .unwrap()
+    );
+    db.set_same_scope_read("client", "bot", "poll.get", false)
+        .await
+        .unwrap();
+    assert!(
+        !db.can_call_tool(&origin, &origin, "poll.get", EffectKind::Read)
+            .await
+            .unwrap()
+    );
 }

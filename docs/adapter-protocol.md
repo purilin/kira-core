@@ -100,3 +100,18 @@ Core 收件时间。离线补发允许携带原消息时间，排队和防重仍
 `external_event_id`。语音段可携带 `transcript:{"source":"adapter_asr","text":"…"}`，
 也支持 `source:"platform"`。模型会看到带来源的转写；没有转写时会看到语音占位。
 参考客户端的可选 `send_structured` 回调接收完整的 arguments。
+
+### 语音转写与文件摘录
+
+音频和文件的原件由适配器管理。Core 可以显示可选的派生文字，路径、下载地址和二进制无须写进消息。音频用 `transcript:{"source":"adapter_asr","text":"会议延到十点"}`，文件用 `excerpt:{"source":"adapter","text":"讨论投票结果"}`。两类来源也可填 `platform`，表示文字由平台提供。文件段还可声明 `name`、`mime`、`size_bytes`，音频段还可声明 `mime`、`duration_ms`。适配器保留不透明的 `media_ref`。
+
+Core 把派生文字限制在每段至多 1400 UTF-8 字节，继续按段数、当前回合和历史的总字节限制裁切。未提供可用文字时会呈现语音或附件占位。编辑替代旧版本，撤回原始消息同时使其编辑版本的转写和摘录失效。本会话的 `history_search` 可以检索这些派生文字。沉默入库不触发下载或转写，现有媒体拉取协议继续用于图像。需要自行运行 ASR 的适配器可以通过原生接入能力先取得文字，再按约定上报；Core 里的 ASR 供应商和音频拉取留待单独协商。
+
+可用相同的 JSONL 帧验证任意语言编写的适配器。[支持编辑与撤回的附件样例](../examples/adapter/fixtures/attachment-text-v1.jsonl)
+
+### 同会话的只读授权
+
+`chatd clients grant-local-read LABEL ACCOUNT TOOL` 为这个适配器账号开放一个已知的只读工具。
+每次执行时，来源与目标必须是同一个账号下的同一个会话，当前连接也必须声明该工具为
+`read`。撤销使用 `ungrant-local-read`。其他作用域仍需要精确授权。工具目录在相关请求中
+可以直接提供历史查询和公网搜索，也可以按场景通过 `tools_find` 搜索授权工具。

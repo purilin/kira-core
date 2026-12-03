@@ -189,6 +189,9 @@ impl ToolRuntime {
 }
 
 impl CatalogProvider for ToolRuntime {
+    fn independent_outbox(&self) -> bool {
+        true
+    }
     fn contact_person(&self, scope: &Scope) -> Option<String> {
         self.settings
             .borrow()
@@ -224,6 +227,14 @@ impl CatalogProvider for ToolRuntime {
                 config.social_contact.uses_relationships(),
             )
         };
+        if person.starts_with("followup:") {
+            let now_ms =
+                (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+            return matches!(
+                self.inbox.follow_up_available(person, scope, now_ms).await,
+                Ok(true)
+            ) && self.platforms.can_send_message(scope).await;
+        }
         if !configured
             && (!automatic
                 || !matches!(
@@ -258,7 +269,12 @@ impl CatalogProvider for ToolRuntime {
             .tool_grants(scope)
             .await
             .map_err(|error| error.to_string())?;
-        let (platforms, capabilities) = self.platforms.available(grants).await;
+        let local_reads = self
+            .inbox
+            .same_scope_reads(scope)
+            .await
+            .map_err(|err| err.to_string())?;
+        let (platforms, capabilities) = self.platforms.available(grants, scope, local_reads).await;
         let mut tools: Vec<_> = capabilities
             .into_iter()
             .map(|cap| CatalogTool {
@@ -410,7 +426,12 @@ fn history_spec() -> ToolSpec {
 
 fn tool_name(namespace: &str, scope: &Scope, id: &str) -> String {
     let key = json!([scope.client_id, scope.account, scope.conversation, id]).to_string();
-    format!("{namespace}_{}", &digest(&key)[..24])
+    let slug: String = id
+        .chars()
+        .take(24)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{namespace}_{slug}_{}", &digest(&key)[..24])
 }
 
 fn search_spec() -> ToolSpec {

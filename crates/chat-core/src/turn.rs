@@ -3,7 +3,7 @@ use crate::{
     catalog::{Catalog, CatalogTool, Scope, contact_tools, matches_schema, offer_tools},
     config::{Attention, Budget, Turn},
     context::{HistoryItem, TurnContext},
-    inbox::Inbox,
+    inbox::{Inbox, MemoryDependencies},
     media::{ImageRequest, ImageSource, ImageStatus, OpenImages, TurnMedia, parse_image_id},
     model::{ModelRequest, ToolExchange, context_metadata},
 };
@@ -14,6 +14,7 @@ use std::{collections::HashMap, future::Future};
 
 pub(crate) struct StepCommit<'a> {
     pub image_sources: &'a [ImageSource],
+    pub memory_dependencies: &'a MemoryDependencies,
     pub step_no: i64,
     pub proactive: bool,
     pub keep_focus: bool,
@@ -36,6 +37,9 @@ pub(crate) enum Effect {
     Remember { thought: String, hours: u32 },
     Preference(ContactPreference),
     Relationship { reason: String, invited: bool },
+    Memory(crate::inbox::MemoryProposal),
+    FollowUp(crate::inbox::FollowUpIntent),
+    FollowUpClose(i64),
     Skip(&'static str),
 }
 
@@ -47,7 +51,10 @@ impl Effect {
             Self::Watch(_)
             | Self::Remember { .. }
             | Self::Preference(_)
-            | Self::Relationship { .. } => "succeeded",
+            | Self::Relationship { .. }
+            | Self::Memory(_)
+            | Self::FollowUp(_)
+            | Self::FollowUpClose(_) => "succeeded",
             Self::Skip(reason) => reason,
         }
     }
@@ -204,6 +211,9 @@ impl ActionStatus {
 }
 
 pub trait CatalogProvider {
+    fn independent_outbox(&self) -> bool {
+        false
+    }
     fn contact_person(&self, _scope: &Scope) -> Option<String> {
         None
     }
@@ -323,7 +333,9 @@ where
     Fut: Future<Output = ActionStatus>,
 {
     let (day, proactive_due) = schedule;
-    if drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await? {
+    if !catalog_for.independent_outbox()
+        && drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await?
+    {
         return Ok(TurnOutcome::ActionRecorded);
     }
     let (pending, batch, proactive, mut exchanges, mut attempts) =
@@ -373,7 +385,7 @@ where
         };
     let timezone = catalog_for.timezone();
     let mut recent = inbox
-        .recent_context(&pending, &timezone)
+        .recent_context(&pending, &timezone, settings.0)
         .await
         .map_err(|e| e.to_string())?;
     let unread: Vec<_> = batch.iter().map(|entry| entry.event.clone()).collect();
@@ -391,11 +403,48 @@ where
     );
     let direct_chat = pending.event.kind == "message"
         && batch.iter().all(|entry| {
-            matches!(
-                entry.event.conversation_options.conversation_kind,
-                Some(crate::event::ConversationKind::Direct)
-            )
+            entry.event.actor == pending.event.actor
+                && matches!(
+                    entry.event.conversation_options.conversation_kind,
+                    Some(crate::event::ConversationKind::Direct)
+                )
         });
+    let mut memory_dependencies = MemoryDependencies::default();
+    if direct_chat {
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        for fact in inbox
+            .recall_memory(&origin, &pending.event.actor, now_ms)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            memory_dependencies.facts.push(fact.fact_id);
+            recent.push(HistoryItem {
+                role: "remembered_fact",
+                content: json!({"topic":fact.topic,"value":fact.value,"source_seq":fact.source_seq}),
+            });
+        }
+        if let Some(summary) = inbox
+            .memory_summary(&origin, &pending.event.actor)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            memory_dependencies.summary = Some((summary.job_id, summary.through_seq));
+            recent.push(HistoryItem {
+                role: "conversation_summary",
+                content: json!(summary.text),
+            });
+        }
+        let follow_ups = inbox
+            .list_follow_ups(&origin, &pending.event.actor, now_ms)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !follow_ups.is_empty() {
+            recent.push(HistoryItem {
+                role: "pending_follow_ups",
+                content: json!({"items":follow_ups,"usage":"Close a matching follow-up if the person reports the outcome or cancels it."}),
+            });
+        }
+    }
     let contact_person = if direct_chat {
         catalog_for
             .contact_person(&origin)
@@ -425,6 +474,43 @@ where
     };
     let catalog = catalog_for.for_scope(&origin).await?;
     let mut selection = resume_selection(&catalog, &exchanges);
+    if exchanges.is_empty() && settings.0.max_visible_tools >= 5 {
+        let text = pending.event.content.to_string().to_lowercase();
+        let desired = [
+            (
+                "history_search",
+                &[
+                    "历史",
+                    "上次",
+                    "刚才说",
+                    "之前说",
+                    "翻聊天",
+                    "history",
+                    "earlier conversation",
+                    "last time",
+                ][..],
+            ),
+            (
+                "web_search",
+                &[
+                    "联网",
+                    "网上查",
+                    "搜一下",
+                    "网上搜",
+                    "web search",
+                    "search the web",
+                    "look up online",
+                ][..],
+            ),
+        ];
+        for (name, cues) in desired {
+            if cues.iter().any(|cue| text.contains(cue))
+                && let Some(tool) = catalog.tools.iter().find(|tool| tool.model_name == name)
+            {
+                selection.push(tool.clone());
+            }
+        }
+    }
     let mut remaining = settings
         .0
         .max_tool_calls
@@ -437,13 +523,18 @@ where
 
     while attempts < settings.0.max_model_calls && remaining > 0 {
         let step_no = exchanges.len();
-        if step_no > 0
-            && inbox
+        if step_no > 0 {
+            let image_invalid = inbox
                 .turn_images_invalidated(pending.seq)
                 .await
-                .map_err(|e| e.to_string())?
-        {
-            break;
+                .map_err(|e| e.to_string())?;
+            let memory_invalid = inbox
+                .turn_memory_invalidated(pending.seq)
+                .await
+                .map_err(|e| e.to_string())?;
+            if image_invalid || memory_invalid {
+                break;
+            }
         }
         if !inbox
             .reserve_cloud_call(day, proactive, budget)
@@ -543,6 +634,9 @@ where
                 schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
             });
         }
+        if direct_chat && offered.len() < limit {
+            offered.push(crate::catalog::memory_tool());
+        }
         if contact_person.is_some() {
             offered.extend(
                 contact_tools()
@@ -590,6 +684,7 @@ where
                                 contact_person: None,
                                 presented_thought: None,
                                 image_sources: &[],
+                                memory_dependencies: &MemoryDependencies::default(),
                             },
                         )
                         .await
@@ -689,7 +784,11 @@ where
                 incomplete = step.incomplete
             );
         }
-        inbox
+        let mut source_dependencies = crate::media::derived_sources(&batch, &recent);
+        if let Some(media) = &media {
+            source_dependencies.extend_from_slice(&media.sources);
+        }
+        let applied = inbox
             .finish_turn(
                 &pending,
                 &batch,
@@ -706,12 +805,25 @@ where
                         .as_ref()
                         .filter(|_| step_no == 0 && !step.incomplete)
                         .map(|(id, _)| *id),
-                    image_sources: media.as_ref().map_or(&[], |input| &input.sources),
+                    image_sources: &source_dependencies,
+                    memory_dependencies: &memory_dependencies,
                 },
             )
             .await
             .map_err(|e| e.to_string())?;
-        sent |= drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await?;
+        if !applied {
+            tracing::info!(
+                event = "turn.memory_source_invalid",
+                turn_id = pending.seq,
+                step_no
+            );
+            break;
+        }
+        if catalog_for.independent_outbox() {
+            sent |= has_actions;
+        } else {
+            sent |= drain_outbox(inbox, catalog_for, settings.1, &mut dispatch).await?;
+        }
         if !continue_turn {
             break;
         }
@@ -769,13 +881,22 @@ fn selection_from_exchange(catalog: &Catalog, exchange: &ToolExchange) -> Vec<Ca
             continue;
         }
         for item in result["data"].as_array().into_iter().flatten() {
-            if let Some(tool) = catalog
-                .tools
+            if let Some(tool) = catalog.tools.iter().find(|tool| {
+                item["tool"].as_str().is_some_and(|name| {
+                    name == tool.model_name
+                        || tool
+                            .model_name
+                            .split_once('_')
+                            .zip(tool.model_name.rsplit_once('_'))
+                            .is_some_and(|((prefix, _), (_, suffix))| {
+                                matches!(prefix, "platform" | "local")
+                                    && suffix.len() == 24
+                                    && name == format!("{prefix}_{suffix}")
+                            })
+                })
+            }) && !selected
                 .iter()
-                .find(|tool| item["tool"] == tool.model_name)
-                && !selected
-                    .iter()
-                    .any(|existing: &CatalogTool| existing.model_name == tool.model_name)
+                .any(|existing: &CatalogTool| existing.model_name == tool.model_name)
             {
                 selected.push(tool.clone());
             }
@@ -859,6 +980,26 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
             .map_or(Effect::Skip("invalid_arguments"), |id| {
                 Effect::Found(json!({"id":id,"image_status":"requested"}))
             }),
+        "memory_manage" => {
+            let Some(mut params) = args.as_object().cloned() else {
+                return Effect::Skip("invalid_arguments");
+            };
+            let operation = params.remove("operation");
+            let params = Value::Object(params);
+            match operation.as_ref().and_then(Value::as_str) {
+                Some("remember") => serde_json::from_value(params)
+                    .map_or(Effect::Skip("invalid_arguments"), Effect::Memory),
+                Some("schedule") => serde_json::from_value(params)
+                    .map_or(Effect::Skip("invalid_arguments"), Effect::FollowUp),
+                Some("close") if params.as_object().is_some_and(|args| args.len() == 1) => {
+                    params["id"]
+                        .as_i64()
+                        .filter(|id| *id > 0)
+                        .map_or(Effect::Skip("invalid_arguments"), Effect::FollowUpClose)
+                }
+                _ => Effect::Skip("invalid_arguments"),
+            }
+        }
         "contact_remember" => {
             let text = args["thought"].as_str().map(str::trim);
             match (
@@ -943,44 +1084,59 @@ where
     Fut: Future<Output = ActionStatus>,
 {
     let mut sent = false;
-    while let Some((turn_id, step_no, ordinal, action, contact_person)) = inbox
-        .claim_action(attention)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        let action_id = action.action_id;
-        let result = if let Some(person) = contact_person {
-            if runtime.contact_available(&person, &action.target()).await
-                && inbox
-                    .contact_current(turn_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-            {
-                dispatch(action).await
-            } else {
-                ActionStatus::Rejected
-            }
-        } else {
-            dispatch(action).await
-        };
-        if matches!(result, ActionStatus::Deferred) {
-            sent = true;
-            continue;
-        }
-        inbox
-            .record_action(action_id, &result)
-            .await
-            .map_err(|e| e.to_string())?;
-        runtime.after_tool(action_id, &result);
-        tracing::info!(
-            event = "tool.completed",
-            turn_id,
-            step_no,
-            ordinal,
-            action_id,
-            status = result.as_str()
-        );
+    while run_outbox_once(inbox, runtime, attention, &mut *dispatch).await? {
         sent = true;
     }
     Ok(sent)
+}
+
+pub async fn run_outbox_once<F, Fut>(
+    inbox: &Inbox,
+    runtime: &impl CatalogProvider,
+    attention: &Attention,
+    mut dispatch: F,
+) -> Result<bool, String>
+where
+    F: FnMut(Action) -> Fut,
+    Fut: Future<Output = ActionStatus>,
+{
+    let Some((turn_id, step_no, ordinal, action, contact_person)) = inbox
+        .claim_action(attention)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    let action_id = action.action_id;
+    let result = if let Some(person) = contact_person {
+        if runtime.contact_available(&person, &action.target()).await
+            && inbox
+                .contact_current(turn_id)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            dispatch(action).await
+        } else {
+            ActionStatus::Rejected
+        }
+    } else {
+        dispatch(action).await
+    };
+    if matches!(result, ActionStatus::Deferred) {
+        return Ok(true);
+    }
+    inbox
+        .record_action(action_id, &result)
+        .await
+        .map_err(|e| e.to_string())?;
+    runtime.after_tool(action_id, &result);
+    tracing::info!(
+        event = "tool.completed",
+        turn_id,
+        step_no,
+        ordinal,
+        action_id,
+        status = result.as_str()
+    );
+    Ok(true)
 }

@@ -1,0 +1,372 @@
+mod configuration;
+mod events;
+
+use crate::platforms::PlatformSessions;
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
+};
+use chat_core::{
+    config::Config,
+    inbox::{Inbox, MemoryIdentity},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{path::PathBuf, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::sync::watch;
+
+#[derive(Clone)]
+struct Credentials {
+    read: [u8; 32],
+    write: Option<[u8; 32]>,
+}
+
+impl Credentials {
+    fn load() -> Result<Self, &'static str> {
+        fn token(name: &str) -> Result<Option<[u8; 32]>, &'static str> {
+            let Ok(value) = std::env::var(name) else {
+                return Ok(None);
+            };
+            if value.len() < 32 || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err("admin token must contain at least 32 visible ASCII characters");
+            }
+            Ok(Some(Sha256::digest(value).into()))
+        }
+
+        let read = token("CHATD_ADMIN_READ_TOKEN")?.ok_or("CHATD_ADMIN_READ_TOKEN is required")?;
+        let write = token("CHATD_ADMIN_WRITE_TOKEN")?;
+        if write.is_some_and(|value| bool::from(value.ct_eq(&read))) {
+            return Err("admin read and write tokens must be distinct");
+        }
+        Ok(Self { read, write })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AdminState {
+    inbox: Inbox,
+    platforms: PlatformSessions,
+    config_path: PathBuf,
+    active: watch::Receiver<(Config, String)>,
+    patch_lock: Arc<tokio::sync::Mutex<()>>,
+    streams: Arc<tokio::sync::Semaphore>,
+}
+
+pub(crate) fn router(
+    inbox: Inbox,
+    platforms: PlatformSessions,
+    config_path: PathBuf,
+    active: watch::Receiver<(Config, String)>,
+) -> Result<Router, &'static str> {
+    let credentials = Credentials::load()?;
+    let state = AdminState {
+        inbox,
+        platforms,
+        config_path,
+        active,
+        patch_lock: Default::default(),
+        streams: Arc::new(tokio::sync::Semaphore::new(16)),
+    };
+    Ok(Router::new()
+        .route("/admin/v1/status", get(status))
+        .route("/admin/v1/adapters", get(adapters))
+        .route("/admin/v1/budget", get(budget))
+        .route("/admin/v1/turns", get(turns))
+        .route("/admin/v1/turns/{id}", get(turn))
+        .route("/admin/v1/actions/{id}", get(action))
+        .route("/admin/v1/events/{id}", get(event))
+        .route("/admin/v1/events", get(events::observe))
+        .route(
+            "/admin/v1/config",
+            get(configuration::view).merge(patch(configuration::update)),
+        )
+        .route("/admin/v1/config/schema", get(configuration::schema))
+        .route("/admin/v1/memories", get(memories))
+        .route("/admin/v1/memories/{id}/forget", post(forget))
+        .route("/admin/v1/identities/link", post(link_identity))
+        .route("/admin/v1/identities/unlink", post(unlink_identity))
+        .route("/admin/v1/jobs", get(jobs))
+        .route("/admin/v1/jobs/{id}/retry", post(retry))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn_with_state(credentials, authorize))
+        .with_state(state))
+}
+
+async fn authorize(State(keys): State<Credentials>, request: Request, next: Next) -> Response {
+    let key = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .map(|token| <[u8; 32]>::from(Sha256::digest(token)));
+    let Some(key) = key else {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let write = keys
+        .write
+        .is_some_and(|candidate| bool::from(candidate.ct_eq(&key)));
+    if !write && !bool::from(keys.read.ct_eq(&key)) {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        if !write {
+            return ApiError::new(StatusCode::FORBIDDEN, "read_only").into_response();
+        }
+        if request.headers().contains_key(header::ORIGIN) && !same_origin(&request) {
+            return ApiError::new(StatusCode::FORBIDDEN, "origin_rejected").into_response();
+        }
+    }
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+}
+
+fn same_origin(request: &Request) -> bool {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<axum::http::Uri>().ok());
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    origin.zip(host).is_some_and(|(origin, host)| {
+        origin.scheme_str() == Some("http")
+            && origin.path() == "/"
+            && origin.query().is_none()
+            && origin
+                .authority()
+                .is_some_and(|authority| authority.as_str() == host)
+    })
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, &'static str);
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str) -> Self {
+        Self(status, code)
+    }
+    fn internal<T>(_: T) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+    }
+    fn not_found() -> Self {
+        Self(StatusCode::NOT_FOUND, "not_found")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(json!({"error":{"code":self.1,"request_id":uuid::Uuid::new_v4()}})),
+        )
+            .into_response()
+    }
+}
+
+type ApiResponse = Result<Json<Value>, ApiError>;
+
+fn day_now() -> String {
+    time::OffsetDateTime::now_utc().date().to_string()
+}
+
+async fn status(State(state): State<AdminState>) -> ApiResponse {
+    let mut metrics = state
+        .inbox
+        .admin_status(&day_now())
+        .await
+        .map_err(ApiError::internal)?;
+    let active = state.active.borrow();
+    metrics["oldest_pending_age_ms"] = json!(
+        metrics["oldest_pending_received_ms"]
+            .as_i64()
+            .map(|at| now_ms().saturating_sub(at).max(0))
+    );
+    metrics["version"] = json!(env!("CARGO_PKG_VERSION"));
+    metrics["config_revision"] = json!(&active.1);
+    metrics["timezone"] = json!(&active.0.social_contact.timezone);
+    Ok(Json(metrics))
+}
+
+async fn budget(State(state): State<AdminState>) -> ApiResponse {
+    let now = time::OffsetDateTime::now_utc();
+    let metrics = state
+        .inbox
+        .admin_status(&now.date().to_string())
+        .await
+        .map_err(ApiError::internal)?;
+    let mut result = metrics["budget"].clone();
+    let active = state.active.borrow();
+    result["limit"] = json!(active.0.budget.total_cloud_calls_per_day);
+    result["memory_limit"] = json!(active.0.memory.semantic_calls_per_day);
+    result["proactive_limit"] = json!(active.0.budget.proactive_cloud_calls_per_day);
+    result["reset_at_ms"] = json!(
+        now.date()
+            .next_day()
+            .unwrap()
+            .midnight()
+            .assume_utc()
+            .unix_timestamp()
+            * 1000
+    );
+    Ok(Json(result))
+}
+
+async fn adapters(State(state): State<AdminState>) -> Json<Value> {
+    Json(json!({"items":state.platforms.admin_adapters().await, "next_cursor":null}))
+}
+
+#[derive(Deserialize)]
+struct Page {
+    cursor: Option<i64>,
+    limit: Option<u32>,
+}
+impl Page {
+    fn limit(&self) -> u32 {
+        self.limit.unwrap_or(25).clamp(1, 99)
+    }
+}
+
+async fn turns(State(state): State<AdminState>, Query(page): Query<Page>) -> ApiResponse {
+    Ok(Json(
+        state
+            .inbox
+            .admin_turns(page.cursor, page.limit())
+            .await
+            .map_err(ApiError::internal)?,
+    ))
+}
+
+async fn turn(State(state): State<AdminState>, Path(id): Path<i64>) -> ApiResponse {
+    state
+        .inbox
+        .admin_turn(id)
+        .await
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
+}
+
+async fn action(State(state): State<AdminState>, Path(id): Path<i64>) -> ApiResponse {
+    state
+        .inbox
+        .admin_action(id)
+        .await
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
+}
+
+async fn event(State(state): State<AdminState>, Path(id): Path<i64>) -> ApiResponse {
+    state
+        .inbox
+        .admin_event(id)
+        .await
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
+}
+
+async fn memories(State(state): State<AdminState>, Query(page): Query<Page>) -> ApiResponse {
+    let limit = page.limit() as usize;
+    let rows = state
+        .inbox
+        .list_memories((limit + 1) as u32, page.cursor)
+        .await
+        .map_err(ApiError::internal)?;
+    let next = (rows.len() > limit).then(|| rows[limit - 1].fact_id);
+    let items: Vec<_> = rows.into_iter().take(limit).map(|row| json!({
+        "id":row.fact_id,"audience":row.audience,"source_seq":row.source_seq,"revision":row.revision,
+        "valid_from_ms":row.valid_from_ms,"valid_until_ms":row.valid_until_ms,"ended_ms":row.ended_ms
+    })).collect();
+    Ok(Json(json!({"items":items,"next_cursor":next})))
+}
+
+async fn jobs(State(state): State<AdminState>, Query(page): Query<Page>) -> ApiResponse {
+    let limit = page.limit() as usize;
+    let rows = state
+        .inbox
+        .list_memory_jobs((limit + 1) as u32, page.cursor)
+        .await
+        .map_err(ApiError::internal)?;
+    let next = (rows.len() > limit).then(|| rows[limit - 1].job_id);
+    Ok(Json(
+        json!({"items":rows.into_iter().take(limit).collect::<Vec<_>>(),"next_cursor":next}),
+    ))
+}
+
+async fn record_mutation(inbox: &Inbox, kind: &str, id: Option<i64>, changed: bool) {
+    if let Err(error) = inbox.admin_record_mutation(kind, id, changed).await {
+        tracing::warn!(event = "admin.audit_store_failed", kind, %error);
+    }
+}
+
+fn now_ms() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+async fn forget(State(state): State<AdminState>, Path(id): Path<i64>) -> ApiResponse {
+    let changed = state
+        .inbox
+        .forget_memory(id, now_ms())
+        .await
+        .map_err(ApiError::internal)?;
+    record_mutation(&state.inbox, "forget_memory", Some(id), changed).await;
+    tracing::info!(event = "admin.memory.forget", id, changed);
+    Ok(Json(json!({"changed":changed})))
+}
+
+async fn retry(State(state): State<AdminState>, Path(id): Path<i64>) -> ApiResponse {
+    let changed = state
+        .inbox
+        .retry_memory_job(id, now_ms())
+        .await
+        .map_err(ApiError::internal)?;
+    record_mutation(&state.inbox, "retry_job", Some(id), changed).await;
+    tracing::info!(event = "admin.job.retry", id, changed);
+    Ok(Json(json!({"changed":changed})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkIdentity {
+    person_id: String,
+    identity: MemoryIdentity,
+}
+
+async fn link_identity(
+    State(state): State<AdminState>,
+    Json(link): Json<LinkIdentity>,
+) -> ApiResponse {
+    let changed = state
+        .inbox
+        .link_memory_identity(&link.person_id, &link.identity)
+        .await
+        .map_err(ApiError::internal)?;
+    record_mutation(&state.inbox, "link_identity", None, changed).await;
+    tracing::info!(event = "admin.identity.link", changed);
+    Ok(Json(json!({"changed":changed})))
+}
+
+async fn unlink_identity(
+    State(state): State<AdminState>,
+    Json(identity): Json<MemoryIdentity>,
+) -> ApiResponse {
+    let changed = state
+        .inbox
+        .unlink_memory_identity(&identity)
+        .await
+        .map_err(ApiError::internal)?;
+    record_mutation(&state.inbox, "unlink_identity", None, changed).await;
+    tracing::info!(event = "admin.identity.unlink", changed);
+    Ok(Json(json!({"changed":changed})))
+}

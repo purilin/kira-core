@@ -2,7 +2,7 @@ use crate::tool_runtime::ToolRuntime;
 use chat_core::{
     config::Config,
     inbox::Inbox,
-    turn::{CatalogProvider, TurnOutcome, run_with_catalog},
+    turn::{CatalogProvider, TurnOutcome, run_outbox_once, run_with_catalog},
 };
 use rig_driver::RigDriver;
 use std::time::Duration;
@@ -12,34 +12,167 @@ use tokio::{
 };
 
 pub async fn run(inbox: Inbox, tools: ToolRuntime, settings: watch::Receiver<Config>) {
-    let mut last_proactive = Instant::now();
-    let mut last_social_check = last_proactive;
+    tokio::join!(
+        run_turns(&inbox, &tools, settings.clone()),
+        dispatch(&inbox, &tools, settings.clone()),
+        dispatch(&inbox, &tools, settings.clone()),
+        dispatch(&inbox, &tools, settings.clone()),
+        dispatch(&inbox, &tools, settings.clone()),
+        maintain(&inbox, settings),
+    );
+}
+
+async fn maintain(inbox: &Inbox, settings: watch::Receiver<Config>) {
     loop {
+        sleep(Duration::from_secs(2)).await;
         let config = settings.borrow().clone();
-        if !config.model.name.trim().is_empty() {
-            match step(
-                &inbox,
-                &tools,
-                &config,
-                &mut last_proactive,
-                &mut last_social_check,
+        if let Err(reason) = maintain_once(inbox, &config).await {
+            tracing::warn!(event = "memory.maintenance_failed", %reason);
+        }
+    }
+}
+
+async fn maintain_once(inbox: &Inbox, config: &Config) -> Result<(), String> {
+    if inbox
+        .has_delivery_backlog()
+        .await
+        .map_err(|e| e.to_string())?
+        || inbox
+            .has_interactive_work()
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    inbox
+        .run_local_maintenance(now_ms)
+        .await
+        .map_err(|e| e.to_string())?;
+    if config.memory.semantic_calls_per_day == 0 || config.model.name.trim().is_empty() {
+        return Ok(());
+    }
+    let driver = RigDriver::from_settings(&config.model)?;
+    let day = now.date().to_string();
+    if let Some(claim) = inbox
+        .claim_semantic_memory(
+            now_ms,
+            &day,
+            &config.budget,
+            config.memory.semantic_calls_per_day,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let result = driver.summarize_memory(&claim.evidence).await;
+        let finished = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        inbox
+            .complete_semantic_memory(
+                claim,
+                finished,
+                result
+                    .as_ref()
+                    .map(|v| v.as_deref())
+                    .map_err(String::as_str),
             )
             .await
-            {
-                Ok(TurnOutcome::Silent) => {
-                    tracing::info!(event = "turn.finished", outcome = "silent")
-                }
-                Ok(TurnOutcome::ActionRecorded) => {
-                    tracing::info!(event = "turn.finished", outcome = "action_recorded")
-                }
-                Ok(TurnOutcome::Idle | TurnOutcome::BudgetExhausted) => {}
-                Err(reason) => {
-                    tracing::warn!(event = "turn.failed", %reason, "turn deferred");
-                    sleep(Duration::from_secs(30)).await;
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, settings: watch::Receiver<Config>) {
+    loop {
+        let attention = settings.borrow().attention.clone();
+        match run_outbox_once(inbox, tools, &attention, |action| tools.dispatch(action)).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(reason) => tracing::warn!(event = "outbox.failed", %reason),
+        }
+        tokio::select! {
+            _ = inbox.wait_for_outbox() => {},
+            _ = sleep(Duration::from_millis(500)) => {},
+        }
+    }
+}
+
+async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Receiver<Config>) {
+    let mut last_proactive = Instant::now();
+    let mut last_social_check = last_proactive;
+    let mut cached: Option<(chat_core::config::Model, String, String, RigDriver)> = None;
+    let mut retry_delay = 1;
+    loop {
+        let config = settings.borrow_and_update().clone();
+        if !config.model.name.trim().is_empty() {
+            let persona = &config.persona.system_prompt;
+            let timezone = &config.social_contact.timezone;
+            if !cached.as_ref().is_some_and(|(model, prompt, zone, _)| {
+                model == &config.model && prompt == persona && zone == timezone
+            }) {
+                cached = match RigDriver::from_settings(&config.model) {
+                    Ok(driver) => Some((
+                        config.model.clone(),
+                        persona.clone(),
+                        timezone.clone(),
+                        driver.with_persona(persona).with_timezone(timezone),
+                    )),
+                    Err(reason) => {
+                        tracing::warn!(event = "model.configuration_failed", %reason);
+                        None
+                    }
+                };
+            }
+            if let Some((_, _, _, driver)) = cached.as_ref() {
+                match step(
+                    inbox,
+                    tools,
+                    &config,
+                    driver,
+                    &mut last_proactive,
+                    &mut last_social_check,
+                )
+                .await
+                {
+                    Ok(TurnOutcome::Idle | TurnOutcome::BudgetExhausted) => {
+                        retry_delay = 1;
+                    }
+                    Ok(outcome) => {
+                        tracing::info!(event = "turn.finished", ?outcome);
+                        retry_delay = 1;
+                        continue;
+                    }
+                    Err(reason) => {
+                        let provider_backoff = reason.contains("HTTP 429")
+                            || reason.contains("HTTP 5")
+                            || reason.contains("timed out")
+                            || reason == "Rig provider request failed";
+                        let wait = if provider_backoff { retry_delay } else { 1 };
+                        tracing::warn!(event = "turn.failed", %reason, retry_delay = wait);
+                        tokio::select! {
+                            _ = sleep(Duration::from_secs(wait)) => {},
+                            _ = settings.changed() => {},
+                        }
+                        retry_delay = if provider_backoff {
+                            (retry_delay * 2).min(30)
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
                 }
             }
         }
-        sleep(Duration::from_millis(250)).await;
+        let reassess = if inbox.has_interactive_work().await.unwrap_or(true) {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        };
+        tokio::select! {
+            _ = inbox.wait_for_turn() => {},
+            _ = settings.changed() => {},
+            _ = sleep(reassess) => {},
+        }
     }
 }
 
@@ -47,12 +180,10 @@ async fn step(
     inbox: &Inbox,
     tools: &ToolRuntime,
     config: &Config,
+    driver: &RigDriver,
     last_proactive: &mut Instant,
     last_social_check: &mut Instant,
 ) -> Result<TurnOutcome, String> {
-    let driver = RigDriver::from_settings(&config.model)?
-        .with_persona(&config.persona.system_prompt)
-        .with_timezone(&config.social_contact.timezone);
     let interval = Duration::from_secs(config.attention.background_check_interval_secs);
     let proactive_due = last_proactive.elapsed() >= interval;
     if proactive_due {
@@ -61,7 +192,7 @@ async fn step(
     let day = time::OffsetDateTime::now_utc().date().to_string();
     let outcome = run_with_catalog(
         inbox,
-        &driver,
+        driver,
         &config.budget,
         (&config.turn, &config.attention),
         (&day, proactive_due),
@@ -69,10 +200,38 @@ async fn step(
         |action| tools.dispatch(action),
     )
     .await?;
-    if outcome != TurnOutcome::Idle
-        || last_social_check.elapsed() < interval
-        || config.budget.proactive_cloud_calls_per_day == 0
-    {
+    if outcome != TurnOutcome::Idle || config.budget.proactive_cloud_calls_per_day == 0 {
+        return Ok(outcome);
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    if config.social_contact.allows_time(now_ms) {
+        for follow in inbox
+            .due_follow_ups(now_ms)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if !tools
+                .contact_available(&format!("followup:{}", follow.id), &follow.scope)
+                .await
+            {
+                continue;
+            }
+            if let Some(claim) = inbox
+                .claim_follow_up(follow.id, now_ms, &day, &config.budget)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                tracing::info!(
+                    event = "follow_up.claimed",
+                    id = follow.id,
+                    turn_id = claim.turn_id()
+                );
+                return chat_core::contact_turn::run_contact(inbox, driver, claim).await;
+            }
+        }
+    }
+    if last_social_check.elapsed() < interval {
         return Ok(outcome);
     }
     *last_social_check = Instant::now();
@@ -106,7 +265,7 @@ async fn step(
             .map_err(|e| e.to_string())?
         {
             tracing::info!(event = "contact.claimed", turn_id = claim.turn_id());
-            return chat_core::contact_turn::run_contact(inbox, &driver, claim).await;
+            return chat_core::contact_turn::run_contact(inbox, driver, claim).await;
         }
     }
     Ok(outcome)

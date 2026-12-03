@@ -106,3 +106,59 @@ impl Inbox {
             .fetch_one(&self.0).await
     }
 }
+
+impl Inbox {
+    pub async fn set_same_scope_read(
+        &self,
+        client: &str,
+        account: &str,
+        tool: &str,
+        enabled: bool,
+    ) -> Result<(), sqlx::Error> {
+        if account.trim().is_empty()
+            || tool.is_empty()
+            || tool.len() > 64
+            || !tool
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(sqlx::Error::Protocol(
+                "invalid account or capability ID".into(),
+            ));
+        }
+        let query = if enabled {
+            "INSERT INTO same_scope_reads VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM same_scope_reads WHERE client_id=? AND account=? AND tool=?"
+        };
+        sqlx::query(query)
+            .bind(client)
+            .bind(account)
+            .bind(tool)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn same_scope_reads(&self, origin: &Scope) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT tool FROM same_scope_reads WHERE client_id=? AND account=? ORDER BY tool LIMIT 128")
+            .bind(&origin.client_id).bind(&origin.account).fetch_all(&self.0).await
+    }
+
+    pub async fn can_call_tool(
+        &self,
+        origin: &Scope,
+        target: &Scope,
+        tool: &str,
+        effect: crate::catalog::EffectKind,
+    ) -> Result<bool, sqlx::Error> {
+        if self.tool_allowed(origin, target, tool).await? {
+            return Ok(true);
+        }
+        if origin != target || effect != crate::catalog::EffectKind::Read {
+            return Ok(false);
+        }
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM same_scope_reads WHERE client_id=? AND account=? AND tool=?)")
+            .bind(&origin.client_id).bind(&origin.account).bind(tool).fetch_one(&self.0).await
+    }
+}

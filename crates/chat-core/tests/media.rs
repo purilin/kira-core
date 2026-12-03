@@ -282,3 +282,172 @@ async fn on_demand_image_can_be_opened_in_a_follow_up_message() {
     assert_eq!(model.fetched.load(Ordering::SeqCst), 1);
     assert_eq!(model.step.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn adapter_audio_and_excerpts_are_local_until_read_and_revoked_with_source() {
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl CatalogProvider for Recorder {
+        async fn for_scope(&self, _: &Scope) -> Result<Catalog, String> {
+            Ok(Catalog::default())
+        }
+
+        async fn fetch_image(&self, _: &ImageRequest) -> Result<Vec<u8>, ImageStatus> {
+            panic!("an audio or file fallback requested image bytes");
+        }
+    }
+
+    impl ModelDriver for Recorder {
+        fn opens_images_on_demand(&self) -> bool {
+            true
+        }
+
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+
+        async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+            let input = request
+                .media_input
+                .unwrap()
+                .iter()
+                .map(|part| match part {
+                    InputPart::Text(text) => text.as_str(),
+                    InputPart::Image { .. } => panic!("derived text is not a native image"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!input.contains("opaque-"));
+            self.0.lock().unwrap().push(input);
+            Ok(ModelStep::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("stage-e.db")).await.unwrap();
+    let recorder = Recorder::default();
+    let fixtures: Vec<Event> =
+        include_str!("../../../examples/adapter/fixtures/attachment-text-v1.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let scope = Scope {
+        client_id: "adapter".into(),
+        account: "bot".into(),
+        conversation: "room".into(),
+    };
+    let budget = Budget::default();
+    let turn = Turn::default();
+    let attention = Attention::default();
+    let run = || {
+        run_with_catalog(
+            &inbox,
+            &recorder,
+            &budget,
+            (&turn, &attention),
+            ("2026-01-01", false),
+            &recorder,
+            |_| async { panic!("no action requested") },
+        )
+    };
+    for index in 0..100 {
+        let mut event = fixtures[0].clone();
+        event.conversation = "unattended".into();
+        event.external_event_id = format!("unattended-{index}");
+        inbox.publish("adapter", &event).await.unwrap();
+    }
+    assert_eq!(run().await.unwrap(), chat_core::turn::TurnOutcome::Idle);
+    assert!(recorder.0.lock().unwrap().is_empty());
+
+    let mut original = fixtures[0].clone();
+    original.hint = chat_core::event::Hint::Wake;
+    inbox.publish("adapter", &original).await.unwrap();
+    run().await.unwrap();
+    assert!(recorder.0.lock().unwrap()[0].contains("[语音转写 adapter_asr]"));
+    assert!(recorder.0.lock().unwrap()[0].contains("[附件摘录 adapter"));
+    let query = chat_core::inbox::HistoryQuery {
+        query: Some("会议延到十点".into()),
+        attachments_only: true,
+        ..Default::default()
+    };
+    let found = inbox.search_history(&scope, &query).await.unwrap();
+    assert_eq!(found["entries"][0]["external_event_id"], "audio-1");
+    assert!(!found.to_string().contains("opaque-"));
+    let adjacent = Scope {
+        conversation: "different-room".into(),
+        ..scope.clone()
+    };
+    assert_eq!(
+        inbox.search_history(&adjacent, &query).await.unwrap()["entries"],
+        json!([])
+    );
+
+    inbox.publish("adapter", &fixtures[1]).await.unwrap();
+    run().await.unwrap();
+    assert!(!recorder.0.lock().unwrap()[1].contains("会议延到十点"));
+    assert!(recorder.0.lock().unwrap()[1].contains("会议延到十一点"));
+
+    inbox.publish("adapter", &fixtures[2]).await.unwrap();
+    run().await.unwrap();
+    inbox.publish("adapter", &fixtures[3]).await.unwrap();
+    run().await.unwrap();
+    {
+        let input = recorder.0.lock().unwrap();
+        assert!(!input[2].contains("会议延到十一点"));
+        assert!(!input[3].contains("会议延到十一点"));
+        assert!(input[3].contains("语音，暂无转写"));
+    }
+    let results = inbox
+        .search_history(&scope, &chat_core::inbox::HistoryQuery::default())
+        .await
+        .unwrap();
+    assert!(!results.to_string().contains("会议延到十一点"));
+}
+
+#[tokio::test]
+async fn reply_using_a_recent_transcript_is_suppressed_if_the_recording_is_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("stage-e-revocation.db"))
+        .await
+        .unwrap();
+    let original: Event = serde_json::from_value(json!({
+        "account":"a","conversation":"room","actor":"reader","external_event_id":"audio",
+        "kind":"message","hint":"wake",
+        "content":{"parts":[{"type":"audio","transcript":{"source":"platform","text":"会议延到十点"}}]}
+    }))
+    .unwrap();
+    let follow_up: Event = serde_json::from_value(json!({
+        "account":"a","conversation":"room","actor":"reader","external_event_id":"question",
+        "kind":"message","hint":"wake","content":{"text":"刚说几点？"}
+    }))
+    .unwrap();
+    let sends = Mutex::new(0);
+    for (event, late_event) in [
+        (original, None),
+        (follow_up, Some((inbox.clone(), retract("audio")))),
+    ] {
+        inbox.publish("adapter", &event).await.unwrap();
+        let driver = Scenario {
+            fetched: Mutex::default(),
+            input: Mutex::default(),
+            metering: false,
+            late_event,
+        };
+        run_with_catalog(
+            &inbox,
+            &driver,
+            &Budget::default(),
+            (&Turn::default(), &Attention::default()),
+            ("2026-01-01", false),
+            &driver,
+            |_| async {
+                *sends.lock().unwrap() += 1;
+                ActionStatus::Succeeded
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(*sends.lock().unwrap(), 1);
+}

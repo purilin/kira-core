@@ -1,3 +1,4 @@
+mod admin;
 mod gateway;
 mod logging;
 mod paths;
@@ -157,15 +158,52 @@ async fn run() -> AppResult<()> {
                 .set_tool_grant(&origin, &target, tool, *operation == "grant")
                 .await?;
         }
+        [
+            "clients",
+            operation @ ("grant-local-read" | "ungrant-local-read"),
+            label,
+            account,
+            tool,
+        ] => {
+            let inbox = open_inbox(&mut paths).await?;
+            let client = inbox
+                .client_id(label)
+                .await?
+                .ok_or("unknown client label")?;
+            inbox
+                .set_same_scope_read(&client, account, tool, *operation == "grant-local-read")
+                .await?;
+        }
         ["clients", "revoke", label] => {
             let inbox = open_inbox(&mut paths).await?;
             if !inbox.revoke(label).await? {
                 return Err("unknown client label".into());
             }
         }
+        ["inspect", "status"] => {
+            let inbox = open_inbox(&mut paths).await?;
+            let day = time::OffsetDateTime::now_utc().date().to_string();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&inbox.admin_status(&day).await?)?
+            );
+        }
+        ["inspect", kind @ ("turn" | "action" | "event"), id] => {
+            let id = id.parse::<i64>()?;
+            let inbox = open_inbox(&mut paths).await?;
+            let item = match *kind {
+                "turn" => inbox.admin_turn(id).await?,
+                "action" => inbox.admin_action(id).await?,
+                _ => inbox.admin_event(id).await?,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&item.ok_or("not found")?)?
+            );
+        }
         [] | ["serve"] => serve(paths).await?,
         ["--help"] | ["-h"] => println!(
-            "usage: chatd [--config PATH] [serve | config path | config init | config example | config show | config check | clients issue LABEL | clients revoke LABEL | clients grant|ungrant FROM ACCOUNT ROOM TO ACCOUNT ROOM TOOL]"
+            "usage: chatd [--config PATH] [serve | config path | config init | config example | config show | config check | inspect status | inspect turn ID | inspect action ID | inspect event ID | clients issue LABEL | clients revoke LABEL | clients grant|ungrant FROM ACCOUNT ROOM TO ACCOUNT ROOM TOOL | clients grant-local-read|ungrant-local-read LABEL ACCOUNT TOOL]"
         ),
         _ => return Err("unknown command; use chatd --help".into()),
     }
@@ -211,6 +249,8 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         "chatd started"
     );
     let (updates, settings) = tokio::sync::watch::channel(config.clone());
+    let (active_updates, active) =
+        tokio::sync::watch::channel((config.clone(), digest(&last_seen)));
     let platforms = platforms::PlatformSessions::default();
     let plugins = Arc::new(plugins::registry(&config)?);
     let tools = tool_runtime::ToolRuntime::new(
@@ -221,6 +261,27 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         settings.clone(),
     );
     tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools.search_enabled()));
+    let admin = match config.admin.listen {
+        Some(address) => {
+            let router = admin::router(
+                inbox.clone(),
+                platforms.clone(),
+                paths.config.clone(),
+                active,
+            )?;
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            println!("admin_listening={}", listener.local_addr()?);
+            Some((listener, router))
+        }
+        None => None,
+    };
+    let admin_server = async move {
+        match admin {
+            Some((listener, router)) => axum::serve(listener, router).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(admin_server);
     let router = gateway::router(inbox.clone(), platforms, plugins);
     let tools_search_enabled = tools.search_enabled();
     let worker = worker::run(inbox, tools, settings);
@@ -237,6 +298,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     loop {
         tokio::select! {
             result = &mut server => return Ok(result?),
+            result = &mut admin_server => return Ok(result?),
             _ = &mut worker => return Err("model worker stopped".into()),
             _ = timer.tick() => {}
         }
@@ -261,6 +323,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
                 logging.update_level(&candidate.logging.level)?;
                 config = candidate;
                 let _ = updates.send(config.clone());
+                let _ = active_updates.send((config.clone(), digest(&last_seen)));
                 tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools_search_enabled));
                 tracing::info!(
                     event = "config.reloaded",
@@ -284,6 +347,9 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         "model": config.model.name, "provider": config.model.provider,
         "image_input": config.model.images_enabled(), "image_mode": format!("{:?}", config.model.image_read_mode),
         "custom_persona": config.persona.system_prompt != chat_core::config::DEFAULT_PERSONA,
+        "max_output_tokens":config.model.max_output_tokens,
+        "history_items":config.turn.history_items,"history_bytes":config.turn.history_bytes,
+        "semantic_memory_calls":config.memory.semantic_calls_per_day,
         "total_calls":config.budget.total_cloud_calls_per_day,
         "proactive_calls":config.budget.proactive_cloud_calls_per_day,
         "pace_replies":config.attention.pace_replies,
@@ -294,7 +360,8 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
 }
 
 fn requires_restart(old: &Config, new: &Config) -> bool {
-    old.plugins != new.plugins
+    old.admin != new.admin
+        || old.plugins != new.plugins
         || old.server.listen != new.server.listen
         || old.storage.path != new.storage.path
         || old.workspace != new.workspace

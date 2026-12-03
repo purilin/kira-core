@@ -285,7 +285,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         };
                         let target = Scope { client_id: action.client_id, account: action.account.clone(), conversation: action.conversation.clone() };
                         if Some(spec.effect) != action.effect || !matches_schema(&arguments, &spec.input_schema)
-                            || !matches!(gateway.inbox.tool_allowed(origin, &target, tool).await, Ok(true)) {
+                            || !matches!(gateway.inbox.can_call_tool(origin, &target, tool, spec.effect).await, Ok(true)) {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
                         }
@@ -296,15 +296,15 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             continue;
                         }
                         let (arguments, degradation) = outgoing_arguments(&gateway.inbox, &action, &message_send).await;
-                        if !matches!(gateway.inbox.message_superseded(action.action_id).await, Ok(false)) {
-                            let _ = completion.send(ActionStatus::Rejected);
-                            continue;
-                        }
                         sent_message = Some(json!({"message":arguments,"degradation":degradation}));
                         ("message.send", arguments, None)
                     };
                     let id = action.action_id;
                     if completion.is_closed() { continue; }
+                    if !matches!(gateway.inbox.message_superseded(id).await, Ok(false)) {
+                        let _ = completion.send(ActionStatus::Rejected);
+                        continue;
+                    }
                     if !send(&mut socket, json!({"type":"action", "tool":tool, "action_id":id,
                        "account":action.account, "conversation":action.conversation, "arguments":arguments})).await {
                         break;

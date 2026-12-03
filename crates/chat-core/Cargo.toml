@@ -9,7 +9,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 serde_json = "1"
 tracing = "0.1"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "sync"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 jiff = "0.2"
 

@@ -12,7 +12,9 @@ pub struct Config {
     pub model: Model,
     pub persona: Persona,
     pub budget: Budget,
+    pub memory: Memory,
     pub server: Server,
+    pub admin: super::Admin,
     pub logging: Logging,
     pub storage: Storage,
     pub workspace: Workspace,
@@ -30,7 +32,9 @@ impl Default for Config {
             model: Model::default(),
             persona: Persona::default(),
             budget: Budget::default(),
+            memory: Memory::default(),
             server: Server::default(),
+            admin: Default::default(),
             logging: Logging::default(),
             storage: Storage::default(),
             workspace: Workspace::default(),
@@ -56,7 +60,7 @@ impl Default for Persona {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Model {
     pub provider: String,
@@ -205,6 +209,8 @@ pub struct Turn {
     pub max_model_calls: usize,
     pub max_tool_calls: usize,
     pub max_visible_tools: usize,
+    pub history_items: u32,
+    pub history_bytes: usize,
 }
 
 impl Default for Turn {
@@ -212,9 +218,17 @@ impl Default for Turn {
         Self {
             max_model_calls: 4,
             max_tool_calls: 8,
-            max_visible_tools: 6,
+            max_visible_tools: 7,
+            history_items: 8,
+            history_bytes: 16 * 1024,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Memory {
+    pub semantic_calls_per_day: u32,
 }
 
 impl Config {
@@ -293,6 +307,15 @@ impl Config {
             config.social_contact.timezone.clone_from(zone);
         }
         config.social_contact.validate()?;
+        config.admin.validate()?;
+        if config.memory.semantic_calls_per_day > config.budget.total_cloud_calls_per_day {
+            return Err("memory.semantic_calls_per_day: exceeds total cloud call limit".into());
+        }
+        if !(1..=64).contains(&config.turn.history_items)
+            || !(1024..=65536).contains(&config.turn.history_bytes)
+        {
+            return Err("turn: history_items must be 1..=64 and history_bytes 1024..=65536".into());
+        }
         Ok(config)
     }
 }

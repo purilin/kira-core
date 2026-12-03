@@ -7,11 +7,12 @@ impl Inbox {
         &self,
         current: &PendingEvent,
         timezone: &str,
+        settings: &crate::config::Turn,
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "WITH scoped_events AS (
-                SELECT te.rowid AS position, te.turn_id, json_set(e.payload, '$.source_seq', e.seq, '$.received_ms', e.received_ms) AS payload
-                FROM events e JOIN turn_events te ON te.event_seq = e.seq
+                SELECT te.rowid AS position, te.turn_id, json_set(e.projected_payload, '$.source_seq', e.seq, '$.received_ms', e.received_ms) AS payload
+                FROM events_model_projection e JOIN turn_events te ON te.event_seq = e.seq
                 WHERE e.client_id = ?1 AND e.account = ?2 AND json_extract(e.payload, '$.conversation') = ?3
                   AND te.turn_id != ?4
              ), timeline AS (
@@ -29,7 +30,7 @@ impl Inbox {
                          'conversation',json_extract(a.payload, '$.conversation'),
                          'data', CASE WHEN length(a.result_data) <= 2048 AND (
                             json_extract(a.payload, '$.client_id') LIKE 'plugin:%'
-                            OR g.tool IS NOT NULL) THEN json(a.result_data) END)
+                            OR g.tool IS NOT NULL OR local.tool IS NOT NULL) THEN json(a.result_data) END)
                  FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s
                  JOIN actions a ON a.event_seq = s.turn_id
                  LEFT JOIN tool_grants g ON g.from_client = ?1 AND g.from_account = ?2 AND g.from_conversation = ?3
@@ -37,14 +38,18 @@ impl Inbox {
                     AND g.to_account = json_extract(a.payload, '$.account')
                     AND g.to_conversation = json_extract(a.payload, '$.conversation')
                     AND g.tool = json_extract(a.payload, '$.tool')
+                 LEFT JOIN same_scope_reads local ON local.client_id = ?1 AND local.account = ?2
+                    AND local.tool = json_extract(a.payload,'$.tool')
+                    AND json_extract(a.payload,'$.client_id') = ?1 AND json_extract(a.payload,'$.account') = ?2
+                    AND json_extract(a.payload,'$.conversation') = ?3
                  WHERE json_extract(a.payload, '$.effect') = 'read'
                     AND a.status NOT IN ('pending','in_flight')
-                    AND (json_extract(a.payload, '$.client_id') LIKE 'plugin:%' OR g.tool IS NOT NULL)
+                    AND (json_extract(a.payload, '$.client_id') LIKE 'plugin:%' OR g.tool IS NOT NULL OR local.tool IS NOT NULL)
              )
-             SELECT outgoing, payload FROM timeline ORDER BY position DESC, step_no DESC, ordinal DESC, outgoing DESC LIMIT 8",
-        ).bind(&current.client_id).bind(&current.event.account).bind(&current.event.conversation).bind(current.seq)
+             SELECT outgoing, payload FROM timeline ORDER BY position DESC, step_no DESC, ordinal DESC, outgoing DESC LIMIT ?5",
+        ).bind(&current.client_id).bind(&current.event.account).bind(&current.event.conversation).bind(current.seq).bind(settings.history_items)
             .fetch_all(&self.0).await?;
-        let mut remaining = 16 * 1024;
+        let mut remaining = settings.history_bytes;
         let mut history = Vec::new();
         for (outgoing, payload) in rows {
             let content = if payload.len() <= remaining {
@@ -125,19 +130,7 @@ impl Inbox {
                    SELECT 1 FROM scoped original WHERE original.external_id = e.payload ->> '$.relates_to'
                      AND original.seq < e.seq AND original.payload ->> '$.kind' = 'message'
                  ))
-                 AND NOT EXISTS (
-                   SELECT 1 FROM scoped retract
-                   WHERE e.payload ->> '$.kind' = 'message.edit'
-                     AND retract.payload ->> '$.kind' = 'message.retract'
-                     AND retract.payload ->> '$.relates_to' = e.payload ->> '$.relates_to'
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM scoped newer WHERE newer.seq > e.seq
-                     AND newer.payload ->> '$.kind' IN ('message.edit', 'message.retract')
-                     AND (newer.payload ->> '$.relates_to' = e.external_id
-                       OR (e.payload ->> '$.kind' = 'message.edit'
-                         AND newer.payload ->> '$.relates_to' = e.payload ->> '$.relates_to'))
-                 )
+                 AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources invalid WHERE invalid.seq = e.seq)
                UNION ALL
                SELECT e.seq, a.action_id, COALESCE(a.completed_ms, e.received_ms),
                    json_object('actor','assistant','confirmed',a.completed_ms IS NOT NULL,'sent',json(a.result_data),'content',json_object('text',a.payload ->> '$.text'))
@@ -150,12 +143,20 @@ impl Inbox {
                AND (?7 IS NULL OR received_ms >= ?7)
                AND (?8 IS NULL OR received_ms <= ?8)
                AND (NOT ?9 OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
-                    WHERE CASE WHEN part.type = 'object' THEN part.value ->> 'type' END = 'image'))
+                    WHERE part.key < 32 AND CASE WHEN part.type = 'object' THEN part.value ->> 'type' END IN ('image', 'audio', 'file')))
                AND (?10 IS NULL OR instr(COALESCE(payload ->> '$.content.text',''), ?10) > 0
                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
-                    WHERE instr(CASE WHEN part.type = 'object' THEN
-                       CASE WHEN part.value ->> 'type' = 'text' THEN part.value ->> 'text' END
-                    END, ?10) > 0))
+                    WHERE part.key < 32 AND instr(CASE WHEN part.type = 'object' THEN
+                       CASE part.value ->> 'type'
+                           WHEN 'text' THEN CAST(part.value ->> 'text' AS BLOB)
+                           WHEN 'audio' THEN CASE WHEN part.value ->> '$.transcript.source' IN ('adapter_asr','platform')
+                               AND json_type(part.value, '$.transcript.text') = 'text'
+                               THEN substr(CAST(part.value ->> '$.transcript.text' AS BLOB), 1, 1400) END
+                           WHEN 'file' THEN CASE WHEN part.value ->> '$.excerpt.source' IN ('adapter','platform')
+                               AND json_type(part.value, '$.excerpt.text') = 'text'
+                               THEN substr(CAST(part.value ->> '$.excerpt.text' AS BLOB), 1, 1400) END
+                       END
+                    END, CAST(?10 AS BLOB)) > 0))
              ORDER BY seq DESC, action DESC LIMIT ?11"
         )
         .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
@@ -177,7 +178,7 @@ impl Inbox {
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
             let content = &payload["content"];
             let mut text_parts = Vec::new();
-            let mut images = Vec::new();
+            let mut attachments = Vec::new();
             if let Some(parts) = content["parts"].as_array() {
                 for (index, part) in parts
                     .iter()
@@ -191,9 +192,18 @@ impl Inbox {
                                 .filter(|t| !t.trim().is_empty())
                                 .map(std::borrow::Cow::Borrowed),
                         ),
-                        Some("image") => images.push(
+                        Some("image") => attachments.push(
                             serde_json::json!({"id": format!("img_{seq}_{index}"), "type":"image"}),
                         ),
+                        Some(kind @ ("audio" | "file")) => {
+                            attachments.push(serde_json::json!({
+                                "type":kind, "part_index":index,
+                                "text_available":crate::media::derived_text(part).is_some(),
+                            }));
+                            text_parts.extend(
+                                crate::media::descriptive_part(part).map(std::borrow::Cow::Owned),
+                            );
+                        }
                         _ => text_parts.extend(
                             crate::media::descriptive_part(part).map(std::borrow::Cow::Owned),
                         ),
@@ -218,7 +228,7 @@ impl Inbox {
                 "id": if action == 0 { format!("event_{seq}") } else { format!("action_{action}") },
                 "external_event_id": if action == 0 && event_id.len() <= 256 { Some(event_id) } else { payload["sent"]["message_id"].as_str() },
                 "text": &text[..text_end], "text_truncated": text.len() > text_end,
-                "attachments": images
+                "attachments": attachments
             });
             let size = entry.to_string().len() + 1;
             if size > remaining {

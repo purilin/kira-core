@@ -57,6 +57,27 @@ pub(crate) struct PlatformSessions {
 }
 
 impl PlatformSessions {
+    pub(crate) async fn admin_adapters(&self) -> Vec<serde_json::Value> {
+        let sessions = self.sessions.lock().await;
+        let mut entries: Vec<_> = sessions
+            .iter()
+            .map(|(id, session)| {
+                let mut tools: Vec<_> = session.capabilities.keys().collect();
+                tools.sort_unstable();
+                (
+                    id,
+                    serde_json::json!({
+                        "id":id,"label":session.label,"account_count":session.accounts.len(),
+                        "message_send":session.message_send,"media_fetch":session.media.is_some(),
+                        "file_upload":session.file_upload,"capabilities":tools,
+                    }),
+                )
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        entries.into_iter().map(|(_, value)| value).collect()
+    }
+
     pub(crate) async fn register(&self, client: String, session: Session) {
         if let Some(previous) = self.sessions.lock().await.insert(client, session) {
             let _ = previous.replaced.send(());
@@ -85,6 +106,8 @@ impl PlatformSessions {
     pub(crate) async fn available(
         &self,
         grants: Vec<(Scope, String)>,
+        origin: &Scope,
+        local_reads: Vec<String>,
     ) -> (Vec<String>, Vec<PlatformCapability>) {
         let sessions = self.sessions.lock().await;
         let mut platforms: Vec<_> = sessions
@@ -93,8 +116,18 @@ impl PlatformSessions {
             .collect();
         platforms.sort();
         platforms.truncate(64);
+        let local = local_reads
+            .into_iter()
+            .filter_map(|id| {
+                let spec = sessions.get(&origin.client_id)?.capabilities.get(&id)?;
+                (spec.effect == chat_core::catalog::EffectKind::Read
+                    && !grants.contains(&(origin.clone(), id.clone())))
+                .then_some((origin.clone(), id))
+            })
+            .collect::<Vec<_>>();
         let tools = grants
             .into_iter()
+            .chain(local)
             .filter_map(|(target, id)| {
                 let session = sessions.get(&target.client_id)?;
                 if !session.accounts.contains(&target.account) {
@@ -134,6 +167,8 @@ impl PlatformSessions {
     ) -> ActionStatus {
         let timeout = if upload.is_some() {
             UPLOAD_TIMEOUT
+        } else if action.effect == Some(chat_core::catalog::EffectKind::Read) {
+            Duration::from_secs(10)
         } else {
             Duration::from_secs(5)
         };

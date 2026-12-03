@@ -121,25 +121,69 @@ pub(crate) fn descriptive_part(part: &Value) -> Option<String> {
                 .unwrap_or(actor);
             Some(format!("[@{label}, actor={actor}]"))
         }
-        "audio" => {
-            let transcript = &part["transcript"];
-            if let (Some(source @ ("adapter_asr" | "platform")), Some(value)) =
-                (transcript["source"].as_str(), text(&transcript["text"]))
-            {
-                let excerpt = &value[..value.floor_char_boundary(value.len().min(1400))];
-                Some(format!("[语音转写 {source}] {excerpt}"))
-            } else {
-                Some("[语音，暂无转写]".into())
-            }
-        }
+        "audio" => Some(match derived_text(part) {
+            Some((source, excerpt)) => format!("[语音转写 {source}] {excerpt}"),
+            None => "[语音，暂无转写]".into(),
+        }),
         "file" => {
             let filename = text(&part["name"])
                 .filter(|name| name.len() <= 256)
                 .unwrap_or("未知文件");
-            Some(format!("[附件，未读取正文] {filename}"))
+            Some(match derived_text(part) {
+                Some((source, excerpt)) => format!("[附件摘录 {source} · {filename}] {excerpt}"),
+                None => format!("[附件，未读取正文] {filename}"),
+            })
         }
         _ => None,
     }
+}
+
+/// Accept known adapter source labels and bound the untrusted text before projection.
+pub(crate) fn derived_text(part: &Value) -> Option<(&str, &str)> {
+    let derived = match part["type"].as_str()? {
+        "audio" => &part["transcript"],
+        "file" => &part["excerpt"],
+        _ => return None,
+    };
+    let source = derived["source"].as_str()?;
+    if !matches!(
+        (part["type"].as_str()?, source),
+        ("audio", "adapter_asr" | "platform") | ("file", "adapter" | "platform")
+    ) {
+        return None;
+    }
+    let value = text(&derived["text"])?;
+    let excerpt = &value[..value.floor_char_boundary(value.len().min(1400))];
+    Some((source, excerpt))
+}
+
+pub(crate) fn derived_sources(
+    batch: &[PendingEvent],
+    history: &[crate::context::HistoryItem],
+) -> Vec<ImageSource> {
+    let unread = batch.iter().map(|event| (event.seq, &event.event.content));
+    let recent = history.iter().filter_map(|entry| {
+        let seq = entry.content["source_seq"].as_i64()?;
+        (entry.role == "participant").then_some((seq, &entry.content["content"]))
+    });
+    unread
+        .chain(recent)
+        .flat_map(|(seq, content)| {
+            content["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(MAX_PARTS_PER_EVENT)
+                .enumerate()
+                .filter_map(move |(part_index, part)| {
+                    derived_text(part).map(|_| ImageSource {
+                        seq,
+                        part_index: part_index as i64,
+                        used: true,
+                    })
+                })
+        })
+        .collect()
 }
 
 fn image_request(
@@ -346,6 +390,9 @@ impl TurnMedia {
             replies.insert(key, result);
         }
 
+        let affected = inbox
+            .invalidated_image_sources(events.keys().copied())
+            .await?;
         let mut metadata = metadata();
         if let Some(history) = metadata["history"].as_array_mut() {
             history.retain(|item| {
@@ -357,6 +404,12 @@ impl TurnMedia {
         }
         let mut output = vec![InputPart::Text(metadata.to_string())];
         for (seq, event) in events {
+            if affected.contains(&seq) {
+                output.push(InputPart::Text(
+                    json!({"external_event_id":event.external_event_id, "content":"[消息内容已失效]"}).to_string(),
+                ));
+                continue;
+            }
             let Some(parts) = parsed.get(&seq) else {
                 output.push(InputPart::Text(
                     crate::model::event_for_prompt(event, &timezone).to_string(),

@@ -22,7 +22,7 @@ impl Inbox {
         step: &ModelStep,
         decisions: &[ToolDecision<'_>],
         commit: StepCommit<'_>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let StepCommit {
             step_no,
             proactive,
@@ -30,6 +30,7 @@ impl Inbox {
             continue_turn,
             provider_failed,
             image_sources,
+            memory_dependencies,
             contact_person,
             presented_thought,
         } = commit;
@@ -71,12 +72,49 @@ impl Inbox {
             .bind(seq).bind(source.seq).bind(source.part_index).bind(source.used)
             .execute(&mut *txn).await?;
         }
-        if let Some(thought) = presented_thought {
+        Self::record_memory_dependencies(&mut txn, seq, memory_dependencies).await?;
+        let memory_invalid = if !memory_dependencies.facts.is_empty()
+            || memory_dependencies.summary.is_some()
+            || step_no > 0
+        {
+            Self::has_invalid_memory(&mut txn, seq).await?
+        } else {
+            false
+        };
+        if memory_invalid {
+            sqlx::query("UPDATE turns SET outcome='memory_source_invalid' WHERE event_seq=?1")
+                .bind(seq)
+                .execute(&mut *txn)
+                .await?;
+        }
+        let continue_turn = continue_turn && !memory_invalid;
+        if let Some(thought) = presented_thought.filter(|_| !memory_invalid) {
             Self::consume_contact_thought(&mut txn, thought).await?;
         }
         let now_ms = jiff::Timestamp::now().as_millisecond();
         for (ordinal, decision) in decisions.iter().enumerate() {
-            match (&decision.effect, contact_person) {
+            let effect = if memory_invalid {
+                &Effect::Skip("memory_source_invalid")
+            } else {
+                &decision.effect
+            };
+            let mut status = effect.status();
+            match (effect, contact_person) {
+                (Effect::Memory(proposal), _) => {
+                    if !Self::save_memory_fact(&mut txn, seq, proposal, now_ms).await? {
+                        status = "memory_not_saved";
+                    }
+                }
+                (Effect::FollowUp(intent), _) => {
+                    if !Self::save_follow_up(&mut txn, seq, intent, contact_person, now_ms).await? {
+                        status = "follow_up_not_saved";
+                    }
+                }
+                (Effect::FollowUpClose(id), _) => {
+                    if !Self::complete_follow_up(&mut txn, seq, *id, now_ms).await? {
+                        status = "follow_up_not_closed";
+                    }
+                }
                 (Effect::Remember { thought, hours }, Some(person)) => {
                     Self::save_contact_thought(
                         &mut txn,
@@ -95,17 +133,17 @@ impl Inbox {
                 }
                 _ => {}
             }
-            let data = match &decision.effect {
+            let data = match effect {
                 Effect::Found(results) => Some(results.to_string()),
                 _ => None,
             };
             sqlx::query("INSERT INTO tool_calls(event_seq, step_no, ordinal, call_id, name, status, result_data, arguments)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(seq).bind(step_no).bind(ordinal as i64).bind(&decision.request.id)
-                .bind(&decision.request.name).bind(decision.effect.status()).bind(data)
+                .bind(&decision.request.name).bind(status).bind(data)
                 .bind(decision.request.arguments.as_ref().map(Value::to_string))
                 .execute(&mut *txn).await?;
-            let payload = match &decision.effect {
+            let payload = match effect {
                 Effect::Send(message) => Some(serde_json::json!({
                     "client_id": pending.client_id, "account": pending.event.account,
                     "conversation": pending.event.conversation, "text": message.text,
@@ -153,7 +191,7 @@ impl Inbox {
         }
         let mut waiting = false;
         for watch in decisions.iter().filter_map(|d| match &d.effect {
-            Effect::Watch(watch) => Some(watch),
+            Effect::Watch(watch) if !memory_invalid => Some(watch),
             _ => None,
         }) {
             waiting = true;
@@ -169,7 +207,7 @@ impl Inbox {
             sqlx::query("DELETE FROM focus WHERE slot = 1")
                 .execute(&mut *txn)
                 .await?;
-        } else if step_no == 0 && keep_focus {
+        } else if step_no == 0 && keep_focus && !memory_invalid {
             sqlx::query(
                 "INSERT INTO focus(slot, client_id, account, conversation, expires_at, after_seq)
                  SELECT 1, client_id, account, json_extract(payload, '$.conversation'), unixepoch() + 120, ?
@@ -190,7 +228,10 @@ impl Inbox {
                 .await?;
         }
         txn.commit().await?;
-        Ok(())
+        if has_actions && !memory_invalid {
+            self.1.outbox.notify_one();
+        }
+        Ok(!memory_invalid)
     }
 
     pub(crate) async fn continuation(&self) -> Result<Option<Continuation>, sqlx::Error> {
@@ -205,7 +246,7 @@ impl Inbox {
             return Ok(None);
         };
         let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
-            "SELECT e.seq, e.client_id, e.payload, e.received_ms FROM turn_events te JOIN events e ON e.seq = te.event_seq
+            "SELECT e.seq, e.client_id, e.projected_payload, e.received_ms FROM turn_events te JOIN events_model_projection e ON e.seq = te.event_seq
              WHERE te.turn_id = ? ORDER BY e.seq",
         ).bind(id).fetch_all(&self.0).await?;
         let mut trigger = None;
@@ -274,8 +315,8 @@ impl Inbox {
         turn_id: i64,
         step_no: i64,
     ) -> Result<Vec<Value>, sqlx::Error> {
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT t.status, COALESCE(t.result_data, a.result_data)
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT t.status, COALESCE(t.result_data, a.result_data), json_set(a.payload, '$.action_id', a.action_id)
              FROM tool_calls t LEFT JOIN actions a USING(event_seq, step_no, ordinal)
              WHERE t.event_seq = ? AND t.step_no = ? ORDER BY t.ordinal",
         )
@@ -283,14 +324,29 @@ impl Inbox {
         .bind(step_no)
         .fetch_all(&self.0)
         .await?;
-        rows.into_iter()
-            .map(|(status, data)| {
-                let data = data
-                    .map(|data| serde_json::from_str::<Value>(&data))
-                    .transpose()
+        let mut results = Vec::new();
+        for (status, data, payload) in rows {
+            if let Some(payload) = payload {
+                let action: crate::turn::Action = serde_json::from_str(&payload)
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-                Ok(serde_json::json!({"status":status,"data":data}))
-            })
-            .collect()
+                if let (Some(origin), Some(tool), Some(effect)) =
+                    (&action.origin, &action.tool, action.effect)
+                    && !action.client_id.starts_with("host:")
+                    && !action.client_id.starts_with("plugin:")
+                    && !self
+                        .can_call_tool(origin, &action.target(), tool, effect)
+                        .await?
+                {
+                    results.push(serde_json::json!({"status":"grant_revoked","data":null}));
+                    continue;
+                }
+            }
+            let data = data
+                .map(|data| serde_json::from_str::<Value>(&data))
+                .transpose()
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            results.push(serde_json::json!({"status":status,"data":data}));
+        }
+        Ok(results)
     }
 }

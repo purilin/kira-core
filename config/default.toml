@@ -64,7 +64,13 @@ quiet_end_hour = 9
 # 每轮上限，下一轮生效。
 max_model_calls = 4
 max_tool_calls = 8
-max_visible_tools = 6
+max_visible_tools = 7
+# history_items = 8
+# history_bytes = 16384
+
+[memory]
+# 后台语义整理共用总预算。0 时只运行本地整理。
+semantic_calls_per_day = 0
 
 [storage]
 # 留空使用标准数据目录。相对路径以配置文件所在目录为基准，需要重启。
@@ -88,3 +94,7 @@ keep_daily_files = 7
 # 已编译的原生插件可在这里配置，需要重启。
 # [plugins.text]
 # enabled = true
+
+# Optional local management API. Enable by defining a loopback address.
+[admin]
+# listen = "127.0.0.1:4711"

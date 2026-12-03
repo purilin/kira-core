@@ -206,7 +206,8 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
                 "category":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}),
         });
     }
-    tools.extend(selection.iter().map(|tool| OfferedTool {
+    let slots = limit.saturating_sub(tools.len() + 1);
+    tools.extend(selection.iter().take(slots).map(|tool| OfferedTool {
         name: tool.model_name.clone(),
         description: format!(
             "{} ({}) {}",
@@ -262,4 +263,17 @@ pub(crate) fn contact_tools() -> [OfferedTool; 3] {
             schema: json!({"type":"object","properties":{"reason":{"type":"string","minLength":1,"maxLength":240},"invited":{"type":"boolean"}},"required":["reason","invited"],"additionalProperties":false}),
         },
     ]
+}
+
+pub(crate) fn memory_tool() -> OfferedTool {
+    OfferedTool {
+        name: "memory_manage".into(),
+        description: "In this private conversation, remember a familiar person's explicitly stated fact or correction using a stable topic, schedule an explicitly requested follow-up, or close an existing follow-up that is resolved or cancelled. Convert times to UTC Unix milliseconds using the supplied current time and timezone. Use linked sharing only with the person's consent.".into(),
+        schema: serde_json::json!({"type":"object","properties":{
+            "operation":{"type":"string","enum":["remember","schedule","close"]},
+            "topic":{"type":"string"},"value":{"type":"string"},"share_with_linked_dm":{"type":"boolean"},
+            "ttl_days":{"type":"integer"},"due_ms":{"type":"integer"},"expires_ms":{"type":"integer"},
+            "id":{"type":"integer"}
+        },"required":["operation"],"additionalProperties":false}),
+    }
 }

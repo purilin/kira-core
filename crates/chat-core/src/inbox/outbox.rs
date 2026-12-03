@@ -18,7 +18,9 @@ impl Inbox {
     /// The adapter session can receive a new message while the action waits in its dispatch channel.
     pub async fn message_superseded(&self, action_id: i64) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM actions a JOIN blocked_contact_claims b ON b.event_seq = a.event_seq WHERE a.action_id = ?)",
+            "SELECT EXISTS (SELECT 1 FROM actions a
+                WHERE a.action_id = ? AND (a.event_seq IN (SELECT event_seq FROM blocked_contact_claims)
+                    OR EXISTS (SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq)))",
         )
         .bind(action_id)
         .fetch_one(&self.0)
@@ -80,6 +82,9 @@ impl Inbox {
         .execute(&mut *txn)
         .await?;
         txn.commit().await?;
+        if recorded {
+            self.1.outbox.notify_one();
+        }
         Ok(recorded)
     }
 
@@ -148,6 +153,8 @@ impl Inbox {
                 SELECT 1 FROM turn_image_sources source
                 JOIN invalidated_image_sources invalid ON invalid.seq = source.source_seq
                 WHERE source.turn_id = a.event_seq AND source.used
+              ) OR EXISTS (
+                SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
               ))",
         ).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
         sqlx::query(
@@ -182,6 +189,9 @@ impl Inbox {
                 WHERE a.status = 'pending' AND NOT EXISTS (
                     SELECT 1 FROM actions p WHERE p.event_seq = a.event_seq AND p.step_no = a.step_no
                       AND p.ordinal < a.ordinal AND p.status IN ('pending', 'in_flight'))
+                AND (SELECT count(*) FROM actions active
+                      WHERE active.status = 'in_flight'
+                        AND json_extract(active.payload,'$.client_id') = json_extract(a.payload,'$.client_id')) < 2
                 AND (json_extract(a.payload, '$.tool') IS NOT NULL OR NOT EXISTS (
                     SELECT 1 FROM actions queued
                     WHERE queued.action_id < a.action_id AND queued.status IN ('pending', 'in_flight')
@@ -219,6 +229,14 @@ impl Inbox {
         Ok(parsed)
     }
 
+    pub async fn has_delivery_backlog(&self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM actions WHERE status IN ('pending','in_flight'))",
+        )
+        .fetch_one(&self.0)
+        .await
+    }
+
     pub(crate) async fn has_open_actions(&self, turn: i64) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM actions WHERE event_seq = ? AND status IN ('pending', 'in_flight'))")
             .bind(turn).fetch_one(&self.0).await
@@ -245,7 +263,10 @@ impl Inbox {
             .execute(&mut *txn)
             .await?;
         Self::sync_action_results(&mut txn).await?;
-        txn.commit().await
+        txn.commit().await?;
+        self.1.turns.notify_one();
+        self.1.outbox.notify_one();
+        Ok(())
     }
 
     async fn sync_action_results(

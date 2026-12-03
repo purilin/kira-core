@@ -549,3 +549,21 @@ async fn history_image_is_only_sent_after_the_model_opens_it() {
     let next = host.finish_action();
     assert_eq!(image_urls(user_parts(&next)), [RED_DATA_URL]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_fixture_reaches_model_as_text_without_a_media_request() {
+    let (mut host, _) = Chatd::start(true, true).await;
+    let fixture = include_str!("../../../examples/adapter/fixtures/attachment-text-v1.jsonl");
+    let mut event: Value = serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+    event["hint"] = json!("wake");
+    host.publish(event);
+
+    // The next WS frame must be an action. A media.request would fail finish_action.
+    let request = host.finish_action();
+    let text = request.to_string();
+    assert!(!text.contains("image_url"));
+    assert!(text.contains("[语音转写 adapter_asr] 会议延到十点"));
+    assert!(text.contains("[附件摘录 adapter · agenda.txt] 讨论投票结果"));
+    assert!(!text.contains("opaque-audio"));
+    assert!(!text.contains("opaque-file"));
+}

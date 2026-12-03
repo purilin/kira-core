@@ -1,4 +1,11 @@
 //! SQLite entry point. The private modules share one pool and the existing turn transactions.
+mod admin;
+mod memory;
+pub(crate) use memory::MemoryDependencies;
+pub use memory::{
+    FollowUp, FollowUpIntent, MemoryFact, MemoryIdentity, MemoryJob, MemoryProposal, MemorySummary,
+    SemanticEvidence, SemanticMemoryClaim,
+};
 mod batches;
 mod clients;
 mod contact;
@@ -31,7 +38,13 @@ pub struct PendingEvent {
 }
 
 #[derive(Clone)]
-pub struct Inbox(SqlitePool);
+pub struct Inbox(SqlitePool, std::sync::Arc<Wakeups>);
+
+#[derive(Default)]
+struct Wakeups {
+    turns: tokio::sync::Notify,
+    outbox: tokio::sync::Notify,
+}
 
 impl Inbox {
     pub async fn open(path: &Path) -> Result<Self, sqlx::Error> {
@@ -45,7 +58,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 9 {
+        if version > 14 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -121,8 +134,48 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
         }
+        if version < 10 {
+            sqlx::raw_sql(include_str!("../migrations/0010_same_scope.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 10")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 11 {
+            sqlx::raw_sql(include_str!("../migrations/0011_memory.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 11")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 12 {
+            sqlx::raw_sql(include_str!("../migrations/0012_media_projections.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 12")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 13 {
+            sqlx::raw_sql(include_str!("../migrations/0013_memory_dependencies.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 13")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 14 {
+            sqlx::raw_sql(include_str!("../migrations/0014_admin_events.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 14")
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
-        Ok(Self(pool))
+        Ok(Self(pool, Default::default()))
     }
 
     pub async fn publish(&self, client_id: &str, event: &Event) -> Result<Receipt, sqlx::Error> {
@@ -152,6 +205,9 @@ impl Inbox {
             .await?,
         };
         transaction.commit().await?;
+        if inserted.is_some() {
+            self.1.turns.notify_one();
+        }
         Ok(Receipt { seq })
     }
 
@@ -226,6 +282,14 @@ impl Inbox {
         .execute(conn)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn wait_for_turn(&self) {
+        self.1.turns.notified().await;
+    }
+
+    pub async fn wait_for_outbox(&self) {
+        self.1.outbox.notified().await;
     }
 
     pub async fn close(&self) {

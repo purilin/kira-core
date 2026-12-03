@@ -469,3 +469,250 @@ async fn ordinary_followup_arriving_during_generation_keeps_queued_reply() {
         "next"
     );
 }
+
+#[tokio::test]
+async fn independent_dispatch_delivers_other_scope_while_first_ack_is_blocked() {
+    use chat_core::{
+        catalog::{Catalog, Scope},
+        config::{Attention, Turn},
+        inbox::Event,
+        turn::{
+            ActionStatus, CatalogProvider, ModelDriver, ModelStep, RequestedCall, run_outbox_once,
+            run_with_catalog,
+        },
+    };
+    struct Separate;
+    impl CatalogProvider for Separate {
+        fn independent_outbox(&self) -> bool {
+            true
+        }
+        async fn for_scope(&self, _: &Scope) -> Result<Catalog, String> {
+            Ok(Catalog::default())
+        }
+    }
+    impl ModelDriver for Separate {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            Ok(ModelStep {
+                calls: vec![RequestedCall {
+                    id: Some("send".into()),
+                    name: "message_send".into(),
+                    arguments: Some(serde_json::json!({"text":"response"})),
+                }],
+                ..Default::default()
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("state.sqlite3"))
+        .await
+        .unwrap();
+    for room in ["slow", "fast"] {
+        let event = serde_json::from_value(serde_json::json!({
+            "account":"bot","conversation":room,"actor":"user","external_event_id":room,
+            "kind":"message","hint":"wake","content":{"text":"hello"},
+        }))
+        .unwrap();
+        db.publish("client", &event).await.unwrap();
+        run_with_catalog(
+            &db,
+            &Separate,
+            &Budget::default(),
+            (&Turn::default(), &Attention::default()),
+            ("day", false),
+            &Separate,
+            |_| async {
+                panic!("turn tried inline dispatch");
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let policy = Attention::default();
+    let started = tokio::sync::Notify::new();
+    let fast_done = tokio::sync::Notify::new();
+    let slow = run_outbox_once(&db, &Separate, &policy, |action| {
+        let started = &started;
+        let fast_done = &fast_done;
+        async move {
+            assert_eq!(action.conversation, "slow");
+            started.notify_one();
+            fast_done.notified().await;
+            ActionStatus::Unknown
+        }
+    });
+    let fast = async {
+        started.notified().await;
+        let sent = run_outbox_once(&db, &Separate, &policy, |action| async move {
+            assert_eq!(action.conversation, "fast");
+            ActionStatus::Succeeded
+        })
+        .await
+        .unwrap();
+        assert!(sent);
+        fast_done.notify_one();
+    };
+    let (slow, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(slow, fast)
+    })
+    .await
+    .unwrap();
+    assert!(slow.unwrap());
+    assert!(
+        !run_outbox_once(&db, &Separate, &policy, |_| async {
+            panic!("unknown delivery repeated");
+        })
+        .await
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_history_question_exposes_search_without_a_discovery_round() {
+    use chat_core::{
+        catalog::{Catalog, CatalogTool, EffectKind, Scope, ToolSpec},
+        config::{Attention, Turn},
+        inbox::Event,
+        model::ModelRequest,
+        turn::{
+            ActionStatus, CatalogProvider, ModelDriver, ModelStep, RequestedCall, run_with_catalog,
+        },
+    };
+    use serde_json::json;
+    struct History;
+    impl CatalogProvider for History {
+        async fn for_scope(&self, origin: &Scope) -> Result<Catalog, String> {
+            Ok(Catalog {
+                tools: vec![CatalogTool {
+                    model_name: "history_search".into(),
+                    platform: "history".into(),
+                    target: Scope {
+                        client_id: "host:history".into(),
+                        ..origin.clone()
+                    },
+                    spec: ToolSpec {
+                        id: "history_search".into(),
+                        category: "history".into(),
+                        description: "search".into(),
+                        usage: String::new(),
+                        effect: EffectKind::Read,
+                        input_schema: json!({"type":"object"}),
+                        output_schema: json!({"type":"object"}),
+                    },
+                }],
+                ..Default::default()
+            })
+        }
+    }
+    impl ModelDriver for History {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+            assert!(request.tools.iter().any(|t| t.name == "message_send"));
+            if request.exchanges.is_empty() {
+                assert!(request.tools.iter().any(|t| t.name == "history_search"));
+                return Ok(ModelStep {
+                    calls: vec![RequestedCall {
+                        id: Some("history".into()),
+                        name: "history_search".into(),
+                        arguments: Some(json!({})),
+                    }],
+                    ..Default::default()
+                });
+            }
+            assert_eq!(request.exchanges.len(), 1);
+            assert_eq!(request.exchanges[0].results[0]["data"]["answer"], "pottery");
+            Ok(ModelStep::default())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("state.sqlite3"))
+        .await
+        .unwrap();
+    let event = serde_json::from_value(json!({
+        "account":"bot","conversation":"room","actor":"user","external_event_id":"query",
+        "kind":"message","hint":"wake","content":{"text":"我上次说了什么？"},
+    }))
+    .unwrap();
+    db.publish("client", &event).await.unwrap();
+    run_with_catalog(
+        &db,
+        &History,
+        &Budget::default(),
+        (&Turn::default(), &Attention::default()),
+        ("day", false),
+        &History,
+        |action| async move {
+            assert_eq!(action.tool.as_deref(), Some("history_search"));
+            ActionStatus::SucceededWith(json!({"answer":"pottery"}))
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn longer_history_recovers_an_earlier_reference_within_the_byte_limit() {
+    use chat_core::{
+        config::{Attention, Turn},
+        context::TurnContext,
+        inbox::Event,
+        turn::{ActionStatus, ModelDriver, ModelStep, run_configured},
+    };
+    struct Measure;
+    impl ModelDriver for Measure {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn step_with_context(&self, ctx: &TurnContext<'_>) -> Result<ModelStep, String> {
+            if let Some(limit) = ctx.trigger.external_event_id.strip_prefix("probe-") {
+                let input = serde_json::to_string(ctx.history).unwrap();
+                assert_eq!(input.contains("archive-reference"), limit != "8");
+                assert_eq!(ctx.history.len(), limit.parse::<usize>().unwrap().min(13));
+                assert!(input.len() < 16 * 1024);
+            }
+            Ok(ModelStep::default())
+        }
+    }
+    for history_items in [8, 16, 24] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("history.sqlite3"))
+            .await
+            .unwrap();
+        for index in 0..=13 {
+            let id = if index == 13 {
+                format!("probe-{history_items}")
+            } else {
+                index.to_string()
+            };
+            let text = if index == 0 {
+                "archive-reference"
+            } else {
+                "later detail"
+            };
+            let event = serde_json::from_value(serde_json::json!({
+                "account":"bot","conversation":"room","actor":"user","external_event_id":id,
+                "kind":"message","hint":"wake","content":{"text":text},
+            }))
+            .unwrap();
+            db.publish("client", &event).await.unwrap();
+            run_configured(
+                &db,
+                &Measure,
+                &Budget::default(),
+                (
+                    &Turn {
+                        history_items,
+                        ..Default::default()
+                    },
+                    &Attention::default(),
+                ),
+                "day",
+                false,
+                |_| async { ActionStatus::Rejected },
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
