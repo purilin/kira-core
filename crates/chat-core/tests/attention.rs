@@ -4,6 +4,38 @@ use chat_core::{
     inbox::{Hint, Inbox},
 };
 
+#[test]
+fn tool_discovery_leaves_room_for_the_send_tool_and_the_requested_tool() {
+    use chat_core::catalog::{CatalogTool, EffectKind, Scope, ToolSpec, offer_tools};
+    let selected = CatalogTool {
+        model_name: "lookup".into(),
+        platform: "example".into(),
+        target: Scope {
+            client_id: "client".into(),
+            account: "bot".into(),
+            conversation: "room".into(),
+        },
+        spec: ToolSpec {
+            id: "lookup".into(),
+            category: "info".into(),
+            description: "Lookup".into(),
+            effect: EffectKind::Read,
+            usage: String::new(),
+            input_schema: serde_json::json!({"type":"object"}),
+            output_schema: serde_json::json!({"type":"string"}),
+        },
+    };
+    let names = |selected: &[CatalogTool], limit| {
+        offer_tools(selected, limit, true)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&[], 1), ["message_send"]);
+    assert_eq!(names(&[], 2), ["tools_find", "message_send"]);
+    assert_eq!(names(&[selected], 2), ["lookup", "message_send"]);
+}
+
 #[tokio::test]
 async fn background_budget_zero_leaves_interactive_capacity_and_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -172,6 +204,82 @@ async fn explicit_reply_is_routed_to_the_event_origin() {
     .unwrap();
     assert_eq!(outcome, TurnOutcome::ActionRecorded);
     assert!(inbox.pending(10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_user_facing_private_text_becomes_a_reply() {
+    use chat_core::{
+        inbox::Event,
+        turn::{ActionStatus, ModelDriver, ModelStep, RequestedCall, run_with_dispatch},
+    };
+    use serde_json::json;
+
+    struct Script;
+    impl ModelDriver for Script {
+        async fn step(&self, event: &Event) -> Result<ModelStep, String> {
+            let case = event.external_event_id.as_str();
+            let calls = match case {
+                "with-send" => Some(("message_send", json!({"text":"explicit reply"}))),
+                "wait" => Some(("attention_watch", json!({"actor":"friend","seconds":60}))),
+                _ => None,
+            };
+            Ok(ModelStep {
+                text: if case == "silence" {
+                    "   "
+                } else {
+                    "final text"
+                }
+                .into(),
+                incomplete: case == "truncated",
+                calls: calls
+                    .into_iter()
+                    .map(|(name, args)| RequestedCall {
+                        id: Some("call".into()),
+                        name: name.into(),
+                        arguments: Some(args),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("chat.sqlite3")).await.unwrap();
+    for (id, kind, content, expected) in [
+        (
+            "quoted",
+            "direct",
+            "你刚才说的“算了”是什么意思？",
+            Some("final text"),
+        ),
+        ("opt-out", "direct", "收到，不用回复。", None),
+        ("silence", "direct", "你好", None),
+        ("truncated", "direct", "你好", None),
+        ("wait", "direct", "我再找找", None),
+        ("with-send", "direct", "你好", Some("explicit reply")),
+        ("group", "group", "大家好", None),
+    ] {
+        let event = serde_json::from_value(json!({"account":"bot","actor":"friend",
+            "conversation":id,"external_event_id":id,"kind":"message","hint":"wake",
+            "delivery":"immediate","conversation_kind":kind,"content":{"text":content}}))
+        .unwrap();
+        inbox.publish("client", &event).await.unwrap();
+        let mut sent = vec![];
+        run_with_dispatch(
+            &inbox,
+            &Script,
+            &Budget::default(),
+            "2026-12-03",
+            false,
+            |action| {
+                sent.push(action.text);
+                std::future::ready(ActionStatus::Succeeded)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, expected.into_iter().collect::<Vec<_>>(), "{id}");
+    }
 }
 
 #[tokio::test]

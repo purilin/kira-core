@@ -77,6 +77,24 @@ pub struct ModelRequest<'a> {
 }
 
 impl ModelRequest<'_> {
+    /// Shared by the host and the driver when choosing how to deliver a final answer.
+    pub fn accepts_plain_reply(&self) -> bool {
+        let direct_message = |event: &Event| {
+            event.kind == "message"
+                && event.conversation_options.conversation_kind
+                    == Some(crate::event::ConversationKind::Direct)
+                && event.actor == self.context.trigger.actor
+        };
+        direct_message(self.context.trigger)
+            && self.context.unread.iter().all(direct_message)
+            && !self.context.unread.iter().any(requests_silence)
+            && !self
+                .exchanges
+                .iter()
+                .flat_map(|step| &step.calls)
+                .any(|call| matches!(call.name.as_str(), "message_send" | "attention_watch"))
+    }
+
     /// Conversation metadata and bounded event content for a model's text input.
     /// The source events remain available in the turn context.
     pub fn text_context(&self) -> Value {
@@ -90,6 +108,47 @@ impl ModelRequest<'_> {
         metadata["unread_events"] = json!(unread);
         metadata
     }
+}
+
+fn requests_silence(event: &Event) -> bool {
+    let parts = event.content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(crate::media::MAX_PARTS_PER_EVENT)
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = if parts.is_empty() {
+        event.content["text"].as_str().unwrap_or_default()
+    } else {
+        &parts
+    };
+    let text = text.to_ascii_lowercase();
+    let asks_for_no_reply = [
+        "不用回",
+        "无需回复",
+        "不必回复",
+        "别回复",
+        "先别发",
+        "don't reply",
+        "do not reply",
+        "no need to reply",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase));
+    // Short cancellations also occur in ordinary conversation, e.g. “算了”是什么意思？
+    asks_for_no_reply
+        || text
+            .split(['，', ',', '。', '.', '!', '！', '\n', '；', ';'])
+            .any(|clause| {
+                matches!(
+                    clause.trim(),
+                    "别回" | "不用了" | "算了" | "cancel" | "never mind"
+                )
+            })
 }
 
 pub(crate) fn context_metadata(

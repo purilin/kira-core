@@ -409,7 +409,6 @@ where
                     Some(crate::event::ConversationKind::Direct)
                 )
         });
-    let reply_requested = direct_chat && !proactive && explicitly_requests_reply(&unread);
     let mut memory_dependencies = MemoryDependencies::default();
     if direct_chat {
         let now_ms = jiff::Timestamp::now().as_millisecond();
@@ -622,13 +621,9 @@ where
         let mut offered = offer_tools(
             &selection,
             limit - usize::from(offer_image),
-            !catalog.tools.is_empty() && (limit > 1 || exchanges.is_empty()),
+            !catalog.tools.is_empty(),
         );
         if offer_image {
-            if !offered.iter().any(|tool| tool.name == "message_send") {
-                offered.pop();
-                offered.extend(offer_tools(&[], 1, false));
-            }
             offered.push(crate::catalog::OfferedTool {
                 name: "image_open".into(),
                 description: "Open an image by ID from the current conversation or history_search. Use this only when visual information is relevant.".into(),
@@ -656,16 +651,15 @@ where
         {
             break;
         }
-        let response = driver
-            .complete(&ModelRequest {
-                context: &context,
-                media_input: media.as_ref().map(|input| input.parts.as_slice()),
-                tools: &offered,
-                exchanges: &exchanges,
-                platforms: &catalog.platforms,
-                activity: &catalog.activity,
-            })
-            .await;
+        let request = ModelRequest {
+            context: &context,
+            media_input: media.as_ref().map(|input| input.parts.as_slice()),
+            tools: &offered,
+            exchanges: &exchanges,
+            platforms: &catalog.platforms,
+            activity: &catalog.activity,
+        };
+        let response = driver.complete(&request).await;
         let step = match response {
             Ok(step) => step,
             Err(error) => {
@@ -698,27 +692,17 @@ where
         for call in &step.calls {
             *ids.entry(call.id.as_deref()).or_insert(0) += 1;
         }
-        let used_image = media.as_ref().is_some_and(|input| {
-            input
-                .parts
-                .iter()
-                .any(|part| matches!(part, crate::media::InputPart::Image { .. }))
-        });
-        let fallback = (reply_requested
-            && (used_image || !exchanges.is_empty())
+        let plain_reply = (!proactive
+            && request.accepts_plain_reply()
             && !step.incomplete
             && step.calls.is_empty()
             && !step.text.trim().is_empty()
-            && step.text.trim().len() <= 16_384
-            && !exchanges
-                .iter()
-                .flat_map(|exchange| &exchange.calls)
-                .any(|call| matches!(call.name.as_str(), "message_send" | "attention_watch")))
-        .then(|| RequestedCall {
-            id: None,
-            name: "message_send".into(),
-            arguments: Some(json!({"text": step.text.trim()})),
-        });
+            && step.text.trim().len() <= 16_384)
+            .then(|| RequestedCall {
+                id: None,
+                name: "message_send".into(),
+                arguments: Some(json!({"text": step.text.trim()})),
+            });
         let mut next_selection = Vec::new();
         let mut decisions: Vec<_> = step
             .calls
@@ -763,7 +747,7 @@ where
                 }
             })
             .collect();
-        if let Some(call) = &fallback {
+        if let Some(call) = &plain_reply {
             decisions.push(ToolDecision {
                 request: call,
                 effect: builtin_effect(call),
@@ -894,71 +878,6 @@ where
         batch_size = batch.len());
     catalog_for.finished(&origin, pending.seq, &outcome);
     Ok(outcome)
-}
-
-fn explicitly_requests_reply(events: &[crate::event::Event]) -> bool {
-    let mut requested = false;
-    for event in events.iter().filter(|event| event.kind == "message") {
-        let text = event.content["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(crate::media::MAX_PARTS_PER_EVENT)
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| part["text"].as_str())
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let text = if text.is_empty() {
-            event.content["text"].as_str().unwrap_or_default()
-        } else {
-            &text
-        };
-        let text = text.trim().to_lowercase();
-        if [
-            "不用回",
-            "无需回复",
-            "不必回复",
-            "别回复",
-            "先别发",
-            "不用了",
-            "算了",
-            "don't reply",
-            "do not reply",
-            "no need to reply",
-            "never mind",
-        ]
-        .iter()
-        .any(|word| text.contains(word))
-        {
-            return false;
-        }
-        requested |= text.ends_with(['?', '？', '吗', '么'])
-            || [
-                "帮我",
-                "帮忙",
-                "麻烦你",
-                "请问",
-                "告诉我",
-                "这是什么",
-                "图里是什么",
-                "看一下",
-                "看下这张",
-                "看看这张",
-                "分析这张",
-                "what is ",
-                "what's ",
-                "what are ",
-                "can you ",
-                "could you ",
-                "please ",
-                "tell me ",
-                "show me ",
-            ]
-            .iter()
-            .any(|word| text.starts_with(word));
-    }
-    requested
 }
 
 fn resume_selection(catalog: &Catalog, exchanges: &[ToolExchange]) -> Vec<CatalogTool> {

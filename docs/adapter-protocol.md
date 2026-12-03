@@ -30,9 +30,11 @@
 
 `action_id` 是独立于收件 seq 的全局整数。同次决策可产生多个发送，客户端逐个执行，并用原 action_id 确认。发送工具每调用一次产生一条平台消息。若平台确认某条失败，或发送后 Core 无法确认结果，同一步后续发送会跳过。已经发出的动作以平台回执为准。
 
+私聊入站请标记 `conversation_kind: "direct"`。模型直接写给对方的完整最终正文，会走与显式 `message_send` 相同的队列和回执。普通闲聊、提问和工具查询后的回答都能投递，模型也可以选择留空。群聊和未标记类型的会话沿用显式发送。
+
 ## 声明平台工具
 
-账号的工具描述通过可选的 `capabilities` 提供。重连可更换清单。
+账号的工具描述通过可选的 `capabilities` 提供。重连可更换清单。基于同一清单构建分类文档与通用 JSON 调用的后续方案见[平台 API 接口提案](design/adapter-api-discovery.md)。
 
 ```json
 {"type":"hello","version":1,"accounts":["bot-b"],"capabilities":[{"id":"poll.get","category":"poll","description":"按编号读取投票结果","usage":"id 为本群投票编号","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"output_schema":{"type":"object","properties":{"winner":{"type":"string"}},"required":["winner"]},"effect":"read"}]}

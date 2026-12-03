@@ -58,6 +58,14 @@ impl Chatd {
             let wait = messages.contains("photo-without-reply")
                 && !messages.contains("what is in the earlier photo");
             requests.send(body).unwrap();
+            if messages.contains("我到家了") {
+                return Json(json!({
+                    "id":"text-answer","object":"chat.completion","created":1,"model":"mock-model",
+                    "choices":[{"index":0,"finish_reason":"stop","message":{
+                        "role":"assistant","content":"到家就好。"
+                    }}]
+                }));
+            }
             if should_open || wait {
                 let mut message = json!({"role":"assistant","content":""});
                 if should_open {
@@ -643,4 +651,25 @@ async fn explicit_private_history_question_delivers_plain_final_answer() {
     assert!(first["tools"].to_string().contains("history_search"));
     let second = host.requests.try_recv().unwrap();
     assert!(second["messages"].to_string().contains("succeeded"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_private_chat_delivers_first_step_text_without_another_model_call() {
+    let (mut host, _) = Chatd::start(false, false).await;
+    host.publish(
+        json!({"type":"event","account":"bot","conversation":"alice-dm",
+        "external_event_id":"home","kind":"message","conversation_kind":"direct",
+        "actor":"alice","delivery":"immediate","content":{"text":"我到家了"}}),
+    );
+    let sent = read_json(&mut host.socket);
+    assert_eq!(sent["tool"], "message.send");
+    assert_eq!(sent["account"], "bot");
+    assert_eq!(sent["conversation"], "alice-dm");
+    assert_eq!(sent["arguments"]["text"], "到家就好。");
+    send_json(
+        &mut host.socket,
+        json!({"type":"result","action_id":sent["action_id"],"ok":true}),
+    );
+    assert!(host.requests.try_recv().is_ok());
+    assert!(host.requests.try_recv().is_err());
 }

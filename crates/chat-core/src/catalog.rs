@@ -198,7 +198,8 @@ pub struct OfferedTool {
 pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> Vec<OfferedTool> {
     use serde_json::json;
     let mut tools = Vec::new();
-    if discover && (limit != 1 || selection.is_empty()) {
+    // Reserve space for replying and for tools returned by the previous search.
+    if discover && limit.saturating_sub(1) > selection.len() {
         tools.push(OfferedTool {
             name: "tools_find".into(),
             description: "Find authorized tools, including public web search when enabled, by platform, account, conversation, category and search term. The selected tools can be called on the next step.".into(),
