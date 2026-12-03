@@ -1,3 +1,5 @@
+mod episodes;
+pub use episodes::Consolidation;
 mod follow_ups;
 pub use follow_ups::{FollowUp, FollowUpIntent};
 
@@ -65,15 +67,19 @@ pub struct MemorySummary {
 pub(crate) struct MemoryDependencies {
     pub(crate) facts: Vec<i64>,
     pub(crate) summary: Option<(i64, i64)>,
+    pub(crate) episodes: Vec<i64>,
 }
 
 #[derive(Debug)]
 pub struct SemanticMemoryClaim {
     job_id: i64,
     through_seq: i64,
+    cursor: i64,
+    direct: bool,
     actor: String,
     token: String,
     pub evidence: Vec<SemanticEvidence>,
+    pub follow_ups: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -366,8 +372,8 @@ impl Inbox {
             return Ok(None);
         }
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
-        let candidate: Option<(i64, i64, i64, String)> = sqlx::query_as(
-            "SELECT j.job_id,j.processed_seq,j.semantic_seq,e.payload ->> '$.actor'
+        let candidate: Option<(i64, i64, i64, String, bool)> = sqlx::query_as(
+            "SELECT j.job_id,j.processed_seq,j.semantic_seq,e.payload ->> '$.actor',e.payload ->> '$.conversation_kind'='direct'
              FROM memory_jobs j JOIN events e ON e.seq=j.processed_seq
              WHERE j.processed_seq>j.semantic_seq AND j.attempts<3
                AND j.next_attempt_ms<=?1 AND j.lease_until_ms<=?1 AND j.through_seq=j.processed_seq
@@ -376,27 +382,48 @@ impl Inbox {
         .bind(now_ms)
         .fetch_optional(&mut *txn)
         .await?;
-        let Some((id, through, cursor, actor)) = candidate else {
+        let Some((id, through, cursor, actor, direct)) = candidate else {
             return Ok(None);
         };
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT e.seq,e.payload FROM events e JOIN memory_jobs j ON j.job_id=?1
-             WHERE e.client_id=j.client_id AND e.account=j.account AND json_extract(e.payload,'$.conversation')=j.conversation
-               AND e.seq>?2 AND e.seq<=?3 AND e.payload ->> '$.actor'=?4
-               AND e.payload ->> '$.kind' IN ('message','message.edit')
-               AND e.payload ->> '$.conversation_kind'='direct'
-               AND EXISTS (SELECT 1 FROM eligible_contact_relationships r WHERE
-                    r.client_id=e.client_id AND r.account=e.account AND r.conversation=j.conversation AND r.actor=?4)
+        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT e.seq,e.payload,
+              (SELECT coalesce(max(CASE
+                    WHEN call.name IN ('attention_watch','memory_manage','contact_remember') AND call.status='succeeded' THEN 3
+                    WHEN call.name IN ('image_open','history_search') AND call.status='succeeded' THEN 2
+                    WHEN call.name='message_send' AND call.status='succeeded' THEN 1 ELSE 0 END),0)
+                 FROM turn_events t JOIN tool_calls call ON call.event_seq=t.turn_id
+                 WHERE t.event_seq=e.seq)
+             FROM events e JOIN memory_jobs j ON j.job_id=?1
+             WHERE e.client_id=j.client_id AND e.account=j.account AND e.payload ->> '$.conversation'=j.conversation
+               AND e.seq>?2 AND e.seq<=?3
+               AND EXISTS (SELECT 1 FROM turn_events t WHERE t.event_seq=e.seq)
                AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq)
                AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.client_id=e.client_id
-                    AND s.account=e.account AND s.conversation=j.conversation AND s.actor=?4 AND s.through_seq>=e.seq)
-             ORDER BY e.seq DESC LIMIT 8",
-        ).bind(id).bind(cursor).bind(through).bind(&actor).fetch_all(&mut *txn).await?;
-        let evidence = rows
+                   AND s.account=e.account AND s.conversation=j.conversation
+                   AND s.actor=e.payload ->> '$.actor' AND s.through_seq>=e.seq)
+             ORDER BY e.seq LIMIT 32",
+        ).bind(id).bind(cursor).bind(through).fetch_all(&mut *txn).await?;
+        let processed = if rows.len() == 32 {
+            rows.last().map_or(through, |row| row.0)
+        } else {
+            through
+        };
+        let actor = if direct { actor } else { String::new() };
+        let mut evidence = rows
             .into_iter()
-            .rev()
-            .filter_map(|(seq, payload)| {
+            .filter_map(|(seq, payload, score)| {
                 let event: Event = serde_json::from_str(&payload).ok()?;
+                if !matches!(event.kind.as_str(), "message" | "message.edit")
+                    || (direct
+                        && (event.actor != actor
+                            || event.conversation_options.conversation_kind
+                                != Some(crate::event::ConversationKind::Direct)))
+                    || (!direct
+                        && event.conversation_options.conversation_kind
+                            != Some(crate::event::ConversationKind::Group))
+                {
+                    return None;
+                }
                 let text = event.content["text"]
                     .as_str()
                     .filter(|text| !text.trim().is_empty())
@@ -414,15 +441,24 @@ impl Inbox {
                         )
                     })?;
                 let end = text.floor_char_boundary(text.len().min(MAX_TEXT));
-                (!text[..end].trim().is_empty()).then(|| SemanticEvidence {
-                    seq,
-                    text: text[..end].into(),
+                (!text[..end].trim().is_empty()).then(|| {
+                    (
+                        score,
+                        SemanticEvidence {
+                            seq,
+                            text: text[..end].into(),
+                        },
+                    )
                 })
             })
             .collect::<Vec<_>>();
+        evidence.sort_by_key(|(score, item)| (std::cmp::Reverse(*score), item.seq));
+        evidence.truncate(8);
+        evidence.sort_by_key(|(_, item)| item.seq);
+        let evidence: Vec<_> = evidence.into_iter().map(|(_, item)| item).collect();
         if evidence.is_empty() {
             sqlx::query("UPDATE memory_jobs SET semantic_seq=?1 WHERE job_id=?2")
-                .bind(through)
+                .bind(processed)
                 .bind(id)
                 .execute(&mut *txn)
                 .await?;
@@ -452,6 +488,18 @@ impl Inbox {
         .bind(day)
         .execute(&mut *txn)
         .await?;
+        let follow_ups = if direct {
+            sqlx::query_as::<_, (i64, String)>(
+                "SELECT f.id,f.topic FROM direct_follow_ups f JOIN events e ON e.seq=f.source_seq
+                 JOIN memory_jobs j ON j.job_id=?1 AND e.client_id=j.client_id AND e.account=j.account
+                    AND e.payload ->> '$.conversation'=j.conversation
+                 WHERE f.state IN ('open','claimed') AND f.expires_ms>?2 AND e.payload ->> '$.actor'=?3
+                 AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq)
+                 ORDER BY f.due_ms LIMIT 6")
+                .bind(id).bind(now_ms).bind(&actor).fetch_all(&mut *txn).await?
+        } else {
+            Vec::new()
+        };
         let token: String = sqlx::query_scalar(
             "UPDATE memory_jobs SET attempts=attempts+1,lease_until_ms=?1,lease_token=hex(randomblob(16))
              WHERE job_id=?2 RETURNING lease_token",
@@ -460,9 +508,12 @@ impl Inbox {
         Ok(Some(SemanticMemoryClaim {
             job_id: id,
             through_seq: through,
+            cursor: processed,
+            direct,
             actor,
             token,
             evidence,
+            follow_ups,
         }))
     }
 
@@ -471,6 +522,35 @@ impl Inbox {
         claim: SemanticMemoryClaim,
         now_ms: i64,
         result: Result<Option<&str>, &str>,
+    ) -> Result<(), sqlx::Error> {
+        self.finish_semantic_memory(claim, now_ms, result, None)
+            .await
+    }
+
+    pub async fn complete_consolidation(
+        &self,
+        claim: SemanticMemoryClaim,
+        now_ms: i64,
+        result: Result<Consolidation, String>,
+    ) -> Result<(), sqlx::Error> {
+        match result {
+            Ok(output) => {
+                self.finish_semantic_memory(claim, now_ms, Ok(None), Some(&output))
+                    .await
+            }
+            Err(error) => {
+                self.finish_semantic_memory(claim, now_ms, Err(&error), None)
+                    .await
+            }
+        }
+    }
+
+    async fn finish_semantic_memory(
+        &self,
+        claim: SemanticMemoryClaim,
+        now_ms: i64,
+        result: Result<Option<&str>, &str>,
+        consolidation: Option<&Consolidation>,
     ) -> Result<(), sqlx::Error> {
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let fresh: Option<bool> = sqlx::query_scalar(
@@ -500,8 +580,13 @@ impl Inbox {
         .await?;
         let mut summary = None;
         let (processed, error) = match result {
+            _ if !fresh => (false, None),
             Ok(value) => {
                 if fresh && !invalid {
+                    if let Some(output) = consolidation {
+                        Self::apply_consolidation(&mut txn, &claim, output, now_ms, claim.direct)
+                            .await?;
+                    }
                     summary = value
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && s.len() <= 2048);
@@ -521,7 +606,7 @@ impl Inbox {
         sqlx::query("UPDATE memory_jobs SET semantic_seq=CASE WHEN ?1 THEN max(semantic_seq,?2) ELSE semantic_seq END,
            attempts=CASE WHEN ?1 THEN 0 ELSE attempts END,lease_until_ms=0,lease_token=NULL,
            next_attempt_ms=CASE WHEN ?1 THEN 0 ELSE ?3+attempts*60000 END,last_error=?4 WHERE job_id=?5")
-            .bind(processed).bind(claim.through_seq).bind(now_ms).bind(error).bind(claim.job_id)
+            .bind(processed).bind(claim.cursor).bind(now_ms).bind(error).bind(claim.job_id)
             .execute(&mut *txn).await?;
         txn.commit().await?;
         Ok(())
@@ -557,7 +642,14 @@ impl Inbox {
         }
         if let Some((job, through)) = dependencies.summary {
             sqlx::query("INSERT OR IGNORE INTO turn_memory_summaries(turn_id,job_id,through_seq) VALUES(?1,?2,?3)")
-                .bind(turn_id).bind(job).bind(through).execute(conn).await?;
+                .bind(turn_id).bind(job).bind(through).execute(&mut *conn).await?;
+        }
+        for id in &dependencies.episodes {
+            sqlx::query("INSERT INTO turn_memory_episodes VALUES (?,?) ON CONFLICT DO NOTHING")
+                .bind(turn_id)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
         }
         Ok(())
     }
@@ -566,7 +658,7 @@ impl Inbox {
         conn: &mut SqliteConnection,
         turn_id: i64,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_memory WHERE turn_id=?1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_episodes WHERE turn_id=?1)")
             .bind(turn_id)
             .fetch_one(conn)
             .await
@@ -679,6 +771,7 @@ mod tests {
             &MemoryDependencies {
                 facts: vec![cross[0].fact_id],
                 summary: None,
+                episodes: Vec::new(),
             },
         )
         .await

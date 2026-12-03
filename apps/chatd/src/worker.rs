@@ -65,34 +65,35 @@ async fn maintain_once(inbox: &Inbox, config: &Config) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
     {
-        let result = driver.summarize_memory(&claim.evidence).await;
+        let result = driver.consolidate_memory(&claim).await;
         let finished = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
         inbox
-            .complete_semantic_memory(
-                claim,
-                finished,
-                result
-                    .as_ref()
-                    .map(|v| v.as_deref())
-                    .map_err(String::as_str),
-            )
+            .complete_consolidation(claim, finished, result)
             .await
             .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, settings: watch::Receiver<Config>) {
+async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Receiver<Config>) {
     loop {
-        let attention = settings.borrow().attention.clone();
+        let attention = settings.borrow_and_update().attention.clone();
         match run_outbox_once(inbox, tools, &attention, |action| tools.dispatch(action)).await {
             Ok(true) => continue,
             Ok(false) => {}
             Err(reason) => tracing::warn!(event = "outbox.failed", %reason),
         }
+        let wait = inbox
+            .next_paced_delay(&attention)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Duration::from_millis(500))
+            .min(Duration::from_millis(500));
         tokio::select! {
             _ = inbox.wait_for_outbox() => {},
-            _ = sleep(Duration::from_millis(500)) => {},
+            changed = settings.changed() => if changed.is_err() { return; },
+            _ = sleep(wait) => {},
         }
     }
 }

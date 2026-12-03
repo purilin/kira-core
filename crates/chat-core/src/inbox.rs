@@ -3,8 +3,8 @@ mod admin;
 mod memory;
 pub(crate) use memory::MemoryDependencies;
 pub use memory::{
-    FollowUp, FollowUpIntent, MemoryFact, MemoryIdentity, MemoryJob, MemoryProposal, MemorySummary,
-    SemanticEvidence, SemanticMemoryClaim,
+    Consolidation, FollowUp, FollowUpIntent, MemoryFact, MemoryIdentity, MemoryJob, MemoryProposal,
+    MemorySummary, SemanticEvidence, SemanticMemoryClaim,
 };
 mod batches;
 mod clients;
@@ -58,7 +58,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 16 {
+        if version > 17 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -187,6 +187,14 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
             sqlx::query("PRAGMA user_version = 16")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 17 {
+            sqlx::raw_sql(include_str!("../migrations/0017_episodic_memory.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 17")
                 .execute(&mut *transaction)
                 .await?;
         }

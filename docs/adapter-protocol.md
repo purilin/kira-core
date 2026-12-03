@@ -124,3 +124,5 @@ Core 把派生文字限制在每段至多 1400 UTF-8 字节，继续按段数、
 Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数组、目标、操作、参数和动作号。判断整组发言人，返回最低角色及交集许可。空发言人数组表示 Kira 主动执行。查询宿主工具角色使用操作 `core.role`。适配器回复 `{"type":"authz.result","request_id":"同一请求ID","role":"user","allowed":true,"revision":"r2"}`。角色模式的 `action.authorization` 带来源、主体和修订，适配器根据实际参数在执行前再次检查。宿主管理员可在 `[permissions.internal]` 启用 `mode="roles"`，通过 `min_role` 和 `trusted_role_ceiling` 两个子表管理本地工具。
 
 角色模式的 `authorization.routes` 可声明最多八个允许访问的目标，每项包含 `client_id`、`account`、`conversation`。两端均启用角色模式时，由双方分别确认该目标与操作。同一连接的 `authorization.conversation_results` 可列出允许结果进入群聊上下文的能力 ID。
+
+适配器取得参与者对该事件的明确同意后，可以在事件顶层声明 `share_memory: true`。只有所有引用证据都带这个标记，情景摘要才可供其他会话按当前话题召回。缺省只在原受众内召回具体经历。撤回或编辑会使旧证据和派生摘要失效。

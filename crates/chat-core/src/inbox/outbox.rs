@@ -5,6 +5,32 @@ use crate::{
 };
 use serde_json::Value;
 
+const OUTBOX_TIMING: &str = "WITH pending AS MATERIALIZED (
+                SELECT a.*, trigger.client_id, trigger.account,
+                    trigger.payload ->> '$.conversation' AS conversation,
+                    a.payload ->> '$.tool' IS NULL AS message,
+                    NOT EXISTS (SELECT 1 FROM contact_claims WHERE event_seq=a.event_seq)
+                        AND trigger.payload ->> '$.kind' = 'message'
+                        AND COALESCE(trigger.payload ->> '$.delivery',
+                            CASE WHEN ?2 OR (trigger.payload ->> '$.conversation_kind' = 'direct'
+                                AND COALESCE(trigger.payload ->> '$.hint','background') = 'background')
+                            THEN 'conversational' ELSE 'immediate' END) = 'conversational' AS paced
+                FROM actions a JOIN events trigger ON trigger.seq=a.event_seq
+                WHERE a.status='pending'
+            ), timing AS MATERIALIZED (
+                SELECT a.*, CASE WHEN ?1 AND a.message AND a.paced AND a.enqueued_ms IS NOT NULL
+                    THEN max(a.enqueued_ms, COALESCE((
+                        SELECT max(prior.completed_ms) FROM actions prior
+                        WHERE prior.status='succeeded' AND prior.action_id<a.action_id
+                          AND prior.payload ->> '$.tool' IS NULL
+                          AND prior.payload ->> '$.client_id'=a.client_id
+                          AND prior.payload ->> '$.account'=a.account
+                          AND prior.payload ->> '$.conversation'=a.conversation
+                    ), 0)) + min(2500, 800 + 30 * length(a.payload ->> '$.text'))
+                    ELSE 0 END AS ready_ms
+                FROM pending a
+            )";
+
 impl Inbox {
     pub(crate) async fn contact_current(&self, turn: i64) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
@@ -20,7 +46,8 @@ impl Inbox {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM actions a
                 WHERE a.action_id = ? AND (a.event_seq IN (SELECT event_seq FROM blocked_contact_claims)
-                    OR EXISTS (SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq)))",
+                    OR EXISTS (SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq)))",
         )
         .bind(action_id)
         .fetch_one(&self.0)
@@ -164,6 +191,7 @@ impl Inbox {
                 WHERE source.turn_id = a.event_seq AND source.used
               ) OR EXISTS (
                 SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
               ))",
         ).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
         sqlx::query(
@@ -193,31 +221,7 @@ impl Inbox {
         let legacy =
             attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
         let row: Option<(i64, i64, i64, String, Option<String>)> = sqlx::query_as(
-            "WITH pending AS MATERIALIZED (
-                SELECT a.*, trigger.client_id, trigger.account,
-                    trigger.payload ->> '$.conversation' AS conversation,
-                    a.payload ->> '$.tool' IS NULL AS message,
-                    NOT EXISTS (SELECT 1 FROM contact_claims WHERE event_seq=a.event_seq)
-                        AND trigger.payload ->> '$.kind' = 'message'
-                        AND COALESCE(trigger.payload ->> '$.delivery',
-                            CASE WHEN ?2 OR (trigger.payload ->> '$.conversation_kind' = 'direct'
-                                AND COALESCE(trigger.payload ->> '$.hint','background') = 'background')
-                            THEN 'conversational' ELSE 'immediate' END) = 'conversational' AS paced
-                FROM actions a JOIN events trigger ON trigger.seq=a.event_seq
-                WHERE a.status='pending'
-            ), timing AS MATERIALIZED (
-                SELECT a.*, CASE WHEN ?1 AND a.message AND a.paced AND a.enqueued_ms IS NOT NULL
-                    THEN max(a.enqueued_ms, COALESCE((
-                        SELECT max(prior.completed_ms) FROM actions prior
-                        WHERE prior.status='succeeded' AND prior.action_id<a.action_id
-                          AND prior.payload ->> '$.tool' IS NULL
-                          AND prior.payload ->> '$.client_id'=a.client_id
-                          AND prior.payload ->> '$.account'=a.account
-                          AND prior.payload ->> '$.conversation'=a.conversation
-                    ), 0)) + min(2500, 800 + 30 * length(a.payload ->> '$.text'))
-                    ELSE 0 END AS ready_ms
-                FROM pending a
-            )
+            &format!("{OUTBOX_TIMING}
             UPDATE actions SET status = 'in_flight' WHERE action_id = (
                 SELECT a.action_id FROM timing a
                 WHERE a.ready_ms <= ?3 AND NOT EXISTS (
@@ -243,7 +247,7 @@ impl Inbox {
                 ))
                 ORDER BY a.action_id LIMIT 1
             ) RETURNING event_seq, step_no, ordinal, json_set(payload, '$.action_id', action_id),
-                (SELECT person_key FROM contact_claims c WHERE c.event_seq = actions.event_seq)")
+                (SELECT person_key FROM contact_claims c WHERE c.event_seq = actions.event_seq)"))
             .bind(attention.pace_replies).bind(legacy).bind(now_ms)
             .fetch_optional(&mut *txn).await?;
         let parsed = row
@@ -255,6 +259,28 @@ impl Inbox {
             .transpose()?;
         txn.commit().await?;
         Ok(parsed)
+    }
+
+    pub async fn next_paced_delay(
+        &self,
+        attention: &crate::config::Attention,
+    ) -> Result<Option<std::time::Duration>, sqlx::Error> {
+        if !attention.pace_replies {
+            return Ok(None);
+        }
+        let now = jiff::Timestamp::now().as_millisecond();
+        let legacy =
+            attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
+        let next: Option<i64> = sqlx::query_scalar(&format!(
+            "{OUTBOX_TIMING}
+            SELECT min(ready_ms) FROM timing WHERE ready_ms>?3"
+        ))
+        .bind(true)
+        .bind(legacy)
+        .bind(now)
+        .fetch_one(&self.0)
+        .await?;
+        Ok(next.map(|deadline| std::time::Duration::from_millis((deadline - now) as u64)))
     }
 
     pub async fn has_delivery_backlog(&self) -> Result<bool, sqlx::Error> {

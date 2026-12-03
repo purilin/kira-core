@@ -445,23 +445,71 @@ where
                 )
         });
     let mut memory_dependencies = MemoryDependencies::default();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let (episodes, ids) = inbox
+        .episodic_context(&origin, &unread, pending.seq, now)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut memory_slots = 2usize.saturating_sub(
+        episodes
+            .iter()
+            .filter(|item| item.role != "shared_interest")
+            .count(),
+    );
+    let mut memory_bytes = 1024usize.saturating_sub(
+        episodes
+            .iter()
+            .map(|item| item.content.to_string().len())
+            .sum(),
+    );
+    memory_dependencies.episodes = ids;
+    recent.extend(episodes);
     if direct_chat {
-        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let query = unread
+            .iter()
+            .map(|event| {
+                crate::media::history_content(&event.content)
+                    .unwrap_or_else(|| event.content.clone())
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         for fact in inbox
-            .recall_memory(&origin, &pending.event.actor, now_ms)
+            .recall_memory(&origin, &pending.event.actor, now)
             .await
             .map_err(|e| e.to_string())?
         {
+            if memory_slots == 0 {
+                break;
+            }
+            let topic = fact.topic.to_lowercase();
+            let value = fact.value.to_lowercase();
+            if !query.contains(&topic) && !query.contains(&value) {
+                continue;
+            }
+            let content = json!({"topic":fact.topic,"value":fact.value});
+            let bytes = content.to_string().len();
+            if bytes > memory_bytes {
+                continue;
+            }
+            memory_slots -= 1;
+            memory_bytes -= bytes;
             memory_dependencies.facts.push(fact.fact_id);
             recent.push(HistoryItem {
                 role: "remembered_fact",
-                content: json!({"topic":fact.topic,"value":fact.value,"source_seq":fact.source_seq}),
+                content,
             });
         }
-        if let Some(summary) = inbox
-            .memory_summary(&origin, &pending.event.actor)
-            .await
-            .map_err(|e| e.to_string())?
+        if memory_slots > 0
+            && ["记得", "之前", "remember", "last time"]
+                .iter()
+                .any(|cue| query.contains(cue))
+            && let Some(summary) = inbox
+                .memory_summary(&origin, &pending.event.actor)
+                .await
+                .map_err(|e| e.to_string())?
+            && json!(&summary.text).to_string().len() <= memory_bytes
         {
             memory_dependencies.summary = Some((summary.job_id, summary.through_seq));
             recent.push(HistoryItem {
@@ -470,7 +518,7 @@ where
             });
         }
         let follow_ups = inbox
-            .list_follow_ups(&origin, &pending.event.actor, now_ms)
+            .list_follow_ups(&origin, &pending.event.actor, now)
             .await
             .map_err(|e| e.to_string())?;
         if !follow_ups.is_empty() {
