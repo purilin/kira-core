@@ -10,7 +10,7 @@ const OUTBOX_TIMING: &str = "WITH pending AS MATERIALIZED (
                     trigger.payload ->> '$.conversation' AS conversation,
                     a.payload ->> '$.tool' IS NULL AS message,
                     NOT EXISTS (SELECT 1 FROM contact_claims WHERE event_seq=a.event_seq)
-                        AND trigger.payload ->> '$.kind' = 'message'
+                        AND trigger.payload ->> '$.kind' IN ('message','interaction')
                         AND COALESCE(trigger.payload ->> '$.delivery',
                             CASE WHEN ?2 OR (trigger.payload ->> '$.conversation_kind' = 'direct'
                                 AND COALESCE(trigger.payload ->> '$.hint','background') = 'background')

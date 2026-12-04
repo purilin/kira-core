@@ -1,6 +1,7 @@
 //! Encode a core model request as Rig messages and tool definitions.
 
 use chat_core::{
+    config::Model,
     media::{ImageMime, InputPart},
     model::ModelRequest,
 };
@@ -10,6 +11,45 @@ use rig_core::{
         AssistantContent, AssistantMessage, CallId, ImageMediaType, Message, ToolName, UserContent,
     },
 };
+
+#[derive(Default)]
+pub(super) struct Sampling {
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    presence_penalty: Option<f64>,
+    frequency_penalty: Option<f64>,
+}
+
+impl From<&Model> for Sampling {
+    fn from(model: &Model) -> Self {
+        Self {
+            temperature: model.temperature,
+            top_p: model.top_p,
+            presence_penalty: model.presence_penalty,
+            frequency_penalty: model.frequency_penalty,
+        }
+    }
+}
+
+impl Sampling {
+    pub(super) fn apply(&self, mut request: CompletionRequest) -> CompletionRequest {
+        use rig_core::providers::openai::extension::{ChatOptions, OpenAiOptions};
+
+        if let Some(temperature) = self.temperature {
+            request = request.temperature(temperature);
+        }
+        if let Some(top_p) = self.top_p {
+            request = request.top_p(top_p);
+        }
+        if self.presence_penalty.is_some() || self.frequency_penalty.is_some() {
+            let mut chat = ChatOptions::new();
+            chat.presence_penalty = self.presence_penalty;
+            chat.frequency_penalty = self.frequency_penalty;
+            request = request.provider_option(OpenAiOptions::new().chat(chat));
+        }
+        request
+    }
+}
 
 fn user_message(request: &ModelRequest<'_>) -> Message {
     let Some(parts) = request.media_input else {
@@ -35,6 +75,7 @@ fn user_message(request: &ModelRequest<'_>) -> Message {
                     let media_type = match mime {
                         ImageMime::Png => ImageMediaType::PNG,
                         ImageMime::Jpeg => ImageMediaType::JPEG,
+                        ImageMime::Webp => ImageMediaType::WEBP,
                     };
                     UserContent::image_raw(bytes.clone(), Some(media_type), None)
                 }

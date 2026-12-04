@@ -35,10 +35,14 @@ def chat_message(account, conversation, native_id, actor, parts, *, direct=False
     return event
 
 
-def interaction(account, conversation, native_id, actor, kind, content):
-    return dict(type="event", account=account, conversation=conversation,
-                external_event_id=event_key(conversation, native_id), actor=actor,
-                kind=kind, delivery="immediate", hint="wake", content=content)
+def interaction(account, conversation, native_id, actor, kind, content, *,
+                conversation_kind=None, delivery="immediate", hint="wake"):
+    event = dict(type="event", account=account, conversation=conversation,
+                 external_event_id=event_key(conversation, native_id), actor=actor,
+                 kind=kind, delivery=delivery, hint=hint, content=content)
+    if conversation_kind is not None:
+        event["conversation_kind"] = conversation_kind
+    return event
 
 
 class PlatformRejected(Exception):

@@ -2,7 +2,7 @@
 
 use crate::{
     catalog::Scope,
-    event::Event,
+    event::{Event, bounded_description, interaction_description},
     inbox::{Inbox, PendingEvent},
     turn::CatalogProvider,
 };
@@ -20,13 +20,24 @@ pub(crate) const MAX_PARTS_PER_EVENT: usize = 32;
 pub enum ImageMime {
     Png,
     Jpeg,
+    Webp,
 }
 
 impl ImageMime {
+    pub fn from_mime(mime: &str) -> Option<Self> {
+        match mime {
+            "image/png" => Some(Self::Png),
+            "image/jpeg" => Some(Self::Jpeg),
+            "image/webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
         }
     }
 }
@@ -232,6 +243,30 @@ fn parse_parts<'a>(scope: &Scope, event: &'a Event) -> Option<Vec<Content<'a>>> 
     Some(parsed)
 }
 
+fn extension_part(part: &Value) -> Option<Value> {
+    let kind = text(&part["type"])?;
+    if kind.len() > 64
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return None;
+    }
+    let label = bounded_description(&part["label"], 96);
+    let summary = bounded_description(&part["summary"], 384);
+    if label.is_none() && summary.is_none() {
+        return None;
+    }
+    let mut description = json!({"type":kind});
+    if let Some(label) = label {
+        description["label"] = json!(label);
+    }
+    if let Some(summary) = summary {
+        description["summary"] = json!(summary);
+    }
+    Some(description)
+}
+
 pub(crate) fn descriptive_part(part: &Value) -> Option<String> {
     match part["type"].as_str()? {
         "mention" => {
@@ -253,7 +288,7 @@ pub(crate) fn descriptive_part(part: &Value) -> Option<String> {
                 None => format!("[附件，未读取正文] {filename}"),
             })
         }
-        _ => None,
+        _ => extension_part(part).map(|description| format!("[平台描述的消息段] {description}")),
     }
 }
 
@@ -314,11 +349,10 @@ fn image_request(
     if part["type"] != "image" {
         return Err(ImageStatus::Invalid);
     }
-    let mime = match part["mime"].as_str() {
-        Some("image/png") => ImageMime::Png,
-        Some("image/jpeg") => ImageMime::Jpeg,
-        _ => return Err(ImageStatus::Unsupported),
-    };
+    let mime = part["mime"]
+        .as_str()
+        .and_then(ImageMime::from_mime)
+        .ok_or(ImageStatus::Unsupported)?;
     let media_ref = part["media_ref"]
         .as_str()
         .filter(|value| !value.trim().is_empty() && value.len() <= 256)
@@ -355,9 +389,16 @@ pub(crate) fn history_content_at(content: &Value, seq: Option<i64>) -> Option<Va
                 json!({"type":"text", "text":text})
             }
             Some("image") => json!({"type":"image","status":"history"}),
-            _ => {
+            Some("mention" | "audio" | "file" | "attachment") => {
                 if let Some(description) = descriptive_part(part) {
                     json!({"type":"text", "text":description, "original_type":part["type"]})
+                } else {
+                    json!({"type":"unknown","status":"unsupported"})
+                }
+            }
+            _ => {
+                if let Some(description) = extension_part(part) {
+                    description
                 } else if attachment_ref(part).is_some() {
                     json!({"type":part["type"]})
                 } else {
@@ -585,6 +626,9 @@ impl OpenImages {
                 .as_object_mut()
                 .expect("event is an object")
                 .remove("content");
+            if event.kind == "interaction" {
+                label["interaction"] = interaction_description(&event.content);
+            }
             if references.contains_key(&seq) && !batch.iter().any(|source| source.seq == seq) {
                 label["source"] = json!("quoted_message");
             }

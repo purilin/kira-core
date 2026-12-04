@@ -1,7 +1,7 @@
 //! Platform-neutral incoming events, as stored and exchanged on the wire.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +24,12 @@ pub struct Event {
     pub content: Value,
     #[serde(default, flatten)]
     pub conversation_options: ConversationOptions,
+}
+
+impl Event {
+    pub(crate) fn is_conversational_event(&self) -> bool {
+        matches!(self.kind.as_str(), "message" | "interaction")
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -61,4 +67,22 @@ pub enum ConversationKind {
 pub enum Delivery {
     Immediate,
     Conversational,
+}
+
+pub(crate) fn interaction_description(content: &Value) -> Value {
+    let mut description = json!({});
+    for (field, limit) in [("type", 64), ("label", 96), ("summary", 384)] {
+        if let Some(value) = bounded_description(&content[field], limit) {
+            description[field] = json!(value);
+        }
+    }
+    description
+}
+
+pub(crate) fn bounded_description(value: &Value, limit: usize) -> Option<&str> {
+    let value = value.as_str()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(&value[..value.floor_char_boundary(value.len().min(limit))])
 }

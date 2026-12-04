@@ -385,7 +385,7 @@ where
             };
             let decision = DefaultAttention::decide(
                 Candidate {
-                    hint: if pending.event.kind == "message"
+                    hint: if pending.event.is_conversational_event()
                         && pending.event.conversation_options.conversation_kind
                             == Some(crate::event::ConversationKind::Direct)
                         && pending.event.hint == crate::event::Hint::Background
@@ -490,7 +490,7 @@ where
     if unread.len() > 1
         && unread
             .iter()
-            .all(|event| matches!(event.kind.as_str(), "message" | "attachment"))
+            .all(|event| event.is_conversational_event() || event.kind == "attachment")
     {
         recent.push(HistoryItem {
             role: "turn_guidance",

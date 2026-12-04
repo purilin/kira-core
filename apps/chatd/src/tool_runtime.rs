@@ -1,6 +1,10 @@
 //! Build the per-conversation tool catalog and route authorized actions to local or platform tools.
 
-use crate::{digest, platforms::PlatformSessions, workspace::Workspace};
+use crate::{
+    digest,
+    platforms::{PlatformSessions, UPLOAD_TIMEOUT},
+    workspace::Workspace,
+};
 use chat_core::{
     catalog::{
         Catalog, CatalogTool, EffectKind, PlatformActivity, Scope, ToolSpec, matches_schema,
@@ -12,7 +16,7 @@ use chat_core::{
     turn::{Action, ActionStatus, CatalogProvider, TurnOutcome},
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 pub(crate) struct ToolRuntime {
     inbox: Inbox,
@@ -259,7 +263,9 @@ impl ToolRuntime {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let id = action.action_id;
-                    let result = platforms.dispatch(action, Some(upload)).await;
+                    let result = platforms
+                        .dispatch(action, Some(upload), UPLOAD_TIMEOUT)
+                        .await;
                     if let Err(error) = inbox.record_action(id, &result).await {
                         tracing::error!(event = "file.upload_record_failed", action_id = id, %error);
                     } else {
@@ -278,7 +284,12 @@ impl ToolRuntime {
             self.call_plugin(plugin_id, &action)
                 .unwrap_or(ActionStatus::Rejected)
         } else {
-            self.platforms.dispatch(action, None).await
+            let timeout = if action.effect == Some(EffectKind::Read) {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(self.settings.borrow().server.write_action_timeout_secs)
+            };
+            self.platforms.dispatch(action, None, timeout).await
         }
     }
 

@@ -334,6 +334,130 @@ fn image_urls(parts: &[Value]) -> Vec<&str> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interaction_batches_with_chat_and_projects_descriptions_and_native_webp() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (mut host, _) = Chatd::start(true, true).await;
+    host.publish(json!({
+        "type":"event","account":"bot","conversation":"room","external_event_id":"gesture",
+        "kind":"interaction","actor":"alice","hint":"interactive",
+        "delivery":"conversational","conversation_kind":"direct",
+        "content":{"type":"button","label":"展示图片","summary":"按下了按钮","private_data":"unexpected-raw-field",
+            "parts":[
+                {"type":"sticker","label":"挥手","summary":"小猫挥爪","native_payload":"unexpected-raw-part"},
+                {"type":"image","mime":"image/webp","media_ref":"adapter-webp"}
+            ]
+        }
+    }));
+    let mut chat = message("chat", "room", "background", vec![]);
+    chat["conversation_kind"] = json!("direct");
+    chat["delivery"] = json!("conversational");
+    chat["content"]["text"] = json!("我到家了");
+    host.publish(chat);
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut encoded, image::ImageFormat::WebP)
+        .unwrap();
+    let webp = encoded.into_inner();
+    let request = host.media_requests(1).remove(0);
+    assert_eq!(request["mime"], "image/webp");
+    send_media(&mut host.socket, &request, "image/webp", &webp);
+
+    let action = read_json(&mut host.socket);
+    assert_eq!(action["type"], "action");
+    assert_eq!(action["arguments"]["text"], "到家就好。");
+    let request = host.requests.try_recv().unwrap();
+    let parts = user_parts(&request);
+    assert_eq!(
+        image_urls(parts),
+        [format!("data:image/webp;base64,{}", STANDARD.encode(&webp))]
+    );
+    let prompt = parts
+        .iter()
+        .map(|part| part["text"].as_str().unwrap_or_default())
+        .collect::<String>();
+    for expected in [
+        "我到家了",
+        "interaction",
+        "button",
+        "按下了按钮",
+        "sticker",
+        "小猫挥爪",
+    ] {
+        assert!(prompt.contains(expected), "missing {expected}");
+    }
+    assert!(!prompt.contains("unexpected-raw-"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sampling_and_write_timeout_reload_for_subsequent_requests() {
+    let (mut host, _) = Chatd::start(false, false).await;
+    host.publish(message("before", "room", "wake", vec![]));
+    let initial = host.finish_action();
+    let path = host._dir.path().join("chatd.toml");
+    let updated = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("[server]", "[server]\nwrite_action_timeout_secs = 1");
+    std::fs::write(&path, format!(
+        "{updated}\ntemperature = 0.8\ntop_p = 0.9\npresence_penalty = 0.4\nfrequency_penalty = -0.1\n"
+    )).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let reloaded = std::fs::read_dir(host._dir.path().join("logs"))
+                .unwrap()
+                .flatten()
+                .any(|file| {
+                    std::fs::read_to_string(file.path())
+                        .is_ok_and(|log| log.contains("config.reloaded"))
+                });
+            if reloaded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.publish(message("after", "room", "wake", vec![]));
+    let action = read_json(&mut host.socket);
+    assert_eq!(action["type"], "action");
+    let updated = host.requests.try_recv().unwrap();
+    for (name, expected) in [
+        ("temperature", 0.8),
+        ("top_p", 0.9),
+        ("presence_penalty", 0.4),
+        ("frequency_penalty", -0.1),
+    ] {
+        assert!(
+            initial.get(name).is_none(),
+            "{name} should be omitted by default"
+        );
+        assert_eq!(updated[name], json!(expected), "{name}");
+    }
+
+    // Deliberately omit the platform receipt and observe the new deadline in durable state.
+    let db = chat_core::inbox::Inbox::open(&host._dir.path().join("media.sqlite3"))
+        .await
+        .unwrap();
+    let id = action["action_id"].as_i64().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if db
+                .admin_action(id)
+                .await
+                .unwrap()
+                .is_some_and(|action| action["status"] == "unknown")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the next write should use the reloaded one-second timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gateway_negotiates_media_with_opted_in_adapters() {
     let (_host, ack) = Chatd::start(false, true).await;
     assert_eq!(

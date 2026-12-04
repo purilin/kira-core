@@ -313,14 +313,8 @@ impl PlatformSessions {
         &self,
         action: Action,
         upload: Option<UploadFile>,
+        timeout: Duration,
     ) -> ActionStatus {
-        let timeout = if upload.is_some() {
-            UPLOAD_TIMEOUT
-        } else if action.effect == Some(chat_core::catalog::EffectKind::Read) {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_secs(5)
-        };
         let deadline = Instant::now() + timeout;
         let sessions = self.sessions.lock().await;
         let Some(session) = sessions.get(&action.client_id) else {

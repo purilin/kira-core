@@ -125,7 +125,7 @@ impl Inbox {
              ), timeline AS (
                SELECT e.seq, 0 AS action, e.received_ms, e.payload
                FROM scoped e
-               WHERE e.payload ->> '$.kind' IN ('message', 'message.edit', 'attachment')
+               WHERE e.payload ->> '$.kind' IN ('message', 'message.edit', 'attachment', 'interaction')
                  AND (e.payload ->> '$.kind' != 'message.edit' OR EXISTS (
                    SELECT 1 FROM scoped original WHERE original.external_id = e.payload ->> '$.relates_to'
                      AND original.seq < e.seq AND original.payload ->> '$.kind' = 'message'
@@ -218,7 +218,7 @@ impl Inbox {
             let text_end = text.floor_char_boundary(text.len().min(1024));
             let actor = payload["actor"].as_str().unwrap_or_default();
             let event_id = payload["external_event_id"].as_str().unwrap_or_default();
-            let entry = serde_json::json!({
+            let mut entry = serde_json::json!({
                 "actor": &actor[..actor.floor_char_boundary(actor.len().min(256))],
                 "time_ms": received_ms,
                 "delivered": payload["sent"],
@@ -230,6 +230,10 @@ impl Inbox {
                 "text": &text[..text_end], "text_truncated": text.len() > text_end,
                 "attachments": attachments
             });
+            if payload["kind"] == "interaction" {
+                entry["kind"] = serde_json::json!("interaction");
+                entry["interaction"] = crate::event::interaction_description(content);
+            }
             let size = entry.to_string().len() + 1;
             if size > remaining {
                 more = true;

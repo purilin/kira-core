@@ -348,6 +348,12 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         "image_input": config.model.images_enabled(), "image_mode": format!("{:?}", config.model.image_read_mode),
         "custom_persona": config.persona.system_prompt != chat_core::config::DEFAULT_PERSONA,
         "max_output_tokens":config.model.max_output_tokens,
+        "sampling":{
+            "temperature":config.model.temperature, "top_p":config.model.top_p,
+            "presence_penalty":config.model.presence_penalty,
+            "frequency_penalty":config.model.frequency_penalty
+        },
+        "write_action_timeout_secs": config.server.write_action_timeout_secs,
         "history_items":config.turn.history_items,"history_bytes":config.turn.history_bytes,
         "semantic_memory_calls":config.memory.semantic_calls_per_day,
         "total_calls":config.budget.total_cloud_calls_per_day,

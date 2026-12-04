@@ -1,6 +1,6 @@
 # Kira 多模态接入设计
 
-启用图片输入后，Kira 可将用户发来的 PNG 或 JPEG 交给现有的多模态主模型。用户在两张图之间补一句话，或明确引用刚发过的图，模型可以辨别哪张图来自哪条消息，并像处理文字一样决定回复、调用工具、等待或沉默。适配器继续是独立的 WS 客户端。
+启用图片输入后，Kira 可将用户发来的 PNG、JPEG 或 WebP 交给现有的多模态主模型。用户在两张图之间补一句话，或明确引用刚发过的图，模型可以辨别哪张图来自哪条消息，并像处理文字一样决定回复、调用工具、等待或沉默。适配器继续是独立的 WS 客户端。
 
 图片通过 Rig 的 `UserContent::Image` 随正文进入同一次 Chat Completions 请求。首版使用一个主模型。图片选择由 Core 在本地完成，工具搜索产生的模型续步仍按每次实际请求计费。
 
@@ -58,12 +58,12 @@ WS 收事件 → SQLite 落盘并回执 → 注意力选出批次 → 预留现�
 Core 向拥有该事件且当前认证的连接发送请求，绑定连接代次。同一个 `request_id` 仅可用于一次传输。
 
 ```json
-{"type":"media.request","request_id":"c56232df-e01a-4cf3-bfd3-e1a2ad46e4e4","account":"bot","conversation":"team","external_event_id":"42","part_index":0,"media_ref":"m_42_0","max_bytes":8388608}
+{"type":"media.request","request_id":"c56232df-e01a-4cf3-bfd3-e1a2ad46e4e4","account":"bot","conversation":"team","external_event_id":"42","part_index":0,"media_ref":"m_42_0","mime":"image/png","max_bytes":8388608}
 {"type":"media.begin","request_id":"c56232df-e01a-4cf3-bfd3-e1a2ad46e4e4","mime":"image/png","size_bytes":195420}
 {"type":"media.end","request_id":"c56232df-e01a-4cf3-bfd3-e1a2ad46e4e4"}
 ```
 
-在 `begin` 和 `end` 之间发二进制帧。头部依次为 16 字节 UUID 和 4 字节大端块号，块号从零连续递增，后接最多 256 KiB 的图片字节。图块可与同连接上的普通事件、工具回执及其他图片分块交错。单个媒体请求的结果长度必须等于 `begin.size_bytes`，且实际编码须符合允许的 MIME 和像素限制。适配器下载失败时发带同一请求 ID 和 `code` 的 `media.error`。
+在 `begin` 和 `end` 之间发二进制帧。头部依次为 16 字节 UUID 和 4 字节大端块号，块号从零连续递增，后接最多 256 KiB 的图片字节。图块可与同连接上的普通事件、工具回执及其他图片分块交错。单个媒体请求的结果长度必须等于 `begin.size_bytes`，且实际编码须符合允许的 MIME 和像素限制。支持 `image/png`、`image/jpeg` 和 `image/webp`。Core 将校验后的原始编码交给模型端点，端点需要支持对应格式。适配器下载失败时发带同一请求 ID 和 `code` 的 `media.error`。
 
 超时用 `timeout`，断线、连接替换和未协商媒体能力用 `unavailable`，引用过期用 `expired`，容量超限用 `too_large`，格式或模型能力不支持用 `unsupported`。伪造请求 ID 和旧连接帧无法完成请求；归属于当前请求的坏数据标为 `invalid`。单图失败只影响该段。二进制仅在传输和当前回合中短暂保存；SQLite 和日志只保留事件引用、状态和数值指标。
 
@@ -71,7 +71,7 @@ Core 向拥有该事件且当前认证的连接发送请求，绑定连接代次
 
 ### 按需保存附件原件
 
-能提供附件原始字节的适配器可以额外声明 `"media":{"attachments":true}`。此能力可独立于 `fetch` 协商。Core 在 `hello_ack.media` 中确认 `attachments:true`，并返回 `max_attachment_bytes:33554432` 和 `max_chunk_bytes:262144`。仅声明 `fetch:true` 的适配器仍可按原取图协议提供 PNG 和 JPEG 原件。
+能提供附件原始字节的适配器可以额外声明 `"media":{"attachments":true}`。此能力可独立于 `fetch` 协商。Core 在 `hello_ack.media` 中确认 `attachments:true`，并返回 `max_attachment_bytes:33554432` 和 `max_chunk_bytes:262144`。仅声明 `fetch:true` 的适配器仍可按原取图协议提供 PNG、JPEG 和 WebP 原件。
 
 保存到工作区时，支持原件传输的适配器会收到带 `"kind":"attachment"` 的 `media.request`。适配器须按同一个账号、会话、事件 ID、段序号和不透明的 `media_ref` 查找其保存的原件。回复沿用 `media.begin`、连续编号的二进制帧和 `media.end`。`size_bytes` 必填，空文件可直接发起和结束长度为零的传输。`mime` 可省略。Core 校验字节总数和块顺序，按原样写入文件。单次附件传输最多 32 MiB，最长 120 秒。
 

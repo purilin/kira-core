@@ -14,7 +14,7 @@ v1 扩展用可选字段。接受者忽略未知可选属性；未知内容段�
 
 | 字段 | 类型和约束 | 含义 |
 | --- | --- | --- |
-| type, kind | type 固定 event；kind 为字符串 | 基本事件为 message、message.edit、message.retract、interaction.cancel；有按钮或唤醒的接入端可上报 interaction 系列事件 |
+| type, kind | type 固定 event；kind 为字符串 | 基本事件为 message、message.edit、message.retract、interaction、interaction.cancel；按钮、轻触、表情反应可用 interaction |
 | account, conversation, actor, external_event_id | 必填非空字符串 | external_event_id 在 client_id + account 内唯一，适配器负责复合编码；返回的 seq 是 Core 内部收件序号 |
 | actor_name, conversation_title | 新增，可选字符串，分别至多 256 UTF-8 字节 | 供显示或呈现为文本，不能取代 ID、当作系统指令或改变授权 |
 | conversation_kind | 可选 direct / group | 频道、讨论串以适配器可实际投递的会话为单位映射，未知类型不具备主动私聊资格 |
@@ -32,7 +32,7 @@ v1 扩展用可选字段。接受者忽略未知可选属性；未知内容段�
 | mention | actor:string，name?:string；本批 | 标注对象的文字及局部稳定 ID。第一批只支持单人提及 |
 | audio | media_ref:string，mime?，duration_ms?:int，transcript?:{text:string,source:"adapter_asr"或"platform"}；后续可选输入 | 有转写时标注“语音转写”和来源；缺失时标注“语音，暂无转写”。本地 ASR 插件可产生带版本的派生文本；在线 ASR 必须单独启用并计费 |
 | file | media_ref:string，name:string，mime?，size_bytes?；后续可选输入 | 名称、类型和不可读状态。以后允许经授权的解析器提供限长、带页码或行号的片段 |
-| 其他 | 可选简短文字回退；已有平台的贴纸可用描述或已授权的图片预览 | 未知段呈现为不可用。视频第一版采用附件说明或一张有出处的预览，富卡片采用适配器提供的标题与摘要 |
+| 其他 | 自定义 type 可附 label、summary；可提供已授权的预览图段 | Core 以原类型和限长描述呈现。没有描述时沿用附件或不可用状态 |
 
 media_ref 只在所属客户端、账号、会话、事件和段位置上有效。原件保留在来源适配器或专用缓存。收到附件不会自动写入所有会话共用的工作目录。每个派生文本或预览记录 source_seq、part_index、源版本、转换器及状态。编辑使旧版本失效，撤回阻止以后打开或召回；处理中途变更在提交处复核。缺少一种处理器仅影响对应段。
 

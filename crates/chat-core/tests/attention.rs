@@ -540,6 +540,10 @@ async fn followups_arriving_during_generation_replace_the_stale_draft() {
                     for id in ["second", "third"] {
                         let mut next = ctx.trigger.clone();
                         next.external_event_id = id.into();
+                        if id == "third" {
+                            next.kind = "interaction".into();
+                            next.content = json!({"type":"reaction","summary":"Sent a thumbs up"});
+                        }
                         self.0.publish("ws", &next).await.unwrap();
                     }
                     "stale"

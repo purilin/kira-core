@@ -62,7 +62,7 @@ impl Default for Persona {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Model {
     pub provider: String,
@@ -71,6 +71,10 @@ pub struct Model {
     pub input_modalities: Vec<String>,
     pub image_read_mode: ImageReadMode,
     pub max_output_tokens: u64,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -96,6 +100,10 @@ impl Default for Model {
             input_modalities: vec!["text".into()],
             image_read_mode: ImageReadMode::default(),
             max_output_tokens: 1024,
+            temperature: None,
+            top_p: None,
+            presence_penalty: None,
+            frequency_penalty: None,
         }
     }
 }
@@ -104,12 +112,14 @@ impl Default for Model {
 #[serde(default, deny_unknown_fields)]
 pub struct Server {
     pub listen: SocketAddr,
+    pub write_action_timeout_secs: u64,
 }
 
 impl Default for Server {
     fn default() -> Self {
         Self {
             listen: ([127, 0, 0, 1], 4710).into(),
+            write_action_timeout_secs: 5,
         }
     }
 }
@@ -272,6 +282,26 @@ impl Config {
         }
         if !(1..=65536).contains(&config.model.max_output_tokens) {
             return Err("model.max_output_tokens: expected 1..=65536".into());
+        }
+        for (name, setting, min, max) in [
+            ("temperature", config.model.temperature, 0.0, 2.0),
+            ("top_p", config.model.top_p, 0.0, 1.0),
+            ("presence_penalty", config.model.presence_penalty, -2.0, 2.0),
+            (
+                "frequency_penalty",
+                config.model.frequency_penalty,
+                -2.0,
+                2.0,
+            ),
+        ] {
+            if setting.is_some_and(|value| !(min..=max).contains(&value)) {
+                return Err(format!(
+                    "model.{name}: expected a finite value in {min}..={max}"
+                ));
+            }
+        }
+        if !(1..=120).contains(&config.server.write_action_timeout_secs) {
+            return Err("server.write_action_timeout_secs: expected 1..=120".into());
         }
         let valid_modalities = match config.model.input_modalities.as_slice() {
             [text] => text == "text",

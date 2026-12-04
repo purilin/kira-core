@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 chat-core = { path = "../../crates/chat-core" }
 rig-driver = { path = "../../crates/rig-driver" }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 time = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 dirs = "6"

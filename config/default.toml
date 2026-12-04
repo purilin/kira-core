@@ -13,6 +13,11 @@ input_modalities = ["text"]
 # on_demand 由模型打开附件，inline 随本轮输入传入原图。
 image_read_mode = "on_demand"
 # max_output_tokens = 1024
+# 采样参数可选，未填写时使用供应商默认值。热加载，从下一轮生效。
+# temperature = 0.8
+# top_p = 0.9
+# presence_penalty = 0.0
+# frequency_penalty = 0.0
 
 [persona]
 # 可编辑的核心人格，下一轮生效。
@@ -27,6 +32,8 @@ system_prompt = """
 [server]
 # WebSocket 服务监听地址。需要重启。
 listen = "127.0.0.1:4710"
+# 平台写动作等待回执的秒数。范围 1–120，热加载。
+# write_action_timeout_secs = 5
 
 [budget]
 # 以 UTC 日计数，每个模型请求占 1 次。后台额度包含在总额内，0 表示关闭。

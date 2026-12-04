@@ -3,7 +3,7 @@
 use crate::{
     catalog::{OfferedTool, PlatformActivity},
     context::TurnContext,
-    event::Event,
+    event::{Event, interaction_description},
     media::{InputPart, history_content_at},
 };
 use serde_json::{Value, json};
@@ -81,14 +81,14 @@ pub(crate) const AWAIT_ATTACHMENT_RESULT: &str = "await_attachment_result";
 impl ModelRequest<'_> {
     /// Shared by the host and the driver when choosing how to deliver a final answer.
     pub fn accepts_plain_reply(&self) -> bool {
-        let direct_message = |event: &Event| {
-            event.kind == "message"
+        let direct_event = |event: &Event| {
+            event.is_conversational_event()
                 && event.conversation_options.conversation_kind
                     == Some(crate::event::ConversationKind::Direct)
                 && event.actor == self.context.trigger.actor
         };
-        direct_message(self.context.trigger)
-            && self.context.unread.iter().all(direct_message)
+        direct_event(self.context.trigger)
+            && self.context.unread.iter().all(direct_event)
             && !self.context.unread.iter().any(requests_silence)
             && !self.exchanges.iter().any(|step| {
                 step.calls.iter().enumerate().any(|(index, call)| {
@@ -163,31 +163,34 @@ pub(crate) fn context_metadata(
     platforms: &[String],
     activity: &[PlatformActivity],
 ) -> Value {
-    let history: Vec<_> =
-        context
-            .history
-            .iter()
-            .map(|item| {
-                let mut entry = json!(item);
-                if item.role == "participant" {
-                    if let Some(content) = item.content.get("content").and_then(|raw| {
-                        history_content_at(raw, item.content["source_seq"].as_i64())
-                    }) {
-                        entry["content"]["content"] = content;
-                    }
-                    if let Some(event) = entry["content"].as_object_mut() {
-                        let received = event.remove("received_ms").and_then(|v| v.as_i64());
-                        let sent = event.remove("sent_at_ms").and_then(|v| v.as_i64());
-                        event.insert(
-                            "message_time".into(),
-                            message_time(sent, received, context.timezone),
-                        );
-                        event.remove("source_seq");
-                    }
+    let history: Vec<_> = context
+        .history
+        .iter()
+        .map(|item| {
+            let mut entry = json!(item);
+            if item.role == "participant" {
+                if let Some(content) = item.content.get("content").and_then(|raw| {
+                    project_content(
+                        item.content["kind"].as_str() == Some("interaction"),
+                        raw,
+                        item.content["source_seq"].as_i64(),
+                    )
+                }) {
+                    entry["content"]["content"] = content;
                 }
-                entry
-            })
-            .collect();
+                if let Some(event) = entry["content"].as_object_mut() {
+                    let received = event.remove("received_ms").and_then(|v| v.as_i64());
+                    let sent = event.remove("sent_at_ms").and_then(|v| v.as_i64());
+                    event.insert(
+                        "message_time".into(),
+                        message_time(sent, received, context.timezone),
+                    );
+                    event.remove("source_seq");
+                }
+            }
+            entry
+        })
+        .collect();
     json!({
         "history": history,
         "current_time": current_time(context.timezone),
@@ -218,7 +221,8 @@ pub(crate) fn event_for_prompt_at(event: &Event, timezone: &str, seq: Option<i64
         event.conversation_options.received_ms,
         timezone,
     );
-    let structured = history_content_at(&event.content, seq);
+    let interaction = event.kind == "interaction";
+    let structured = project_content(interaction, &event.content, seq);
     let content = structured.as_ref().unwrap_or(&event.content);
     if content.to_string().len() > MAX_CONTENT_BYTES {
         let excerpt = event.content["text"].as_str().map(|text| {
@@ -226,6 +230,14 @@ pub(crate) fn event_for_prompt_at(event: &Event, timezone: &str, seq: Option<i64
             &text[..end]
         });
         data["content"] = json!({"text": excerpt, "truncated": true});
+        if interaction {
+            let description = interaction_description(&event.content);
+            for field in ["type", "label", "summary"] {
+                if let Some(value) = description.get(field) {
+                    data["content"][field] = value.clone();
+                }
+            }
+        }
         if let Some(seq) = seq {
             // Large captions/excerpts still leave the corresponding originals discoverable.
             let mut available =
@@ -247,6 +259,20 @@ pub(crate) fn event_for_prompt_at(event: &Event, timezone: &str, seq: Option<i64
         data["content"] = structured;
     }
     data
+}
+
+fn project_content(interaction: bool, raw: &Value, seq: Option<i64>) -> Option<Value> {
+    let parts = history_content_at(raw, seq);
+    if !interaction {
+        return parts;
+    }
+    let mut projected = interaction_description(raw);
+    if let Some(parts) = parts {
+        projected["parts"] = parts["parts"].clone();
+    } else if let Some(text) = raw["text"].as_str() {
+        projected["text"] = json!(text);
+    }
+    Some(projected)
 }
 
 fn resolve_timezone(timezone: &str) -> jiff::tz::TimeZone {

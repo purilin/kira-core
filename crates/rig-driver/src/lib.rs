@@ -22,6 +22,7 @@ pub struct RigDriver {
     persona: String,
     timezone: String,
     max_output_tokens: u64,
+    sampling: request::Sampling,
     supports_images: bool,
     image_read_mode: ImageReadMode,
 }
@@ -33,6 +34,7 @@ impl RigDriver {
             persona: DEFAULT_PERSONA.into(),
             timezone: "system".into(),
             max_output_tokens: 1024,
+            sampling: request::Sampling::default(),
             supports_images: false,
             image_read_mode: ImageReadMode::default(),
         }
@@ -79,6 +81,7 @@ impl RigDriver {
         }
         let mut driver = Self::new(model.erase());
         driver.max_output_tokens = settings.max_output_tokens;
+        driver.sampling = request::Sampling::from(settings);
         driver.supports_images = supports_images;
         driver.image_read_mode = settings.image_read_mode;
         Ok(driver)
@@ -176,7 +179,7 @@ impl RigDriver {
     ) -> Result<ModelStep, String> {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            self.model.call(completion),
+            self.model.call(self.sampling.apply(completion)),
         )
         .await
         .map_err(|_| "model processing timed out".to_owned())?

@@ -28,9 +28,21 @@
 {"type":"result","action_id":73,"ok":true}
 ```
 
-`action_id` 是独立于收件 seq 的全局整数。同次决策可产生多个发送，客户端逐个执行，并用原 action_id 确认。发送工具每调用一次产生一条平台消息。若平台确认某条失败，或发送后 Core 无法确认结果，同一步后续发送会跳过。已经发出的动作以平台回执为准。
+`action_id` 是独立于收件 seq 的全局整数。同次决策可产生多个发送，客户端逐个执行，并用原 action_id 确认。发送工具每调用一次产生一条平台消息。若平台确认某条失败，或发送后 Core 无法确认结果，同一步后续发送会跳过。已经发出的动作以平台回执为准。`[server].write_action_timeout_secs` 可热加载，范围 1–120 秒，默认 5 秒，适用于后续派发的普通平台写动作。平台读动作与文件上传分别使用自己的 10 秒和 120 秒时限。
 
 私聊入站请标记 `conversation_kind: "direct"`。模型直接写给对方的完整最终正文，会走与显式 `message_send` 相同的队列和回执。普通闲聊、提问和工具查询后的回答都能投递，模型也可以选择留空。群聊和未标记类型的会话沿用显式发送。
+
+### 互动事件与自定义消息段
+
+平台的按钮、轻触和表情反应可上报统一的 `kind: "interaction"`。子类型填在 `content.type`，展示文字填在 `content.label` 和 `content.summary`，均可省略。互动可以带与消息相同的 `content.parts`。
+
+```json
+{"type":"event","account":"bot","conversation":"dm","conversation_kind":"direct","external_event_id":"gesture-42","actor":"alice","kind":"interaction","hint":"interactive","delivery":"conversational","content":{"type":"reaction","label":"挥手","summary":"Alice 向 Kira 挥了挥手"}}
+```
+
+`delivery: "conversational"` 让互动与同一会话的消息合批。需要即时处理时用 `hint: "wake"` 和 `delivery: "immediate"`。在同一发言人的私聊中，Kira 可以直接写最终正文作为回复，也可以留空。涉及取消的事件用 `interaction.cancel` 并指定 `relates_to`。
+
+遇到内置类型之外的内容段，可用 `{"type":"sticker","label":"挥手","summary":"小猫挥爪"}` 这样的结构。自定义段类型使用至多 64 字节的 ASCII 字母、数字、点、下划线或连字符。事件子类型、标签、摘要分别保留至多 64、96、384 UTF-8 字节。Core 将这些字段作为带来源的会话数据提供给模型。段的自定义字段仍由适配器管理。
 
 ## 声明平台工具
 
@@ -66,7 +78,7 @@ Core 在已授权能力中按平台、类别和查询词筛选，并返回操作
 
 ## 上传共享文件
 
-收到文件或图片时，适配器在 `content.parts` 的对应段提供 `media_ref`。例如 `{"type":"file","name":"作业.pdf","mime":"application/pdf","media_ref":"adapter-ref-42"}`。支持取原件的适配器在 hello 中声明 `"media":{"attachments":true}`，响应 Core 的分块请求。已支持 `media.fetch` 的适配器可以沿用原协议保存 PNG 和 JPEG。协商、限额和 Python 回调见[媒体协议](multimodal-protocol.md)。
+收到文件或图片时，适配器在 `content.parts` 的对应段提供 `media_ref`。例如 `{"type":"file","name":"作业.pdf","mime":"application/pdf","media_ref":"adapter-ref-42"}`。支持取原件的适配器在 hello 中声明 `"media":{"attachments":true}`，响应 Core 的分块请求。已支持 `media.fetch` 的适配器可以沿用原协议保存 PNG、JPEG 和 WebP。协商、限额和 Python 回调见[媒体协议](multimodal-protocol.md)。
 
 模型用 `attachment_save({"id":"att_42_0","path":"作业/周一.pdf"})` 把当前会话的原件存进共享工作目录。Core 创建缺少的父目录，目标已存在时返回 `already_exists`。模型可以从消息或同会话 `history_search` 获得 ID，保存结果只有相对路径和字节数。启用角色模式时，保存同时受 Core 的 `workspace.save_attachment`、`workspace.write` 和适配器的 `media.fetch` 权限约束。
 

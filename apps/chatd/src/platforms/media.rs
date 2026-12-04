@@ -61,11 +61,13 @@ impl MediaRequest {
         let image_mime = if capabilities.attachments {
             None
         } else if capabilities.fetch && source.kind == "image" {
-            Some(match source.mime.as_deref() {
-                Some("image/png") => ImageMime::Png,
-                Some("image/jpeg") => ImageMime::Jpeg,
-                _ => return Err(ImageStatus::Unsupported),
-            })
+            Some(
+                source
+                    .mime
+                    .as_deref()
+                    .and_then(ImageMime::from_mime)
+                    .ok_or(ImageStatus::Unsupported)?,
+            )
         } else {
             return Err(ImageStatus::Unsupported);
         };
@@ -116,7 +118,9 @@ impl MediaDispatch {
             "media_ref": self.request.media_ref,
             "max_bytes": byte_limit(self.request.image_mime)
         });
-        if self.request.image_mime.is_none() {
+        if let Some(mime) = self.request.image_mime {
+            frame["mime"] = json!(mime.as_str());
+        } else {
             frame["kind"] = json!("attachment");
         }
         if let Some(authority) = &self.authority {
@@ -215,11 +219,15 @@ pub(super) async fn validate_image(
         .map_err(|_| ImageStatus::Unavailable)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if mime == ImageMime::Jpeg {
-            validate_jpeg(&bytes)?;
-            return Ok(bytes);
-        }
-        let mut reader = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png);
+        let format = match mime {
+            ImageMime::Jpeg => {
+                validate_jpeg(&bytes)?;
+                return Ok(bytes);
+            }
+            ImageMime::Png => ImageFormat::Png,
+            ImageMime::Webp => ImageFormat::WebP,
+        };
+        let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
         let mut limits = Limits::default();
         limits.max_alloc = Some(128 * 1024 * 1024);
         limits.max_image_width = Some(MAX_IMAGE_PIXELS as u32);
@@ -432,6 +440,7 @@ mod tests {
         for (format, mime, trailer_len) in [
             (image::ImageFormat::Png, ImageMime::Png, 12),
             (image::ImageFormat::Jpeg, ImageMime::Jpeg, 2),
+            (image::ImageFormat::WebP, ImageMime::Webp, 4),
         ] {
             let mut encoded = Cursor::new(Vec::new());
             image::DynamicImage::new_rgb8(8, 8)
