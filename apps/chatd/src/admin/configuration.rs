@@ -157,6 +157,11 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.attention.group_quiet_ms),
     },
     Field {
+        path: "attention.group_sleep_minutes",
+        kind: ValueType::Integer,
+        get: |c| json!(c.attention.group_sleep_minutes),
+    },
+    Field {
         path: "attention.max_batch_wait_ms",
         kind: ValueType::Integer,
         get: |c| json!(c.attention.max_batch_wait_ms),

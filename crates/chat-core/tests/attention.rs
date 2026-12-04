@@ -590,12 +590,12 @@ async fn followups_arriving_during_generation_replace_the_stale_draft() {
 }
 
 #[tokio::test]
-async fn continuous_input_respects_the_model_limit_and_keeps_unseen_messages() {
+async fn continuous_input_sends_after_one_refresh_and_keeps_unseen_messages() {
     use chat_core::{
         config::{Attention, Turn},
         context::TurnContext,
         inbox::Event,
-        turn::{ModelDriver, ModelStep, TurnOutcome, run_configured},
+        turn::{ActionStatus, ModelDriver, ModelStep, TurnOutcome, run_configured},
     };
     use serde_json::json;
     struct Busy(Inbox);
@@ -609,7 +609,12 @@ async fn continuous_input_respects_the_model_limit_and_keeps_unseen_messages() {
             next.external_event_id = (ctx.unread.len() + 1).to_string();
             self.0.publish("ws", &next).await.unwrap();
             Ok(ModelStep {
-                text: "obsolete".into(),
+                text: if ctx.unread.len() == 1 {
+                    "first draft"
+                } else {
+                    "combined"
+                }
+                .into(),
                 ..Default::default()
             })
         }
@@ -618,25 +623,35 @@ async fn continuous_input_respects_the_model_limit_and_keeps_unseen_messages() {
     let inbox = Inbox::open(&dir.path().join("state")).await.unwrap();
     let first: Event = serde_json::from_value(json!({
         "account":"bot","conversation":"dm","actor":"person","external_event_id":"1",
-        "kind":"message","conversation_kind":"direct","delivery":"immediate","content":{"text":"first"}
+        "kind":"message","conversation_kind":"direct","delivery":"conversational","content":{"text":"first"}
     })).unwrap();
     inbox.publish("ws", &first).await.unwrap();
     let turn = Turn {
-        max_model_calls: 2,
+        max_model_calls: 4,
         ..Default::default()
     };
+    let attention = Attention {
+        direct_quiet_ms: 0,
+        pace_replies: false,
+        ..Default::default()
+    };
+    let mut sent = Vec::new();
     let outcome = run_configured(
         &inbox,
         &Busy(inbox.clone()),
         &Budget::default(),
-        (&turn, &Attention::default()),
+        (&turn, &attention),
         "day",
         false,
-        |_| async { panic!("dispatched an obsolete reply") },
+        |action| {
+            sent.push(action.text);
+            std::future::ready(ActionStatus::Succeeded)
+        },
     )
     .await
     .unwrap();
-    assert_eq!(outcome, TurnOutcome::Silent);
+    assert_eq!(outcome, TurnOutcome::ActionRecorded);
+    assert_eq!(sent, ["combined"]);
     let pending = inbox.pending(5).await.unwrap();
     assert_eq!(
         pending
@@ -918,4 +933,145 @@ async fn longer_history_recovers_an_earlier_reference_within_the_byte_limit() {
             .unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn focus_prioritizes_a_named_group_and_disinterest_puts_a_busy_group_to_sleep() {
+    use chat_core::{
+        config::{Attention, Turn},
+        inbox::Event,
+        model::ModelRequest,
+        turn::{ModelDriver, ModelStep, RequestedCall, TurnOutcome, run_configured},
+    };
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct Script(Mutex<Vec<String>>);
+    impl ModelDriver for Script {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+
+        async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+            let trigger = request.context.trigger;
+            self.0.lock().unwrap().push(trigger.conversation.clone());
+            let call = match trigger.conversation.as_str() {
+                "request" if request.exchanges.is_empty() => {
+                    Some(("attention_focus", json!({"query":"开发群","seconds":1800})))
+                }
+                "busy"
+                    if request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == "attention_disengage") =>
+                {
+                    Some(("attention_disengage", json!({})))
+                }
+                _ => None,
+            };
+            let calls = call
+                .into_iter()
+                .map(|(name, args)| {
+                    assert!(request.tools.iter().any(|tool| tool.name == name));
+                    RequestedCall {
+                        id: Some("choice".into()),
+                        name: name.into(),
+                        arguments: Some(args),
+                    }
+                })
+                .collect();
+            Ok(ModelStep {
+                calls,
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let inbox = Inbox::open(&path).await.unwrap();
+    let driver = Script(Mutex::new(Vec::new()));
+    let options = Attention {
+        group_quiet_ms: 0,
+        direct_quiet_ms: 0,
+        ..Default::default()
+    };
+    let turn = Turn::default();
+    let budget = Budget {
+        total_cloud_calls_per_day: 30,
+        proactive_cloud_calls_per_day: 10,
+    };
+    let run = |proactive| {
+        run_configured(
+            &inbox,
+            &driver,
+            &budget,
+            (&turn, &options),
+            "day",
+            proactive,
+            |_| async { panic!("Listening should not send a message") },
+        )
+    };
+    let event = |room: &str, id: &str, hint: &str| -> Event {
+        serde_json::from_value(json!({
+            "account":"bot", "conversation":room, "actor":"person",
+            "external_event_id":id, "kind":"message",
+            "conversation_kind":if room == "request" { "direct" } else { "group" },
+            "conversation_title": if room == "dev" { "开发群" } else { room },
+            "hint":hint, "content":{"text":id}
+        }))
+        .unwrap()
+    };
+    inbox
+        .publish("ws", &event("dev", "intro", "background"))
+        .await
+        .unwrap();
+    assert_eq!(run(false).await.unwrap(), TurnOutcome::Idle);
+    inbox
+        .publish("ws", &event("request", "focus", "interactive"))
+        .await
+        .unwrap();
+    run(false).await.unwrap();
+    run(false).await.unwrap();
+    assert_eq!(*driver.0.lock().unwrap(), ["request", "request", "dev"]);
+
+    for batch in 0..3 {
+        for i in 0..30 {
+            inbox
+                .publish("ws", &event("busy", &format!("{batch}-{i}"), "background"))
+                .await
+                .unwrap();
+        }
+        run(true).await.unwrap();
+    }
+    let calls = driver.0.lock().unwrap().len();
+    inbox
+        .publish("ws", &event("busy", "during-sleep", "background"))
+        .await
+        .unwrap();
+    assert_eq!(run(true).await.unwrap(), TurnOutcome::Idle);
+    assert_eq!(driver.0.lock().unwrap().len(), calls);
+    inbox
+        .publish("ws", &event("busy", "wake", "wake"))
+        .await
+        .unwrap();
+    run(false).await.unwrap();
+    inbox
+        .publish("ws", &event("busy", "after-wake", "background"))
+        .await
+        .unwrap();
+    run(true).await.unwrap();
+    assert_eq!(driver.0.lock().unwrap().len(), calls + 2);
+
+    let db = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let retained: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN turn_events t ON t.event_seq=e.seq
+                       WHERE e.external_id='during-sleep' AND t.event_seq IS NULL)",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(retained);
 }

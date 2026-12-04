@@ -15,6 +15,7 @@ pub(crate) struct Continuation {
     pub has_actions: bool,
     pub snapshot_seq: i64,
     pub committed_inputs: usize,
+    pub refreshed: bool,
 }
 
 pub(crate) enum StepResult {
@@ -36,6 +37,8 @@ impl Inbox {
             step_no,
             attempts,
             can_refresh,
+            refreshed,
+            group_sleep_minutes,
             snapshot_seq,
             proactive,
             keep_focus,
@@ -50,7 +53,10 @@ impl Inbox {
         let last = batch.last().map_or(seq, |event| event.seq);
         // Serialize the final inbox check with publishing input and enqueuing effects.
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
-        let stale = !provider_failed
+        let stale = can_refresh
+            && !refreshed
+            && !continue_turn
+            && !provider_failed
             && !Self::new_chat(&mut txn, pending, batch, step_no > 0, snapshot_seq, 1)
                 .await?
                 .is_empty();
@@ -112,7 +118,7 @@ impl Inbox {
                 .execute(&mut *txn)
                 .await?;
         }
-        let refresh = stale && can_refresh && !memory_invalid;
+        let refresh = stale && !memory_invalid;
         let continue_turn = refresh || (!stale && continue_turn && !memory_invalid);
         if let Some(thought) = presented_thought.filter(|_| !memory_invalid && !stale) {
             Self::consume_contact_thought(&mut txn, thought).await?;
@@ -163,6 +169,11 @@ impl Inbox {
                 _ => {}
             }
             let data = match effect {
+                Effect::Focus { target, seconds } => Some(
+                    Self::set_conversation_focus(&mut txn, target, now_ms, *seconds)
+                        .await?
+                        .to_string(),
+                ),
                 Effect::Found(results) => Some(results.to_string()),
                 _ => None,
             };
@@ -218,6 +229,28 @@ impl Inbox {
                 added = true;
             }
         }
+        if group_sleep_minutes > 0
+            && !stale
+            && !memory_invalid
+            && pending.event.conversation_options.conversation_kind
+                == Some(crate::event::ConversationKind::Group)
+            && (!proactive || (!continue_turn && !provider_failed && !step.incomplete))
+        {
+            let disengaged = proactive
+                && !has_actions
+                && !has_watch
+                && decisions
+                    .iter()
+                    .any(|decision| matches!(decision.effect, Effect::Disengage));
+            Self::record_group_attention(
+                &mut txn,
+                pending,
+                disengaged,
+                now_ms,
+                group_sleep_minutes,
+            )
+            .await?;
+        }
         if added {
             sqlx::query(
             "DELETE FROM watches WHERE expires_at <= unixepoch() OR EXISTS(
@@ -258,14 +291,17 @@ impl Inbox {
         }
         if continue_turn {
             sqlx::query(
-                "INSERT INTO turn_continuations(turn_id, next_step, attempts, proactive)
-                VALUES (?, ?, ?, ?) ON CONFLICT(turn_id) DO UPDATE SET
-                    next_step=excluded.next_step, attempts=excluded.attempts",
+                "INSERT INTO turn_continuations(turn_id, next_step, attempts, proactive, refreshed, refresh_pending)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(turn_id) DO UPDATE SET
+                    next_step=excluded.next_step, attempts=excluded.attempts,
+                    refreshed=excluded.refreshed, refresh_pending=excluded.refresh_pending",
             )
             .bind(seq)
             .bind(if refresh { step_no } else { step_no + 1 })
             .bind(attempts as i64)
             .bind(proactive)
+            .bind(refreshed || refresh)
+            .bind(refresh)
             .execute(&mut *txn)
             .await?;
         } else {
@@ -299,9 +335,9 @@ impl Inbox {
         &self,
         turn_id: Option<i64>,
     ) -> Result<Option<Continuation>, sqlx::Error> {
-        let row: Option<(i64, i64, i64, bool, bool)> = sqlx::query_as(
+        let row: Option<(i64, i64, i64, bool, bool, bool, bool)> = sqlx::query_as(
             "SELECT turn_id, next_step, attempts, proactive,
-                 EXISTS(SELECT 1 FROM actions WHERE event_seq=t.turn_id)
+                 EXISTS(SELECT 1 FROM actions WHERE event_seq=t.turn_id), refreshed, refresh_pending
              FROM turn_continuations AS t
              WHERE (?1 IS NULL OR turn_id=?1) AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.event_seq = t.turn_id
                 AND a.status IN ('pending', 'in_flight')) ORDER BY turn_id LIMIT 1",
@@ -309,7 +345,9 @@ impl Inbox {
         .bind(turn_id)
         .fetch_optional(&self.0)
         .await?;
-        let Some((id, next_step, attempts, proactive, has_actions)) = row else {
+        let Some((id, next_step, attempts, proactive, has_actions, refreshed, refresh_pending)) =
+            row
+        else {
             return Ok(None);
         };
         let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
@@ -330,7 +368,7 @@ impl Inbox {
             batch.push(Self::decode_pending(seq, client_id, &payload, received)?);
         }
         let trigger = trigger.ok_or(sqlx::Error::RowNotFound)?;
-        let additions = {
+        let additions = if !refreshed || refresh_pending {
             let mut conn = self.0.acquire().await?;
             Self::new_chat(
                 &mut conn,
@@ -341,7 +379,10 @@ impl Inbox {
                 usize::MAX,
             )
             .await?
+        } else {
+            Vec::new()
         };
+        let refreshed = refreshed || !additions.is_empty();
         let committed_inputs = batch.len();
         batch.extend(additions);
         let mut exchanges = Vec::new();
@@ -375,6 +416,7 @@ impl Inbox {
             exchanges,
             attempts: attempts as usize,
             has_actions,
+            refreshed,
         }))
     }
 

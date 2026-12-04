@@ -190,6 +190,7 @@ pub struct Attention {
     pub direct_quiet_ms: u32,
     pub pace_replies: bool,
     pub group_quiet_ms: u32,
+    pub group_sleep_minutes: u32,
     pub max_batch_wait_ms: u32,
     pub legacy_message_delivery: LegacyDelivery,
 }
@@ -202,6 +203,7 @@ impl Default for Attention {
             direct_quiet_ms: 1500,
             pace_replies: true,
             group_quiet_ms: 3000,
+            group_sleep_minutes: 15,
             max_batch_wait_ms: 6000,
             legacy_message_delivery: LegacyDelivery::AsHint,
         }

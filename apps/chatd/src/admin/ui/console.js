@@ -44,6 +44,7 @@ const groups = [
   ] },
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
     ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
+    ["群聊注意力", ["attention.group_sleep_minutes"]],
     ["回合限制", ["turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
     ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
   ] },
@@ -70,6 +71,7 @@ const descriptions = {
   "attention.pace_replies": ["启用回复节奏", "对合批会话按回复长度安排发送间隔。"],
   "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
+  "attention.group_sleep_minutes": ["活跃群休眠时长", "分钟。她多次明确选择略过活跃群时暂时休眠。设为 0 可关闭。", 0],
   "attention.max_batch_wait_ms": ["最长合批等待", "毫秒。不能小于任一静默窗口。", 1],
   "attention.background_check_interval_secs": ["后台检查间隔", "秒。后台主动检查的最小间隔。", 1],
   "social_contact.relationship_mode": ["主动联系对象", "自动选择沿用配置文件中的旧名单。未设置名单时按熟人关系判断。"],

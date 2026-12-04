@@ -433,3 +433,22 @@ pub(crate) fn memory_tool() -> OfferedTool {
         },"required":["operation"],"additionalProperties":false}),
     }
 }
+
+pub(crate) fn attention_tool(background_group: bool) -> OfferedTool {
+    if background_group {
+        return OfferedTool {
+            name: "attention_disengage".into(),
+            description: "On a background group check, choose this only if the current topic does not interest you and you would prefer to step away. If you are interested but listening quietly, simply remain silent. Do not combine with a reply.".into(),
+            schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+        };
+    }
+    OfferedTool {
+        name: "attention_focus".into(),
+        description: "If someone asks you to pay extra attention to a chat and you choose to do so, set how long you want to listen there. Use query for the chat title or conversation ID, omit it for this chat, or pass the exact target from an earlier ambiguous result. Use seconds=0 to stop. Confirm success only after reading the result. A focus changes when you read the target and does not require you to speak there.".into(),
+        schema: serde_json::json!({"type":"object","properties":{
+            "query":{"type":"string","maxLength":256},
+            "target":{"type":"object","properties":{"client_id":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"}},"required":["client_id","account","conversation"],"additionalProperties":false},
+            "seconds":{"type":"integer","minimum":0,"maximum":u32::MAX}
+        },"required":["seconds"],"additionalProperties":false}),
+    }
+}

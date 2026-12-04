@@ -99,6 +99,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     assert!(!data.contains(READ) && !data.contains(WRITE));
     let initial: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(initial["can_write"], false);
+    assert_eq!(initial["effective"]["attention.group_sleep_minutes"], 15);
     assert!(initial["effective"].get("persona.system_prompt").is_none());
     let catalog: Value = client
         .get(format!("{admin}/memory/catalog"))
@@ -128,7 +129,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
             .patch(&url)
             .header(header::IF_MATCH, revision.clone())
             .json(&json!({
-                "attention.pace_replies":false, "model.temperature":0.7,
+                "attention.pace_replies":false, "attention.group_sleep_minutes":5, "model.temperature":0.7,
                 "model.input_modalities":["text","image"], "server.write_action_timeout_secs":15
             }))
     };
@@ -169,6 +170,10 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         "hidden-test-prompt"
     );
     assert_eq!(config_after["configured"]["model.temperature"], 0.7);
+    assert_eq!(
+        config_after["configured"]["attention.group_sleep_minutes"],
+        5
+    );
     assert_eq!(
         config_after["configured"]["model.input_modalities"],
         json!(["text", "image"])
@@ -230,6 +235,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
             .unwrap();
         if result["pending_reload"] == false {
             assert_eq!(result["effective"]["attention.pace_replies"], false);
+            assert_eq!(result["effective"]["attention.group_sleep_minutes"], 5);
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

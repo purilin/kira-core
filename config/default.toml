@@ -51,6 +51,8 @@ direct_quiet_ms = 1500
 # 为同一会话中的连续聊天回复留出发送间隔。
 pace_replies = true
 group_quiet_ms = 3000
+# 活跃群被连续三次明确跳过后休眠多久。0 关闭自动休眠。
+group_sleep_minutes = 15
 max_batch_wait_ms = 6000
 # 如果旧客户端将普通聊天都标为 wake，可改为 "conversational"。
 legacy_message_delivery = "as_hint"

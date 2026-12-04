@@ -19,6 +19,8 @@ pub(crate) struct StepCommit<'a> {
     pub step_no: i64,
     pub attempts: usize,
     pub can_refresh: bool,
+    pub refreshed: bool,
+    pub group_sleep_minutes: u32,
     pub snapshot_seq: i64,
     pub proactive: bool,
     pub keep_focus: bool,
@@ -39,6 +41,8 @@ pub(crate) enum Effect {
     Found(Value),
     Failed(&'static str),
     Watch(Watch),
+    Focus { target: Scope, seconds: u32 },
+    Disengage,
     Remember { thought: String, hours: u32 },
     Preference(ContactPreference),
     Relationship { reason: String, invited: bool },
@@ -55,6 +59,8 @@ impl Effect {
             Self::Found(_) => "succeeded",
             Self::Failed(code) => code,
             Self::Watch(_)
+            | Self::Focus { .. }
+            | Self::Disengage
             | Self::Remember { .. }
             | Self::Preference(_)
             | Self::Relationship { .. }
@@ -90,6 +96,15 @@ pub struct Watch {
     pub actor: String,
     pub seconds: u32,
     pub event_kind: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FocusRequest {
+    #[serde(default)]
+    query: String,
+    target: Option<Scope>,
+    seconds: u32,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -410,6 +425,7 @@ where
                 attempts: 0,
                 has_actions: false,
                 committed_inputs: 0,
+                refreshed: false,
                 snapshot_seq,
             }
         };
@@ -475,6 +491,7 @@ where
         has_actions,
         snapshot_seq,
         committed_inputs,
+        refreshed,
     } = turn;
     for (number, exchange) in exchanges.iter_mut().enumerate() {
         catalog_for
@@ -738,6 +755,13 @@ where
     let allow_wait = catalog_for
         .permits_builtin(&origin, &unread, "attention_watch")
         .await;
+    let allow_focus = catalog_for
+        .permits_builtin(&origin, &unread, "attention_focus")
+        .await;
+    let allow_disengage = proactive
+        && config.attention.group_sleep_minutes > 0
+        && pending.event.conversation_options.conversation_kind
+            == Some(crate::event::ConversationKind::Group);
     let allow_memory = catalog_for
         .permits_builtin(&origin, &unread, "memory_manage")
         .await;
@@ -854,7 +878,9 @@ where
                     .iter()
                     .any(|call| matches!(call.name.as_str(), "history_search" | "image_open"))
             }));
-        let slots = limit - usize::from(offer_image);
+        let show_attention =
+            limit.saturating_sub(usize::from(offer_image)) >= 4 && (allow_disengage || allow_focus);
+        let slots = limit - usize::from(offer_image) - usize::from(show_attention);
         let legacy_platform_step = selection.iter().any(CatalogTool::is_adapter);
         let offer_platform =
             has_adapter && slots >= 3 + usize::from(!selection.is_empty()) && !legacy_platform_step;
@@ -878,6 +904,9 @@ where
         }
         if !allow_wait {
             offered.retain(|tool| tool.name != "attention_watch");
+        }
+        if show_attention {
+            offered.push(crate::catalog::attention_tool(allow_disengage));
         }
         if allow_memory && direct_chat && offered.len() < limit {
             offered.push(crate::catalog::memory_tool());
@@ -927,6 +956,8 @@ where
                                 step_no: step_no as i64,
                                 attempts,
                                 can_refresh: false,
+                                refreshed,
+                                group_sleep_minutes: config.attention.group_sleep_minutes,
                                 snapshot_seq,
                                 proactive,
                                 keep_focus: false,
@@ -961,57 +992,54 @@ where
                 arguments: Some(json!({"text": step.text.trim()})),
             });
         let mut next_selection = Vec::new();
-        let mut decisions: Vec<_> = step
-            .calls
-            .iter()
-            .enumerate()
-            .map(|(index, call)| {
-                let effect = if step.incomplete {
-                    Effect::Skip("incomplete")
-                } else if !call.id.as_deref().is_some_and(|id| !id.is_empty())
-                    || ids[&call.id.as_deref()] != 1
-                {
-                    Effect::Skip("invalid_call_id")
-                } else if index >= remaining {
-                    Effect::Skip("tool_limit")
-                } else if !offered.iter().any(|tool| tool.name == call.name) {
-                    Effect::Skip("tool_not_offered")
-                } else if matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL) {
-                    match call.arguments.as_ref() {
-                        Some(args) if call.name == platform_api::DOCS => {
-                            platform_api::docs(&catalog, &origin, args)
-                        }
-                        Some(args) => platform_api::call(&catalog, &origin, args),
-                        None => Effect::Failed("invalid_arguments"),
+        let mut decisions =
+            Vec::with_capacity(step.calls.len() + usize::from(plain_reply.is_some()));
+        for (index, call) in step.calls.iter().enumerate() {
+            let effect = if step.incomplete {
+                Effect::Skip("incomplete")
+            } else if !call.id.as_deref().is_some_and(|id| !id.is_empty())
+                || ids[&call.id.as_deref()] != 1
+            {
+                Effect::Skip("invalid_call_id")
+            } else if index >= remaining {
+                Effect::Skip("tool_limit")
+            } else if !offered.iter().any(|tool| tool.name == call.name) {
+                Effect::Skip("tool_not_offered")
+            } else if matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL) {
+                match call.arguments.as_ref() {
+                    Some(args) if call.name == platform_api::DOCS => {
+                        platform_api::docs(&catalog, &origin, args)
                     }
-                } else if call.name == "tools_find" {
-                    find_tools(
-                        call,
-                        &catalog,
-                        slots - 2 * usize::from(offer_platform),
-                        &mut next_selection,
-                    )
-                } else if let Some(tool) =
-                    selection.iter().find(|tool| tool.model_name == call.name)
-                {
-                    call.arguments
-                        .as_ref()
-                        .filter(|args| {
-                            args.to_string().len() <= 16 * 1024
-                                && matches_schema(args, &tool.spec.input_schema)
-                        })
-                        .map_or(Effect::Skip("invalid_arguments"), |args| {
-                            Effect::External(Box::new((tool.clone(), args.clone())))
-                        })
-                } else {
-                    builtin_effect(call)
-                };
-                ToolDecision {
-                    request: call,
-                    effect,
+                    Some(args) => platform_api::call(&catalog, &origin, args),
+                    None => Effect::Failed("invalid_arguments"),
                 }
-            })
-            .collect();
+            } else if call.name == "tools_find" {
+                find_tools(
+                    call,
+                    &catalog,
+                    slots - 2 * usize::from(offer_platform),
+                    &mut next_selection,
+                )
+            } else if call.name == "attention_focus" {
+                resolve_focus(inbox, &origin, &unread, &catalog, call).await?
+            } else if let Some(tool) = selection.iter().find(|tool| tool.model_name == call.name) {
+                call.arguments
+                    .as_ref()
+                    .filter(|args| {
+                        args.to_string().len() <= 16 * 1024
+                            && matches_schema(args, &tool.spec.input_schema)
+                    })
+                    .map_or(Effect::Skip("invalid_arguments"), |args| {
+                        Effect::External(Box::new((tool.clone(), args.clone())))
+                    })
+            } else {
+                builtin_effect(call)
+            };
+            decisions.push(ToolDecision {
+                request: call,
+                effect,
+            });
+        }
         if let Some(call) = &plain_reply {
             decisions.push(ToolDecision {
                 request: call,
@@ -1046,7 +1074,7 @@ where
         let needs_result = decisions.iter().any(|decision| {
             matches!(
                 decision.effect,
-                Effect::Found(_) | Effect::Failed(_) | Effect::External(_)
+                Effect::Found(_) | Effect::Failed(_) | Effect::External(_) | Effect::Focus { .. }
             )
         });
         tracing::info!(
@@ -1095,9 +1123,14 @@ where
                     step_no: step_no as i64,
                     attempts,
                     can_refresh: attempts < config.turn.max_model_calls,
+                    refreshed,
+                    group_sleep_minutes: config.attention.group_sleep_minutes,
                     snapshot_seq,
                     proactive,
-                    keep_focus: !proactive,
+                    keep_focus: !proactive
+                        && (pending.event.hint != crate::event::Hint::Background
+                            || pending.event.conversation_options.conversation_kind
+                                == Some(crate::event::ConversationKind::Direct)),
                     continue_turn,
                     provider_failed: false,
                     contact_person: contact_person.as_deref(),
@@ -1130,10 +1163,11 @@ where
         {
             return Ok(Some(TurnOutcome::ActionRecorded));
         }
-        if inbox
-            .has_new_chat(&pending, &batch)
-            .await
-            .map_err(|e| e.to_string())?
+        if !refreshed
+            && inbox
+                .has_new_chat(&pending, &batch)
+                .await
+                .map_err(|e| e.to_string())?
         {
             return Ok(None);
         }
@@ -1363,6 +1397,9 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
                 _ => Effect::Skip("invalid_arguments"),
             }
         }
+        "attention_disengage" if args.as_object().is_some_and(|obj| obj.is_empty()) => {
+            Effect::Disengage
+        }
         "attention_watch" => serde_json::from_value::<Watch>(args.clone())
             .ok()
             .filter(|watch| {
@@ -1377,6 +1414,61 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
             .map_or(Effect::Skip("invalid_arguments"), Effect::Watch),
         _ => Effect::Skip("unknown_tool"),
     }
+}
+
+async fn resolve_focus(
+    inbox: &Inbox,
+    origin: &Scope,
+    unread: &[crate::event::Event],
+    catalog: &Catalog,
+    call: &RequestedCall,
+) -> Result<Effect, String> {
+    let Some(request) = call
+        .arguments
+        .as_ref()
+        .and_then(|args| serde_json::from_value::<FocusRequest>(args.clone()).ok())
+        .filter(|request| request.query.len() <= 256)
+    else {
+        return Ok(Effect::Failed("invalid_arguments"));
+    };
+    let actor = unread
+        .first()
+        .map(|event| event.actor.as_str())
+        .filter(|actor| unread.iter().all(|event| event.actor == *actor));
+    let grants = catalog
+        .tools
+        .iter()
+        .filter(|tool| tool.is_adapter())
+        .map(|tool| tool.target.clone())
+        .collect::<Vec<_>>();
+    let query = request
+        .target
+        .as_ref()
+        .map_or(request.query.trim(), |scope| scope.conversation.as_str());
+    let matches = inbox
+        .focus_targets(origin, actor, &grants, query)
+        .await
+        .map_err(|err| err.to_string())?;
+    let target = if let Some(target) = &request.target {
+        matches
+            .iter()
+            .any(|candidate| candidate["target"] == json!(target))
+            .then(|| target.clone())
+    } else if let [candidate] = matches.as_slice() {
+        serde_json::from_value(candidate["target"].clone()).ok()
+    } else {
+        None
+    };
+    Ok(match target {
+        Some(target) => Effect::Focus {
+            target,
+            seconds: request.seconds,
+        },
+        None if matches.is_empty() || request.target.is_some() => {
+            Effect::Failed("conversation_unavailable")
+        }
+        None => Effect::Found(json!({"status":"ambiguous_conversation","matches":matches})),
+    })
 }
 
 async fn drain_outbox<F, Fut>(
