@@ -15,9 +15,10 @@ input_modalities = ["text", "image"]
 
 ## 认证
 
-任选一种方式。启动服务时把对应环境变量放进服务进程的环境，环境变量变更后重启 chatd。
+如果启用了管理台，可以先启动 chatd，再配置 Google 认证。凭据缺失时，管理台与平台接入照常运行，模型处理等待凭据就绪。
 
-- **Gemini API Key**：设置 `GEMINI_API_KEY`，通过现有的服务密钥管理方式注入。Kira 默认给 agy 分配临时主目录。
+- **网页填写 Gemini API Key**：在「配置 → 模型与人格」选择「Google ACP · Antigravity」，输入并点「保存 API Key」。保存后下一次模型调用与刷新模型列表会使用新凭据，重启也会保留。Key 保存在数据库旁的 `<数据库文件名>.gemini-key`，文件权限为 `0600`。管理 API 只返回配置状态。
+- **环境变量**：已有部署可继续使用 `GEMINI_API_KEY`。网页保存的 Key 优先，并使用隔离的临时 Antigravity 主目录。环境变量变更后重启 chatd。
 - **Google 账号**：为运行 chatd 的系统账号创建一个专用的本地目录，以下示例使用当前账号的 `$HOME/.local/share/kira-google-acp`。登录后，通过 `KIRA_GOOGLE_ACP_HOME` 把同一个绝对路径传给 chatd。该目录包含 Google 登录状态，Antigravity 也可能在其中保存日志和会话。使用专用目录和专用服务账号，避免加载个人开发环境的授权、插件和 MCP 设置。
 
 ```sh

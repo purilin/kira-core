@@ -64,7 +64,7 @@ pub(super) async fn models(State(state): State<AdminState>) -> ApiResponse {
         .model_probe
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "agy_busy"))?;
-    rig_driver::google_acp_models()
+    rig_driver::google_acp_models_with_key(state.models.key())
         .await
         .map(|items| Json(json!({"items":items})))
         .map_err(|code| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code))

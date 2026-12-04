@@ -2,7 +2,7 @@
 
 const labels = {
   agy_missing: "chatd 找不到 agy。请检查安装路径。",
-  agy_setup_required: "请检查服务账号的 Antigravity 登录或 API Key 配置。",
+  agy_setup_required: "请先保存 Gemini API Key，或检查服务账号的 Antigravity 登录。",
   agy_models_failed: "agy 无法列出模型。请检查服务账号登录和 CLI 版本。",
   agy_models_empty: "agy 没有返回可识别的模型。",
   agy_timeout: "读取模型列表超时。",
@@ -18,6 +18,59 @@ function resetOperations() {
   logsVersion = 0;
   clearInterval(logTimer);
   logQuery = {};
+}
+
+function googleCredentials() {
+  const path = "/models/google-acp/credentials";
+  const token = state.token;
+  let updating = false;
+  const root = el("div", "model-credentials");
+  const status = el("p", "operation-status", "正在读取认证状态…");
+  status.setAttribute("role", "status");
+  const sources = {
+    stored_key: "已保存 Gemini API Key",
+    environment_key: "当前使用服务环境中的 Gemini API Key",
+    account_directory: "已配置 Antigravity 登录目录",
+    missing: "尚未配置 Google 认证",
+  };
+  root.append(status);
+  request(path, { token }).then(({ data }) => {
+    if (!updating && root.isConnected && state.token === token) status.textContent = sources[data.source];
+  }).catch(error => {
+    if (!updating && root.isConnected && state.token === token) status.textContent = error.message;
+  });
+  if (!state.config.can_write) return root;
+  const input = el("input", "field-input");
+  input.type = "password";
+  input.autocomplete = "new-password";
+  input.spellcheck = false;
+  input.maxLength = 1024;
+  input.placeholder = "输入新的 Gemini API Key";
+  const save = button("保存 API Key", "secondary small", async () => {
+    const value = input.value.trim();
+    if (!value) return;
+    updating = true;
+    input.disabled = save.disabled = true;
+    try {
+      await request(path, { method: "PUT", body: { api_key: value }, token });
+      if (state.token !== token) return;
+      modelCatalog = null;
+      input.value = "";
+      status.textContent = "API Key 已保存，下一次模型调用会使用新凭据。";
+    } catch (error) {
+      status.textContent = ({
+        invalid_api_key: "请输入不含空格的有效 API Key。",
+        api_key_save_failed: "无法保存 API Key，请检查 chatd 对数据目录的写权限。",
+      })[error.code] || error.message;
+    } finally {
+      input.disabled = false;
+      save.disabled = !input.value.trim();
+    }
+  });
+  save.disabled = true;
+  input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
+  root.append(labeledControl("Gemini API Key", input), save);
+  return root;
 }
 
 function bindGooglePicker(control, input, disabled) {

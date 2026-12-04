@@ -1,10 +1,11 @@
 mod configuration;
 mod events;
 mod memory_library;
+mod model_auth;
 mod observability;
 mod ui;
 
-use crate::platforms::PlatformSessions;
+use crate::{model_credentials::ModelCredentials, platforms::PlatformSessions};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
@@ -71,6 +72,7 @@ pub(crate) struct AdminState {
     log_path: PathBuf,
     logs_read: Arc<tokio::sync::Semaphore>,
     model_probe: Arc<tokio::sync::Semaphore>,
+    models: Arc<ModelCredentials>,
 }
 
 pub(crate) fn router(
@@ -78,6 +80,7 @@ pub(crate) fn router(
     platforms: PlatformSessions,
     config_path: PathBuf,
     log_path: PathBuf,
+    models: Arc<ModelCredentials>,
     active: watch::Receiver<(Config, String)>,
 ) -> Result<Router, &'static str> {
     let credentials = Credentials::load()?;
@@ -86,6 +89,7 @@ pub(crate) fn router(
         platforms,
         config_path,
         log_path,
+        models,
         logs_read: Arc::new(tokio::sync::Semaphore::new(2)),
         model_probe: Arc::new(tokio::sync::Semaphore::new(1)),
         active,
@@ -97,6 +101,10 @@ pub(crate) fn router(
         .route("/admin/v1/activity", get(observability::activity))
         .route("/admin/v1/logs", get(observability::logs))
         .route("/admin/v1/models/google-acp", get(observability::models))
+        .route(
+            "/admin/v1/models/google-acp/credentials",
+            get(model_auth::status).put(model_auth::update),
+        )
         .route("/admin/v1/adapters", get(adapters))
         .route("/admin/v1/budget", get(budget))
         .route("/admin/v1/turns", get(turns))

@@ -62,12 +62,21 @@ impl RigDriver {
     }
 
     pub fn from_settings(settings: &Model) -> Result<Self, String> {
+        Self::from_settings_with_google_key(settings, None)
+    }
+
+    pub fn from_settings_with_google_key(
+        settings: &Model,
+        google_key: Option<std::sync::Arc<str>>,
+    ) -> Result<Self, String> {
         if settings.name.trim().is_empty() {
             return Err("model.name: choose a model first".into());
         }
         let backend = match settings.provider.as_str() {
             "openai" => Backend::Rig(Self::openai_model(settings)?),
-            "google_acp" => Backend::GoogleAcp(google_acp::GoogleAcp::new(&settings.name)?),
+            "google_acp" => {
+                Backend::GoogleAcp(google_acp::GoogleAcp::new(&settings.name, google_key)?)
+            }
             _ => return Err("model.provider: expected openai or google_acp".into()),
         };
         let mut driver = Self::with_backend(backend);
@@ -273,5 +282,11 @@ mod tests {
 }
 
 pub async fn google_acp_models() -> Result<Vec<rig_core::serde_json::Value>, &'static str> {
-    google_acp::discover_models().await
+    google_acp_models_with_key(None).await
+}
+
+pub async fn google_acp_models_with_key(
+    key: Option<std::sync::Arc<str>>,
+) -> Result<Vec<rig_core::serde_json::Value>, &'static str> {
+    google_acp::discover_models(key).await
 }

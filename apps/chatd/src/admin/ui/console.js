@@ -345,7 +345,7 @@ function draftValue(path) {
 function getDescription(path) {
   if (usesGoogleAcp()) {
     if (path === "model.provider") {
-      return ["模型供应商", "在 chatd 所在机器安装 agy，通过 GEMINI_API_KEY 或 agy acp --login 完成认证。Google 账号登录需要为 chatd 设置 KIRA_GOOGLE_ACP_HOME。"];
+      return ["模型供应商", "在 chatd 所在机器安装 agy。可在这里保存 Gemini API Key。"];
     }
     if (path === "model.name") return ["Antigravity 模型", "选择自动、服务账号可用的模型，或直接输入模型标识。"];
     if (path === "model.input_modalities") return ["输入类型", "使用图片需要 Antigravity 在 ACP 握手时声明支持图片。"];
@@ -477,6 +477,7 @@ function renderField(path) {
     control.append(input);
   }
   if (googleName) bindGooglePicker(control, input, readOnly);
+  if (path === "model.provider" && usesGoogleAcp()) control.append(googleCredentials());
   input.id = path;
   input.disabled = readOnly;
   input.setAttribute("aria-describedby", note.id + " " + error.id);

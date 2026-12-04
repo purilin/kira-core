@@ -1,6 +1,7 @@
 mod admin;
 mod gateway;
 mod logging;
+mod model_credentials;
 mod paths;
 mod platforms;
 mod plugins;
@@ -292,6 +293,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         model_images = config.model.images_enabled(),
         "chatd started"
     );
+    let credentials = Arc::new(model_credentials::ModelCredentials::load(&paths.database));
     let (updates, settings) = tokio::sync::watch::channel(config.clone());
     let (active_updates, active) =
         tokio::sync::watch::channel((config.clone(), digest(&last_seen)));
@@ -312,6 +314,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
                 platforms.clone(),
                 paths.config.clone(),
                 paths.logs.clone(),
+                credentials.clone(),
                 active,
             )?;
             let listener = tokio::net::TcpListener::bind(address).await?;
@@ -329,7 +332,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     tokio::pin!(admin_server);
     let router = gateway::router(inbox.clone(), platforms, plugins);
     let tools_search_enabled = tools.search_enabled();
-    let worker = worker::run(inbox, tools, settings);
+    let worker = worker::run(inbox, tools, settings, credentials.subscribe());
     tokio::pin!(worker);
     let server = async move {
         axum::serve(listener, router)

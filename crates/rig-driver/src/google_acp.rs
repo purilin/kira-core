@@ -22,23 +22,35 @@ pub(super) struct GoogleAcp {
     binary: OsString,
     home: Option<PathBuf>,
     model: String,
+    api_key: Option<OsString>,
 }
 
 impl GoogleAcp {
-    pub(super) fn new(name: &str) -> Result<Self, String> {
+    pub(super) fn new(
+        name: &str,
+        managed_key: Option<std::sync::Arc<str>>,
+    ) -> Result<Self, String> {
         if !chat_core::config::valid_google_model_id(name) {
             return Err("model.name: invalid Google ACP model identifier".into());
         }
-        let home = env::var_os("KIRA_GOOGLE_ACP_HOME").map(PathBuf::from);
+        let home = if managed_key.is_some() {
+            None
+        } else {
+            env::var_os("KIRA_GOOGLE_ACP_HOME").map(PathBuf::from)
+        };
+        let api_key = managed_key
+            .as_deref()
+            .map(OsString::from)
+            .or_else(|| env::var_os("GEMINI_API_KEY").filter(|key| !key.is_empty()));
         if home
             .as_ref()
             .is_some_and(|home| !home.is_absolute() || !home.is_dir())
         {
             return Err("KIRA_GOOGLE_ACP_HOME must be an existing absolute directory".into());
         }
-        if home.is_none() && env::var_os("GEMINI_API_KEY").is_none_or(|key| key.is_empty()) {
+        if home.is_none() && api_key.is_none() {
             return Err(
-                "Google ACP needs GEMINI_API_KEY or a signed-in KIRA_GOOGLE_ACP_HOME".into(),
+                "Google ACP authentication is not configured. Save a Gemini API key in the admin console or sign in to Antigravity.".into(),
             );
         }
         let binary = env::var_os("KIRA_GOOGLE_ACP_BIN").unwrap_or_else(|| "agy".into());
@@ -49,6 +61,7 @@ impl GoogleAcp {
             binary,
             home,
             model: name.into(),
+            api_key,
         })
     }
 
@@ -72,7 +85,6 @@ impl GoogleAcp {
         for name in [
             "PATH",
             "LANG",
-            "GEMINI_API_KEY",
             "HTTPS_PROXY",
             "HTTP_PROXY",
             "NO_PROXY",
@@ -85,6 +97,9 @@ impl GoogleAcp {
             if let Some(value) = env::var_os(name) {
                 command.env(name, value);
             }
+        }
+        if let Some(key) = &self.api_key {
+            command.env("GEMINI_API_KEY", key);
         }
         command
     }
@@ -137,7 +152,7 @@ impl GoogleAcp {
             .to_str()
             .ok_or("Google ACP workspace path must be UTF-8")?;
         let mut client = rpc::Client::new(&mut child)?;
-        let has_api_key = env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty());
+        let has_api_key = self.api_key.is_some();
         let reply = client.prompt(cwd, prompt, has_api_key, &self.model).await;
         // Reap the subprocess before removing its temporary files.
         let _ = child.kill().await;
@@ -272,6 +287,7 @@ mod tests {
             binary: binary.into_os_string(),
             home: None,
             model: "flash".into(),
+            api_key: None,
         };
         let tool = ToolName::new("message_send").unwrap();
         let request = CompletionRequest::new(Message::User {
@@ -317,9 +333,11 @@ mod tests {
     }
 }
 
-pub(super) async fn discover_models() -> Result<Vec<Value>, &'static str> {
+pub(super) async fn discover_models(
+    key: Option<std::sync::Arc<str>>,
+) -> Result<Vec<Value>, &'static str> {
     use tokio::io::AsyncReadExt;
-    let client = GoogleAcp::new("auto").map_err(|_| "agy_setup_required")?;
+    let client = GoogleAcp::new("auto", key).map_err(|_| "agy_setup_required")?;
     let inventory = tokio::time::timeout(Duration::from_secs(4), async {
         let workspace = tempfile::tempdir().ok()?;
         let cwd = workspace.path().to_str()?;
@@ -329,7 +347,7 @@ pub(super) async fn discover_models() -> Result<Vec<Value>, &'static str> {
             .spawn()
             .ok()?;
         let mut rpc = rpc::Client::new(&mut child).ok()?;
-        let has_key = env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty());
+        let has_key = client.api_key.is_some();
         let session = rpc.session(cwd, has_key, false).await;
         let _ = child.kill().await;
         let session = session.ok()?;

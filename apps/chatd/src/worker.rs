@@ -1,4 +1,4 @@
-use crate::tool_runtime::ToolRuntime;
+use crate::{model_credentials::GoogleKey, tool_runtime::ToolRuntime};
 use chat_core::{
     config::Config,
     inbox::Inbox,
@@ -11,28 +11,38 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-pub async fn run(inbox: Inbox, tools: ToolRuntime, settings: watch::Receiver<Config>) {
+pub async fn run(
+    inbox: Inbox,
+    tools: ToolRuntime,
+    settings: watch::Receiver<Config>,
+    google_key: watch::Receiver<GoogleKey>,
+) {
     tokio::join!(
-        run_turns(&inbox, &tools, settings.clone()),
+        run_turns(&inbox, &tools, settings.clone(), google_key.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
-        maintain(&inbox, settings),
+        maintain(&inbox, settings, google_key),
     );
 }
 
-async fn maintain(inbox: &Inbox, settings: watch::Receiver<Config>) {
+async fn maintain(
+    inbox: &Inbox,
+    settings: watch::Receiver<Config>,
+    google_key: watch::Receiver<GoogleKey>,
+) {
     loop {
         sleep(Duration::from_secs(2)).await;
         let config = settings.borrow().clone();
-        if let Err(reason) = maintain_once(inbox, &config).await {
+        let key = google_key.borrow().clone();
+        if let Err(reason) = maintain_once(inbox, &config, key).await {
             tracing::warn!(event = "memory.maintenance_failed", %reason);
         }
     }
 }
 
-async fn maintain_once(inbox: &Inbox, config: &Config) -> Result<(), String> {
+async fn maintain_once(inbox: &Inbox, config: &Config, key: GoogleKey) -> Result<(), String> {
     if inbox
         .has_delivery_backlog()
         .await
@@ -53,7 +63,10 @@ async fn maintain_once(inbox: &Inbox, config: &Config) -> Result<(), String> {
     if config.memory.semantic_calls_per_day == 0 || config.model.name.trim().is_empty() {
         return Ok(());
     }
-    let driver = RigDriver::from_settings(&config.model)?;
+    let Ok(driver) = RigDriver::from_settings_with_google_key(&config.model, key) else {
+        // The turn worker reports model setup errors. Local maintenance still runs.
+        return Ok(());
+    };
     let day = now.date().to_string();
     if let Some(claim) = inbox
         .claim_semantic_memory(
@@ -98,33 +111,42 @@ async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Recei
     }
 }
 
-async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Receiver<Config>) {
+async fn run_turns(
+    inbox: &Inbox,
+    tools: &ToolRuntime,
+    mut settings: watch::Receiver<Config>,
+    mut google_key: watch::Receiver<GoogleKey>,
+) {
     let mut last_proactive = Instant::now();
     let mut last_social_check = last_proactive;
-    let mut cached: Option<(chat_core::config::Model, String, String, RigDriver)> = None;
+    let mut cache = None;
+    let mut driver: Option<RigDriver> = None;
     let mut retry_delay = 1;
     loop {
         let config = settings.borrow_and_update().clone();
+        let saved_key = google_key.borrow_and_update().clone();
         if !config.model.name.trim().is_empty() {
             let persona = &config.persona.system_prompt;
             let timezone = &config.social_contact.timezone;
-            if !cached.as_ref().is_some_and(|(model, prompt, zone, _)| {
-                model == &config.model && prompt == persona && zone == timezone
-            }) {
-                cached = match RigDriver::from_settings(&config.model) {
-                    Ok(driver) => Some((
-                        config.model.clone(),
-                        persona.clone(),
-                        timezone.clone(),
-                        driver.with_persona(persona).with_timezone(timezone),
-                    )),
+            let key = if config.model.provider == "google_acp" {
+                saved_key
+            } else {
+                None
+            };
+            let inputs = (config.model.clone(), persona.clone(), timezone.clone(), key);
+            if cache.as_ref() != Some(&inputs) {
+                driver = match RigDriver::from_settings_with_google_key(&inputs.0, inputs.3.clone())
+                {
+                    Ok(driver) => Some(driver.with_persona(persona).with_timezone(timezone)),
                     Err(reason) => {
                         tracing::warn!(event = "model.configuration_failed", %reason);
                         None
                     }
                 };
+                cache = Some(inputs);
+                retry_delay = 1;
             }
-            if let Some((_, _, _, driver)) = cached.as_ref() {
+            if let Some(driver) = driver.as_ref() {
                 match step(
                     inbox,
                     tools,
@@ -153,6 +175,7 @@ async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Rece
                         tokio::select! {
                             _ = sleep(Duration::from_secs(wait)) => {},
                             _ = settings.changed() => {},
+                            _ = google_key.changed() => {},
                         }
                         retry_delay = if provider_backoff {
                             (retry_delay * 2).min(30)
@@ -171,6 +194,7 @@ async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Rece
         };
         tokio::select! {
             _ = inbox.wait_for_turn() => {},
+            _ = google_key.changed() => {},
             _ = settings.changed() => {},
             _ = sleep(reassess) => {},
         }

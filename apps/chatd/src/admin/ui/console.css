@@ -364,3 +364,7 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
   .library-detail .memory-back { display: inline-flex; }
   .library-detail { scroll-margin-top: 68px; }
 }
+
+.model-credentials { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px; }
+.model-credentials .operation-status { margin: 0; }
+.model-credentials .button { justify-self: start; }
