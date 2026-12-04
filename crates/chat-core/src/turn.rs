@@ -1122,7 +1122,11 @@ where
                 StepCommit {
                     step_no: step_no as i64,
                     attempts,
-                    can_refresh: attempts < config.turn.max_model_calls,
+                    can_refresh: attempts < config.turn.max_model_calls
+                        && !matches!(
+                            pending.event.conversation_options.delivery,
+                            Some(crate::event::Delivery::Immediate)
+                        ),
                     refreshed,
                     group_sleep_minutes: config.attention.group_sleep_minutes,
                     snapshot_seq,

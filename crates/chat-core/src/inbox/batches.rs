@@ -19,10 +19,10 @@ impl Inbox {
     ) -> Result<Vec<PendingEvent>, sqlx::Error> {
         if !(trigger.event.is_conversational_event()
             || (trigger.event.kind == "attachment" && trigger.event.content["parts"].is_array()))
-            || matches!(
+            || (matches!(
                 trigger.event.conversation_options.delivery,
                 Some(Delivery::Immediate)
-            )
+            ) && (!has_exchanges || trigger.event.kind == "interaction"))
             || batch.len() >= MAX_BATCH
         {
             return Ok(Vec::new());
