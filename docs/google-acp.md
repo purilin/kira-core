@@ -2,7 +2,7 @@
 
 安装 [Google Antigravity CLI](https://antigravity.google/docs/cli/acp)，确认运行 chatd 的账号可以执行 `agy acp --help`。如果 agy 没在服务的 PATH 中，把 `KIRA_GOOGLE_ACP_BIN` 设为它的绝对路径。
 
-在管理网页的「配置 → 模型与人格」选择「Google ACP · Antigravity」，选好模型档位和输入类型后保存。也可以在 `chatd config path` 显示的配置文件里更新 `[model]` 段。
+在管理网页的「配置 → 模型与人格」选择「Google ACP · Antigravity」，点击「刷新可用模型」，选择列表中的模型标识和输入类型后保存。也可以手动输入 agy 返回的模型 ID。也可以在 `chatd config path` 显示的配置文件里更新 `[model]` 段。
 
 ```toml
 [model]
@@ -11,7 +11,7 @@ name = "auto"
 input_modalities = ["text", "image"]
 ```
 
-`auto` 沿用 Antigravity 的默认模型，也可用 `flash` 或 `pro` 选择其模型档位。只使用文字时设为 `["text"]`。图片仍可使用原有的按需或随消息读取方式，ACP 服务需要在握手时声明图片能力。原有的 `base_url`、采样参数和 `max_output_tokens` 会保存在配置里，切回 OpenAI 兼容后端时继续使用。切回时填入对应的模型 ID。
+`auto` 沿用 Antigravity 的默认模型。可使用 ACP 会话报告的具体模型 ID，旧版 `flash` 和 `pro` 配置仍可使用。查询优先使用 ACP 会话的模型选项，兼容模式运行 `agy models`。只使用文字时设为 `["text"]`。图片仍可使用原有的按需或随消息读取方式，ACP 服务需要在握手时声明图片能力。原有的 `base_url`、采样参数和 `max_output_tokens` 会保存在配置里，切回 OpenAI 兼容后端时继续使用。切回时填入对应的模型 ID。
 
 ## 认证
 

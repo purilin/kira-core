@@ -30,6 +30,15 @@ pub(super) fn router() -> Router<AdminState> {
             }),
         )
         .route(
+            "/admin/operations.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("ui/operations.js"),
+                )
+            }),
+        )
+        .route(
             "/admin/console.js",
             get(|| async {
                 asset(

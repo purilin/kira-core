@@ -21,17 +21,14 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 pub(super) struct GoogleAcp {
     binary: OsString,
     home: Option<PathBuf>,
-    tier: &'static str,
+    model: String,
 }
 
 impl GoogleAcp {
     pub(super) fn new(name: &str) -> Result<Self, String> {
-        let tier = match name {
-            "auto" => "inherit",
-            "flash" => "flash",
-            "pro" => "pro",
-            _ => return Err("model.name: google_acp expects auto, flash, or pro".into()),
-        };
+        if !chat_core::config::valid_google_model_id(name) {
+            return Err("model.name: invalid Google ACP model identifier".into());
+        }
         let home = env::var_os("KIRA_GOOGLE_ACP_HOME").map(PathBuf::from);
         if home
             .as_ref()
@@ -48,7 +45,11 @@ impl GoogleAcp {
         if binary != "agy" && !std::path::Path::new(&binary).is_absolute() {
             return Err("KIRA_GOOGLE_ACP_BIN must be an absolute path".into());
         }
-        Ok(Self { binary, home, tier })
+        Ok(Self {
+            binary,
+            home,
+            model: name.into(),
+        })
     }
 
     pub(super) async fn complete(&self, request: CompletionRequest) -> Result<ModelStep, String> {
@@ -57,38 +58,11 @@ impl GoogleAcp {
             .map_err(|_| "Google ACP processing timed out".to_owned())?
     }
 
-    async fn run(&self, request: CompletionRequest) -> Result<ModelStep, String> {
-        let workspace = tempfile::tempdir().map_err(|_| "Google ACP workspace unavailable")?;
-        let EncodedRequest {
-            instructions,
-            prompt,
-            previous_calls,
-        } = encode(&request)?;
-        let agents = workspace.path().join(".agents/agents");
-        let contents = format!(
-            "---\nname: kira-chat\ndescription: Chat with Kira's conversation host\nmainAgent: true\nsubagent: false\ntools: []\nmcpServers: []\ncommandExecutionPolicy: 'off'\nmodel: {}\n---\n{}",
-            self.tier, instructions
-        );
-        tokio::fs::create_dir_all(&agents)
-            .await
-            .map_err(|_| "Google ACP agent directory unavailable")?;
-        tokio::fs::write(agents.join("kira-chat.md"), contents)
-            .await
-            .map_err(|_| "Google ACP agent profile unavailable")?;
-
-        // An API-key-only launch uses a temporary home. A signed-in profile is
-        // explicitly supplied by the operator and can persist Google sessions.
-        let home = self.home.as_deref().unwrap_or(workspace.path());
+    fn command(&self, workspace: &std::path::Path) -> Command {
+        let home = self.home.as_deref().unwrap_or(workspace);
         let mut command = Command::new(&self.binary);
         command
-            .args([
-                "acp",
-                "--agent",
-                "kira-chat",
-                "--sandbox",
-                "--disable-telemetry",
-            ])
-            .current_dir(workspace.path())
+            .current_dir(workspace)
             .env_clear()
             .env("HOME", home)
             .stdin(Stdio::piped())
@@ -112,6 +86,46 @@ impl GoogleAcp {
                 command.env(name, value);
             }
         }
+        command
+    }
+
+    async fn run(&self, request: CompletionRequest) -> Result<ModelStep, String> {
+        let workspace = tempfile::tempdir().map_err(|_| "Google ACP workspace unavailable")?;
+        let EncodedRequest {
+            instructions,
+            prompt,
+            previous_calls,
+        } = encode(&request)?;
+        let agents = workspace.path().join(".agents/agents");
+        let contents = format!(
+            "---\nname: kira-chat\ndescription: Chat with Kira's conversation host\nmainAgent: true\nsubagent: false\ntools: []\nmcpServers: []\ncommandExecutionPolicy: 'off'\nmodel: {}\n---\n{}",
+            match self.model.as_str() {
+                "flash" => "flash",
+                "pro" => "pro",
+                _ => "inherit",
+            },
+            instructions
+        );
+        tokio::fs::create_dir_all(&agents)
+            .await
+            .map_err(|_| "Google ACP agent directory unavailable")?;
+        tokio::fs::write(agents.join("kira-chat.md"), contents)
+            .await
+            .map_err(|_| "Google ACP agent profile unavailable")?;
+
+        // An API-key-only launch uses a temporary home. A signed-in profile is
+        // explicitly supplied by the operator and can persist Google sessions.
+        let mut command = self.command(workspace.path());
+        command.args([
+            "acp",
+            "--agent",
+            "kira-chat",
+            "--sandbox",
+            "--disable-telemetry",
+        ]);
+        if !matches!(self.model.as_str(), "" | "auto" | "flash" | "pro") {
+            command.arg("--model").arg(&self.model);
+        }
         let mut child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
                 "Google ACP could not find agy; install Antigravity CLI or set KIRA_GOOGLE_ACP_BIN"
@@ -124,7 +138,7 @@ impl GoogleAcp {
             .ok_or("Google ACP workspace path must be UTF-8")?;
         let mut client = rpc::Client::new(&mut child)?;
         let has_api_key = env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty());
-        let reply = client.prompt(cwd, prompt, has_api_key).await;
+        let reply = client.prompt(cwd, prompt, has_api_key, &self.model).await;
         // Reap the subprocess before removing its temporary files.
         let _ = child.kill().await;
         let reply = reply?;
@@ -254,10 +268,10 @@ mod tests {
         let binary = fixture.path().join("agy");
         std::fs::write(&binary, include_str!("google_acp/mock-agy.sh")).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = GoogleAcp {
+        let mut backend = GoogleAcp {
             binary: binary.into_os_string(),
             home: None,
-            tier: "flash",
+            model: "flash".into(),
         };
         let tool = ToolName::new("message_send").unwrap();
         let request = CompletionRequest::new(Message::User {
@@ -278,7 +292,7 @@ mod tests {
             tool,
             r#"{"outcome":"succeeded"}"#,
         ));
-        let reply = backend.complete(request).await.unwrap();
+        let reply = backend.complete(request.clone()).await.unwrap();
         assert!(!reply.incomplete);
         assert_eq!(reply.input_tokens, Some(25));
         assert_eq!(reply.output_tokens, Some(9));
@@ -287,6 +301,10 @@ mod tests {
         assert_eq!(reply.calls[1].id.as_deref(), Some("acp-3"));
         assert_eq!(reply.calls[1].name, "message_send");
         assert_eq!(reply.calls[1].arguments.as_ref().unwrap()["text"], "two");
+        backend.model = "gemini-fixture-low".into();
+        let selected = backend.complete(request).await.unwrap();
+        assert!(!selected.incomplete);
+        assert_eq!(selected.calls.len(), 2);
     }
 
     #[test]
@@ -297,4 +315,111 @@ mod tests {
         };
         assert!(decode_tools(reply, 0).is_err());
     }
+}
+
+pub(super) async fn discover_models() -> Result<Vec<Value>, &'static str> {
+    use tokio::io::AsyncReadExt;
+    let client = GoogleAcp::new("auto").map_err(|_| "agy_setup_required")?;
+    let inventory = tokio::time::timeout(Duration::from_secs(4), async {
+        let workspace = tempfile::tempdir().ok()?;
+        let cwd = workspace.path().to_str()?;
+        let mut child = client
+            .command(workspace.path())
+            .args(["acp", "--sandbox", "--disable-telemetry"])
+            .spawn()
+            .ok()?;
+        let mut rpc = rpc::Client::new(&mut child).ok()?;
+        let has_key = env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty());
+        let session = rpc.session(cwd, has_key, false).await;
+        let _ = child.kill().await;
+        let session = session.ok()?;
+        let options = rpc::model_option(&session)?["options"].as_array()?;
+        let mut entries = Vec::new();
+        for option in options {
+            if let Some(group) = option["options"].as_array() {
+                entries.extend(group);
+            } else {
+                entries.push(option);
+            }
+        }
+        let models: Vec<_> = entries
+            .into_iter()
+            .filter_map(|option| {
+                let id = option["value"].as_str()?;
+                if id.is_empty() || !chat_core::config::valid_google_model_id(id) {
+                    return None;
+                }
+                let label: String = option["name"]
+                    .as_str()
+                    .unwrap_or(id)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(140)
+                    .collect();
+                Some(json!({"id": id, "label": label}))
+            })
+            .take(200)
+            .collect();
+        (!models.is_empty()).then_some(models)
+    })
+    .await;
+    if let Ok(Some(models)) = inventory {
+        return Ok(models);
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let workspace = tempfile::tempdir().map_err(|_| "agy_unavailable")?;
+        let mut child = client
+            .command(workspace.path())
+            .arg("models")
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "agy_missing"
+                } else {
+                    "agy_unavailable"
+                }
+            })?;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .ok_or("agy_unavailable")?
+            .take(128 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "agy_unavailable")?;
+        if bytes.len() > 128 * 1024 || !child.wait().await.map_err(|_| "agy_unavailable")?.success()
+        {
+            return Err("agy_models_failed");
+        }
+        let output = String::from_utf8(bytes).map_err(|_| "agy_models_failed")?;
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<_> = output
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim().trim_start_matches(['-', '*', '•']).trim_start();
+                let (id, label) = line.split_once(char::is_whitespace).unwrap_or((line, line));
+                if !id.contains('-')
+                    || !chat_core::config::valid_google_model_id(id)
+                    || !seen.insert(id)
+                {
+                    return None;
+                }
+                let label: String = label
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(140)
+                    .collect();
+                Some(json!({"id": id, "label": if label.is_empty() { id } else { &label }}))
+            })
+            .take(200)
+            .collect();
+        if items.is_empty() {
+            return Err("agy_models_empty");
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(|_| "agy_timeout")?
 }

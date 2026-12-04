@@ -311,6 +311,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
                 inbox.clone(),
                 platforms.clone(),
                 paths.config.clone(),
+                paths.logs.clone(),
                 active,
             )?;
             let listener = tokio::net::TcpListener::bind(address).await?;

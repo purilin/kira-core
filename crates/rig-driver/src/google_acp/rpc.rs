@@ -27,12 +27,12 @@ impl Client {
         })
     }
 
-    pub(super) async fn prompt(
+    pub(super) async fn session(
         &mut self,
         cwd: &str,
-        prompt: Vec<Value>,
         has_api_key: bool,
-    ) -> Result<ModelStep, String> {
+        wants_image: bool,
+    ) -> Result<Value, String> {
         let mut step = ModelStep::default();
         let initialized = self
             .request(
@@ -45,9 +45,7 @@ impl Client {
         if initialized["protocolVersion"] != 1 {
             return Err("Google ACP requires protocol version 1".into());
         }
-        if prompt.iter().any(|part| part["type"] == "image")
-            && initialized["agentCapabilities"]["promptCapabilities"]["image"] != true
-        {
+        if wants_image && initialized["agentCapabilities"]["promptCapabilities"]["image"] != true {
             return Err("Google ACP agent did not advertise image support".into());
         }
         let params = json!({"cwd":cwd,"mcpServers":[]});
@@ -69,11 +67,49 @@ impl Client {
             .await?;
             session = self.request("session/new", params, None, &mut step).await;
         }
-        let session = session?;
+        session
+    }
+
+    pub(super) async fn prompt(
+        &mut self,
+        cwd: &str,
+        prompt: Vec<Value>,
+        has_api_key: bool,
+        model: &str,
+    ) -> Result<ModelStep, String> {
+        let session = self
+            .session(
+                cwd,
+                has_api_key,
+                prompt.iter().any(|part| part["type"] == "image"),
+            )
+            .await?;
+        let mut step = ModelStep::default();
         let id = session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or("Google ACP session ID missing")?;
+        if !matches!(model, "" | "auto" | "flash" | "pro")
+            && let Some(option) = model_option(&session)
+            && option["currentValue"].as_str() != Some(model)
+        {
+            let config_id = option["id"]
+                .as_str()
+                .ok_or("Google ACP model option is invalid")?;
+            let config = self
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId":id,"configId":config_id,"value":model}),
+                    Some(id),
+                    &mut step,
+                )
+                .await?;
+            if model_option(&config).and_then(|option| option["currentValue"].as_str())
+                != Some(model)
+            {
+                return Err("Google ACP did not confirm the selected model".into());
+            }
+        }
         let result = self
             .request(
                 "session/prompt",
@@ -190,4 +226,10 @@ impl Client {
             .await
             .map_err(|_| "Google ACP stdin write failed".into())
     }
+}
+
+pub(super) fn model_option(session: &Value) -> Option<&Value> {
+    session["configOptions"].as_array()?.iter().find(|option| {
+        option["type"] == "select" && (option["category"] == "model" || option["id"] == "model")
+    })
 }

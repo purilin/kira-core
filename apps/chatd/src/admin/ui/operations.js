@@ -1,0 +1,423 @@
+"use strict";
+
+const labels = {
+  agy_missing: "chatd 找不到 agy。请检查安装路径。",
+  agy_setup_required: "请检查服务账号的 Antigravity 登录或 API Key 配置。",
+  agy_models_failed: "agy 无法列出模型。请检查服务账号登录和 CLI 版本。",
+  agy_models_empty: "agy 没有返回可识别的模型。",
+  agy_timeout: "读取模型列表超时。",
+  agy_busy: "正在读取模型列表，请稍后再试。",
+};
+let modelCatalog, scopeRequest, activityQuery, overviewVersion, logsVersion, logTimer, logQuery;
+
+function resetOperations() {
+  modelCatalog = null;
+  scopeRequest = null;
+  activityQuery = { days: 1 };
+  overviewVersion = 0;
+  logsVersion = 0;
+  clearInterval(logTimer);
+  logQuery = {};
+}
+
+function bindGooglePicker(control, input, disabled) {
+  input.placeholder = "auto 或模型 ID";
+  const list = el("select", "field-input");
+  list.setAttribute("aria-label", "可用 Antigravity 模型");
+  list.disabled = disabled;
+  list.addEventListener("change", () => {
+    if (!list.value) return;
+    input.value = list.value;
+    input.dispatchEvent(new Event("input"));
+  });
+  input.addEventListener("input", () => { list.value = input.value; });
+  const status = el("small", "operation-status");
+  function fill() {
+    list.replaceChildren();
+    appendOption(list, "", "选择可用模型…");
+    for (const item of [{ id: "auto", label: "沿用 Antigravity 默认模型" }, ...(modelCatalog || [])]) {
+      appendOption(list, item.id, item.label);
+    }
+    list.value = input.value;
+  }
+  const refresh = button("刷新可用模型", "secondary small", async () => {
+    refresh.disabled = true;
+    status.textContent = "正在查询 Antigravity…";
+    const token = state.token;
+    try {
+      const { data } = await request("/models/google-acp");
+      if (token !== state.token) return;
+      modelCatalog = data.items;
+      fill();
+      status.textContent = "找到 " + data.items.length + " 个模型";
+      input.focus();
+    } catch (error) {
+      status.textContent = labels[error.code] || error.message;
+    } finally {
+      refresh.disabled = false;
+    }
+  });
+  const receiveOnly = button("仅接收事件", "secondary small", () => {
+    input.value = "";
+    input.dispatchEvent(new Event("input"));
+  });
+  receiveOnly.disabled = disabled;
+  fill();
+  control.append(list, refresh, receiveOnly, status);
+}
+
+function selectControl(title, options, value, change) {
+  const select = el("select", "field-input");
+  select.setAttribute("aria-label", title);
+  for (const [id, label] of options) appendOption(select, id, label);
+  select.value = value ?? "";
+  select.addEventListener("change", () => change(select.value));
+  return select;
+}
+
+function scopeKey(item) {
+  return JSON.stringify([item.client_id, item.account, item.conversation]);
+}
+
+function scopes() {
+  if (!scopeRequest) {
+    scopeRequest = request("/memory/scopes").then(({ data }) => data).catch((error) => {
+      scopeRequest = null;
+      throw error;
+    });
+  }
+  return scopeRequest;
+}
+
+function scopeControls(page, selected, change, known = []) {
+  const root = el("span", "scope-controls");
+  let entries = [...new Map([...page.items, ...known].map(item => [scopeKey(item), item])).values()];
+  function draw() {
+    const platforms = new Map(entries.map(item => [item.client_id, item.platform]));
+    if (selected.client_id && !platforms.has(selected.client_id)) platforms.set(selected.client_id, selected.client_id);
+    const platform = selectControl("平台", [["", "所有平台"], ...platforms], selected.client_id,
+      client_id => change(client_id ? { client_id } : {}));
+    const platformEntries = entries.filter(item => !selected.client_id || item.client_id === selected.client_id);
+    const accounts = [...new Set(platformEntries.map(item => item.account))];
+    if (selected.account && !accounts.includes(selected.account)) accounts.push(selected.account);
+    const account = selectControl("账号", [["", "所有账号"], ...accounts.map(value => [value, value])],
+      selected.account, account => change({ client_id: selected.client_id, account }));
+    const rooms = platformEntries.filter(item => !selected.account || item.account === selected.account);
+    const current = selected.conversation ? scopeKey(selected) : "";
+    const choices = rooms.map(item => [scopeKey(item), [item.title || item.conversation,
+      !selected.client_id && item.platform, !selected.account && item.account].filter(Boolean).join(" · ")]);
+    if (current && !choices.some(([id]) => id === current)) choices.push([current, selected.conversation]);
+    const room = selectControl("会话", [["", "所有会话"], ...choices], current, value => {
+      const [client_id, account, conversation] = value ? JSON.parse(value) : [selected.client_id, selected.account];
+      change({ client_id, account, conversation });
+    });
+    root.replaceChildren(platform, account, room);
+    if (page.next_cursor) root.append(button("更多会话", "secondary small", async () => {
+      try {
+        const { data } = await request("/memory/scopes?cursor=" + page.next_cursor);
+        entries = [...new Map([...entries, ...data.items].map(item => [scopeKey(item), item])).values()];
+        page = { items: entries, next_cursor: data.next_cursor };
+        draw();
+      } catch (error) {
+        setNotice(error.message, "danger");
+      }
+    }));
+  }
+  draw();
+  return root;
+}
+
+function params(values) {
+  return new URLSearchParams(Object.entries(values).filter(([, value]) => value !== "" && value != null));
+}
+
+async function showTurnScopes() {
+  const token = state.token;
+  try {
+    const page = await scopes();
+    if (state.view !== "turns" || token !== state.token) return;
+    $("turn-scopes").replaceChildren(scopeControls(page, { ...state.turnFilters, conversation: state.turnFilters.room }, scope => {
+      state.turnFilters = { ...state.turnFilters, client_id: scope.client_id, account: scope.account, room: scope.conversation };
+      showTurnScopes();
+      loadTurns();
+    }));
+    if (state.turnFilters.since) $("turn-scopes").append(button("清除时间筛选", "secondary small", () => {
+      delete state.turnFilters.since;
+      delete state.turnFilters.until;
+      showTurnScopes();
+      loadTurns();
+    }));
+  } catch (error) {
+    if (state.view === "turns" && token === state.token) setNotice(error.message, "danger");
+  }
+}
+
+function inspectActivity(room, point, bucket, range) {
+  state.turnFilters = { client_id: room.client_id, account: room.account, room: room.conversation,
+    since: point?.start_ms ?? range.since, until: point ? point.start_ms + bucket : range.until };
+  state.selectedTurn = null;
+  location.hash = "turns";
+}
+
+function zonedTime(ms, options) {
+  const zone = state.config?.timezone_effective;
+  try {
+    return new Intl.DateTimeFormat("zh-CN", { ...options, timeZone: zone }).format(ms);
+  } catch {
+    return new Intl.DateTimeFormat("zh-CN", options).format(ms);
+  }
+}
+
+function renderChart(points, selected, change) {
+  const canvas = el("canvas", "activity-chart");
+  canvas.width = 960;
+  canvas.height = 235;
+  canvas.setAttribute("aria-hidden", "true");
+  const style = getComputedStyle(document.documentElement);
+  const context = canvas.getContext("2d");
+  const plot = { x: 48, y: 17, width: 888, height: 187 };
+  const peak = Math.max(1, ...points.flatMap(p => [p.received, p.sent]));
+  const maximum = peak < 5 ? peak : Math.ceil(peak / 4) * 4;
+  const x = index => plot.x + index * plot.width / (points.length - 1);
+  const y = count => plot.y + (1 - count / maximum) * plot.height;
+  context.font = "15px system-ui";
+  const ticks = Math.min(maximum, 4);
+  for (let i = 0; i <= ticks; i++) {
+    const count = Math.round(i * maximum / ticks);
+    context.strokeStyle = style.getPropertyValue("--border");
+    context.beginPath();
+    context.moveTo(plot.x, y(count));
+    context.lineTo(plot.x + plot.width, y(count));
+    context.stroke();
+    context.fillStyle = style.getPropertyValue("--muted");
+    context.textAlign = "right";
+    context.fillText(count, plot.x - 8, y(count) + 5);
+  }
+  if (selected != null) {
+    context.fillStyle = style.getPropertyValue("--accent-tint");
+    context.fillRect(x(selected) - 10, plot.y, 20, plot.height);
+  }
+  for (const [key, variable] of [["received", "--chart-received"], ["sent", "--chart-sent"]]) {
+    context.strokeStyle = style.getPropertyValue(variable).trim();
+    context.lineWidth = 3;
+    context.beginPath();
+    points.forEach((point, index) => context.lineTo(x(index), y(point[key])));
+    context.stroke();
+    if (selected != null && points[selected]) {
+      context.fillStyle = context.strokeStyle;
+      context.beginPath();
+      context.arc(x(selected), y(points[selected][key]), 4, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
+  context.fillStyle = style.getPropertyValue("--muted");
+  context.textAlign = "center";
+  const dates = points.length !== 24;
+  for (const i of [0, Math.floor(points.length / 3), Math.floor(points.length * 2 / 3), points.length - 1]) {
+    context.fillText(zonedTime(points[i].start_ms, dates ? { month: "numeric", day: "numeric" } :
+      { hour: "2-digit", minute: "2-digit" }), x(i), 228);
+  }
+  canvas.addEventListener("click", event => {
+    const bounds = canvas.getBoundingClientRect();
+    const index = Math.round(((event.clientX - bounds.left) / bounds.width * canvas.width - plot.x) /
+      plot.width * (points.length - 1));
+    if (points[index]) change(index);
+  });
+  return canvas;
+}
+
+async function showOverview() {
+  const token = state.token;
+  const version = ++overviewVersion;
+  const view = $("overview-view");
+  const focused = view.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
+  if (!view.childElementCount) view.append(el("p", "card timeline-empty", "正在读取聊天活动…"));
+  const [overview, activity, catalog] = await Promise.allSettled([
+    Promise.all([request("/status"), request("/budget"), request("/adapters")]),
+    request("/activity?" + params(activityQuery)),
+    scopes(),
+  ]);
+  if (version !== overviewVersion || token !== state.token || state.view !== "overview") return;
+  const panel = el("section", "card operation-panel");
+  const title = el("div", "operation-heading");
+  const filters = el("div", "operation-filters");
+  title.append(el("h2", "", "聊天趋势"), filters);
+  const days = selectControl("时间范围", [["1", "最近 24 小时"], ["7", "最近 7 天"], ["30", "最近 30 天"]],
+    activityQuery.days, value => {
+      activityQuery = { ...activityQuery, days: Number(value), slot: undefined, until: undefined };
+      showOverview();
+    });
+  filters.append(days);
+  const stats = el("div", "stats");
+  if (overview.status === "fulfilled") {
+    const [{ data: status }, { data: budget }, { data: adapters }] = overview.value;
+    for (const [label, count] of [["待处理事件", status.unread_count],
+      ["待发送 / 等待确认", status.queued_actions + " / " + status.in_flight_actions],
+      ["今日模型调用", budget.used + " / " + budget.limit], ["在线适配器", adapters.items.length]]) {
+      const card = el("section", "card stat");
+      card.append(el("p", "", label), el("strong", "", count));
+      stats.append(card);
+    }
+    const names = adapters.items.map(item => item.label || item.id);
+    if (names.length) stats.lastElementChild.append(el("small", "", names.join(" · ")));
+  } else stats.append(el("p", "operation-status", "运行状态暂时无法读取。"));
+  panel.append(title);
+  if (activity.status === "rejected") {
+    panel.append(el("p", "timeline-empty", activity.reason.message));
+  } else {
+    const { data } = activity.value;
+    const { points, conversations, bucket_ms } = data;
+    const change = slot => {
+      activityQuery = { ...activityQuery, until: data.until, slot };
+      showOverview();
+    };
+    if (catalog.status === "fulfilled") filters.append(scopeControls(catalog.value, activityQuery, scope => {
+      activityQuery = { ...activityQuery, client_id: null, account: null, conversation: null, ...scope };
+      showOverview();
+    }, conversations));
+    const point = points[activityQuery.slot];
+    const totals = points.reduce((sum, p) => [sum[0] + p.received, sum[1] + p.sent], [0, 0]);
+    const legend = el("div", "chart-legend");
+    legend.append(el("span", "received", "收件 " + (point?.received ?? totals[0])),
+      el("span", "sent", "已确认发出 " + (point?.sent ?? totals[1])));
+    const timeOptions = points.length === 30 && bucket_ms > 21600000 ? { month: "numeric", day: "numeric" } :
+      { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" };
+    const interval = selectControl("查看时段", [["", "全部时段"], ...points.map((item, index) =>
+      [String(index), zonedTime(item.start_ms, timeOptions) + " · 收 " + item.received + " / 发 " + item.sent])],
+      activityQuery.slot, value => change(value === "" ? undefined : Number(value)));
+    legend.append(interval);
+    panel.append(legend, renderChart(points, activityQuery.slot, change));
+    const list = el("section", "card operation-panel");
+    list.append(el("h2", "", point ? "该时段的会话" : "活跃会话"));
+    for (const room of conversations) {
+      const row = button("", "activity-room", () => inspectActivity(room, point, bucket_ms, data));
+      const name = el("span");
+      name.append(el("strong", "", room.title), el("small", "", [room.platform, room.account].join(" · ")));
+      row.append(name, el("span", "room-counts", "收 " + room.received + " · 发 " + room.sent), icon("chevron"));
+      list.append(row);
+    }
+    if (!conversations.length) list.append(el("p", "timeline-empty", "这个范围内没有聊天消息。"));
+    view.replaceChildren(stats, panel, list);
+    if (focused) view.querySelector('[aria-label="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true });
+    return;
+  }
+  view.replaceChildren(stats, panel);
+}
+
+const logNames = {
+  "adapter.connected": "适配器已连接", "action.dispatched": "已向平台派发动作", "turn.finished": "回合结束",
+  "turn.failed": "回合处理失败", "model.configuration_failed": "模型配置无法使用", "config.effective": "配置已生效",
+  "config.rejected": "配置加载失败", "config.reloaded": "配置已重载", "admin.config.patch": "管理台保存了配置",
+  "media.requested": "已向平台请求媒体", "memory.maintenance_failed": "记忆整理失败",
+  "outbox.failed": "出站任务失败", "file.upload_completed": "文件上传完成",
+};
+
+async function showLogs() {
+  clearInterval(logTimer);
+  const version = ++logsVersion;
+  const token = state.token;
+  const root = $("logs-view");
+  const current = () => state.token === token && state.view === "logs" && logsVersion === version;
+  const panel = el("section", "card operation-panel");
+  const form = el("form", "operation-filters");
+  const input = (title, name, type = "search") => {
+    const field = el("input", "field-input");
+    field.type = type;
+    field.placeholder = title;
+    field.setAttribute("aria-label", title);
+    field.value = logQuery[name] || "";
+    field.maxLength = 128;
+    return field;
+  };
+  const level = selectControl("日志级别", [["", "所有级别"], ...["ERROR", "WARN", "INFO", "DEBUG", "TRACE"].map(v => [v, v])],
+    logQuery.level, () => {});
+  const module = input("模块", "module");
+  const keyword = input("事件关键词", "query");
+  const since = input("起始时间", "since", "datetime-local");
+  const until = input("结束时间", "until", "datetime-local");
+  const submit = el("button", "button primary", "筛选");
+  form.append(level, module, keyword, labeledControl("从", since), labeledControl("到", until), submit);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    logQuery = { ...logQuery, level: level.value, module: module.value.trim(), query: keyword.value.trim(), since: since.value, until: until.value };
+    showLogs();
+  });
+  const alert = el("p", "operation-status", "正在读取日志…");
+  alert.setAttribute("role", "status");
+  const list = el("div", "log-list");
+  let cursor, newest, busy = false;
+  const more = button("加载更早", "secondary small", () => load(true));
+  more.hidden = true;
+  const follow = el("input");
+  follow.type = "checkbox";
+  follow.addEventListener("change", () => {
+    clearInterval(logTimer);
+    if (follow.checked) logTimer = setInterval(async () => {
+      if (!current()) return clearInterval(logTimer);
+      try {
+        const { data } = await request("/logs?" + query());
+        if (current() && data.items.length && JSON.stringify(data.items[0]) !== newest) {
+          if (window.scrollY < 25 && !document.activeElement?.closest(".log-list")) {
+            load();
+          } else {
+            alert.replaceChildren(button("有新记录，查看最新", "secondary small", () => load()));
+          }
+        }
+      } catch (error) {
+        if (current()) alert.textContent = error.message;
+      }
+    }, 5000);
+  });
+  const followLabel = el("label", "check");
+  followLabel.append(follow, "跟随最新日志");
+  panel.append(form, followLabel, alert, list, more);
+  scopes().then(page => {
+    if (current()) form.prepend(scopeControls(page, logQuery, scope => {
+      logQuery = { ...logQuery, client_id: scope.client_id, account: scope.account, conversation: scope.conversation };
+      showLogs();
+    }));
+  }).catch(() => {});
+
+  root.replaceChildren(panel);
+  const query = (cursor) => params({ ...logQuery, cursor,
+    since: logQuery.since ? new Date(logQuery.since).toISOString() : undefined,
+    until: logQuery.until ? new Date(logQuery.until).toISOString() : undefined });
+  async function load(append = false) {
+    if (busy) return;
+    busy = more.disabled = true;
+    try {
+      const { data } = await request("/logs?" + query(append ? cursor : undefined));
+      if (!current()) return;
+      if (!append) {
+        list.replaceChildren();
+        newest = JSON.stringify(data.items[0]);
+      }
+      for (const item of data.items) {
+        const row = el("div", "log-row");
+        const tone = item.level === "ERROR" ? "danger" : item.level === "WARN" ? "warn" : "neutral";
+        row.append(el("time", "", zonedTime(Date.parse(item.time), { dateStyle: "short", timeStyle: "medium" })),
+          el("span", "badge " + tone, item.level), el("strong", "", logNames[item.event] || item.event),
+          el("small", "", item.context ? [item.context.platform, item.context.title || item.context.conversation].join(" · ") : item.module));
+        if (item.links.turn_id || item.links.event_seq || item.context?.event_seq) row.append(button("查看回合", "secondary small", () => {
+          state.jumpTurn = item.links.turn_id;
+          state.jumpEvent = item.links.event_seq || (!item.links.turn_id && item.context?.event_seq);
+          location.hash = "turns";
+        }));
+        list.append(row);
+      }
+      cursor = data.next_cursor;
+      more.hidden = !cursor;
+      alert.textContent = list.childElementCount ? "" : cursor ? "这批没有匹配日志，可继续向前查找。" : "没有匹配的日志。";
+    } catch (error) {
+      if (current()) alert.textContent = error.message;
+    } finally {
+      busy = more.disabled = false;
+    }
+  }
+  return load();
+}
+
+resetOperations();
+window.addEventListener("console-theme", () => {
+  if (state.view === "overview" && state.config) showOverview();
+});

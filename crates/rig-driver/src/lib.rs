@@ -271,3 +271,7 @@ mod tests {
         }
     }
 }
+
+pub async fn google_acp_models() -> Result<Vec<rig_core::serde_json::Value>, &'static str> {
+    google_acp::discover_models().await
+}

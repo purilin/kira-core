@@ -281,8 +281,8 @@ impl Config {
         match config.model.provider.as_str() {
             "openai" => {}
             "google_acp" => {
-                if !matches!(config.model.name.as_str(), "" | "auto" | "flash" | "pro") {
-                    return Err("model.name: google_acp expects auto, flash, or pro".into());
+                if !valid_google_model_id(&config.model.name) {
+                    return Err("model.name: invalid Google ACP model identifier".into());
                 }
             }
             _ => return Err("model.provider: expected openai or google_acp".into()),
@@ -376,4 +376,14 @@ mod tests {
             assert!(error.starts_with("model.input_modalities:"), "{error}");
         }
     }
+}
+
+/// Allows CLI model slugs while keeping configuration safe to pass as one argument.
+pub fn valid_google_model_id(name: &str) -> bool {
+    name.is_empty()
+        || (name.len() <= 128
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name.bytes().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/')
+            }))
 }

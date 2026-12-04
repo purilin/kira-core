@@ -7,11 +7,11 @@
 
 ## 浏览器管理台
 
-启用管理监听后，访问 http://127.0.0.1:4711/admin/。页面由 chatd 随二进制提供，无独立前端服务。页面打开时会提示输入管理令牌。令牌只保存在当前页面内存中，刷新后需要重新输入。
+启用管理监听后，访问 http://127.0.0.1:4711/admin/。页面由 chatd 随二进制提供，无独立前端服务。首次打开时输入管理令牌。勾选「在此浏览器保持登录」后，浏览器会按站点保存令牌并在重新打开时校验。断开连接会移除已保存的令牌。关闭此选项可只在当前页面使用令牌。
 
 配置页支持分组、搜索、筛选配置文件中明确设置的字段，以及逐项恢复默认值。修改先进入草稿，点击保存后才写入 TOML。应用状态区展示磁盘修订、生效修订、等待加载或等待重启。发生版本冲突时，可以加载磁盘内容并保留草稿，然后重新确认保存。配置项标明当前生效值、默认值和草稿状态。核心人格可以查看原文、直接编辑或恢复默认。供应商密钥沿用宿主环境变量。
 
-回合调试页按平台或会话筛选，可输入入站事件 ID 查看仍在等待的事件或跳到已经生成的回合。回合详情提供工具调用、动作回执状态和 token 用量，可展开或复制元数据 JSON。运行概览展示待处理事件、出站队列、模型额度与在线适配器。
+回合调试页按平台或会话筛选，可输入入站事件 ID 查看仍在等待的事件或跳到已经生成的回合。回合详情提供工具调用、动作回执状态和 token 用量，可展开或复制元数据 JSON。运行概览展示待处理事件、出站队列、模型额度与在线适配器。聊天曲线支持 24 小时、7 天和 30 天，按平台、账号和会话筛选。选择时段后可以跳转到对应的回合列表。运行日志支持按级别、模块、事件关键词、时间和关联会话筛选。
 
 记忆库按原始记录、近期上下文、长期记忆、人物与关系、主动联系和核心设定组织，支持按平台、会话、发言人和关键词筛选，并可追溯到源事件。用写令牌编辑情景摘要、主题、重要程度或事实内容，保存时核对修订。聊天原文和成功发送的回复保留为只读记录。记忆正文通过独立的管理接口读取，原有元数据接口提供排障所需的状态。
 
@@ -72,3 +72,9 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 - GET /admin/v1/memory/library 使用 kind（episode、fact 或 history）、platform（客户端 ID 或名称）、account、conversation、query、cursor 和 limit。返回有界正文、来源事件和编辑修订。history 含已确认的回复节选。
 - PATCH /admin/v1/memory/library/{id} 需要写令牌。fact 接受 kind、value 和 expected_revision；episode 接受 kind、topic、summary、importance 和 expected_revision。
 - GET /admin/v1/memory/relationships 支持平台、账号、会话和关键词筛选。POST 使用 episode_id、peer 和 relation 创建关联。PATCH /admin/v1/memory/relationships/{id} 使用 expected_revision 加 peer、relation 或 retire。修订过时或关系重复时返回 409。
+
+## 聊天趋势与日志
+
+- GET /admin/v1/activity 接受 days（1、7、30）、client_id、account、conversation、until 和 slot。返回各时间段的入站聊天消息数和已确认出站消息数、时间边界及活跃会话。时间戳为 Unix 毫秒。slot 从 0 编号，选中后活跃会话按该时段统计。
+- GET /admin/v1/logs 接受 level、module、query、since、until、client_id、account、conversation 和 cursor。时间使用 RFC 3339，next_cursor 供翻页。只返回结构化的事件名、级别、时间、模块和可关联的记录。会话过滤仅匹配带关联记录的日志。
+- GET /admin/v1/models/google-acp 使用 chatd 的服务账号读取 Antigravity 可用模型。接口不会发送聊天提示。

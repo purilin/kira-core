@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/admin/console.css">
   <script src="/admin/console.js" defer></script>
   <script src="/admin/memory.js" defer></script>
+  <script src="/admin/operations.js" defer></script>
 </head>
 <body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -35,12 +36,13 @@
 </svg>
 <div class="shell">
   <aside class="sidebar" aria-label="主导航">
-    <a class="brand" href="#settings">
+    <a class="brand" href="#overview">
       <span class="brand-mark"><svg class="icon"><use href="#i-spark"/></svg></span>
       <span><strong>Kira Core</strong><small>本地管理台</small></span>
     </a>
     <nav class="navigation">
       <a href="#overview" data-view="overview"><svg class="icon"><use href="#i-grid"/></svg>运行概览</a>
+      <a href="#logs" data-view="logs"><svg class="icon"><use href="#i-terminal"/></svg>运行日志</a>
       <a href="#turns" data-view="turns"><svg class="icon"><use href="#i-trace"/></svg>回合调试</a>
       <a href="#memories" data-view="memories"><svg class="icon"><use href="#i-stack"/></svg>记忆库</a>
       <a href="#relationships" data-view="relationships"><svg class="icon"><use href="#i-network"/></svg>关系图谱</a>
@@ -97,13 +99,13 @@
         </div>
       </section>
       <section id="overview-view" hidden></section>
+      <section id="logs-view" hidden></section>
       <section id="memories-view" hidden></section>
       <section id="relationships-view" hidden></section>
       <section id="turns-view" hidden>
         <div class="turn-toolbar">
           <form id="turn-filter" class="turn-form" role="search" aria-label="筛选回合">
-            <input id="filter-platform" class="field-input" type="search" maxlength="128" placeholder="平台名称" aria-label="平台名称">
-            <input id="filter-conversation" class="field-input" type="search" maxlength="128" placeholder="会话 ID" aria-label="会话 ID">
+            <span id="turn-scopes" class="scope-controls"></span>
             <button type="submit" class="button secondary"><svg class="icon"><use href="#i-search"/></svg>筛选</button>
           </form>
           <form id="event-jump" class="turn-form" aria-label="按事件查看">
@@ -129,9 +131,10 @@
       <button class="icon-button" type="button" id="close-connect" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <h2 id="connect-title">连接管理接口</h2>
-    <p>用读令牌查看，或用写令牌修改配置。</p>
+    <p>输入管理令牌以连接此实例。</p>
     <label for="token">管理令牌</label>
     <input type="password" id="token" autocomplete="off" required>
+    <label class="remember-login"><input type="checkbox" id="remember-token" checked> 在此浏览器保持登录</label>
     <p id="connect-error" class="dialog-error" role="alert" hidden></p>
     <div class="dialog-actions">
       <button id="disconnect" type="button" class="button secondary" hidden>断开连接</button>

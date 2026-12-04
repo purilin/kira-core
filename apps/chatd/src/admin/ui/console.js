@@ -28,7 +28,8 @@ function button(text, className, onClick) {
 }
 
 const views = {
-  overview: ["运行概览", "查看收件、出站队列和本日模型额度。"],
+  overview: ["运行概览", "查看聊天活动与平台连接。"],
+  logs: ["运行日志", "按时间和模块查看近期运行记录。"],
   turns: ["回合调试", "从入站事件追踪模型回合、工具调用与平台动作。"],
   memories: ["记忆库", "按平台和会话查看情景、事实和聊天记录。"],
   relationships: ["关系图谱", "浏览对话里积累的关系及其来源。"],
@@ -96,14 +97,13 @@ const options = {
   "logging.level": [["trace", "Trace"], ["debug", "Debug"], ["info", "Info"], ["warn", "Warn"], ["error", "Error"], ["off", "关闭"]],
 };
 
-const acpTiers = [["auto", "自动"], ["flash", "Flash"], ["pro", "Pro"], ["", "仅接收事件"]];
 const openAiOnly = new Set([
   "model.max_output_tokens", "model.temperature", "model.top_p",
   "model.presence_penalty", "model.frequency_penalty",
 ]);
 
 const state = {
-  token: "", view: "settings", group: "model", schema: new Map(),
+  token: "", view: "overview", group: "model", schema: new Map(),
   config: null, etag: "", baseEtag: "", stale: false,
   draft: new Map(), invalid: new Set(), saving: false, refreshing: false,
   turns: [], nextTurn: null, selectedTurn: null, detailVersion: 0, listVersion: 0,
@@ -172,12 +172,20 @@ function showView() {
     else link.removeAttribute("aria-current");
   }
   $("disconnected").hidden = Boolean(state.config);
-  for (const name of Object.keys(views)) $(name + "-view").hidden = state.view !== name || !state.config;
+  for (const name of Object.keys(views)) {
+    const section = $(name + "-view");
+    const hidden = state.view !== name || !state.config;
+    if (section.hidden && !hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      section.animate([{ opacity: .55, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }],
+        { duration: 150, easing: "ease-out" });
+    }
+    section.hidden = hidden;
+  }
 }
 
 function loadView() {
   const name = location.hash.slice(1);
-  const view = Object.hasOwn(views, name) ? name : "settings";
+  const view = Object.hasOwn(views, name) ? name : "overview";
   if (view !== state.view && ["memories", "relationships"].includes(state.view) && !leaveMemoryEditor()) {
     location.hash = state.view;
     return;
@@ -186,7 +194,9 @@ function loadView() {
   showView();
   if (!state.config) return;
   if (state.view === "overview") showOverview();
+  else if (state.view === "logs") showLogs();
   else if (state.view === "turns") {
+    showTurnScopes();
     const source = state.jumpEvent;
     const turn = state.jumpTurn;
     state.jumpEvent = null;
@@ -222,18 +232,7 @@ $("connect-form").addEventListener("submit", async (event) => {
   $("connect-submit").disabled = true;
   $("connect-error").hidden = true;
   try {
-    const [config, schema] = await Promise.all([
-      request("/config", { token }), request("/config/schema", { token }),
-    ]);
-    if (!$("connect-dialog").open) return;
-    resetMemoryConsole();
-    state.token = token;
-    state.schema = new Map(schema.data.items.map((item) => [item.path, item]));
-    applyConfig(config, true);
-    $("token").value = "";
-    $("connect-dialog").close();
-    setNotice("");
-    loadView();
+    await connect(token, $("remember-token").checked, () => $("connect-dialog").open);
   } catch (error) {
     $("connect-error").textContent = error.message;
     $("connect-error").hidden = false;
@@ -241,6 +240,34 @@ $("connect-form").addEventListener("submit", async (event) => {
     $("connect-submit").disabled = false;
   }
 });
+
+const tokenKey = "kira-admin-token";
+function rememberToken(value) {
+  try {
+    if (value) localStorage.setItem(tokenKey, value);
+    else localStorage.removeItem(tokenKey);
+  } catch {}
+}
+function storedToken() {
+  try { return localStorage.getItem(tokenKey); } catch { return null; }
+}
+
+async function connect(token, remember, current = () => !state.config) {
+    const [config, schema] = await Promise.all([
+      request("/config", { token }), request("/config/schema", { token }),
+    ]);
+    if (!current()) return;
+    resetMemoryConsole();
+    resetOperations();
+    rememberToken(remember ? token : "");
+    state.token = token;
+    state.schema = new Map(schema.data.items.map((item) => [item.path, item]));
+    applyConfig(config, true);
+    $("token").value = "";
+    $("connect-dialog").close();
+    setNotice("");
+    loadView();
+}
 
 function applyConfig(response, reset = false) {
   state.config = response.data;
@@ -256,10 +283,13 @@ function applyConfig(response, reset = false) {
 
 $("disconnect").addEventListener("click", () => {
   if (state.saving || mustDiscard()) return;
+  rememberToken("");
   state.token = "";
+  resetOperations();
   state.config = null;
   state.schema.clear();
   state.turns = [];
+  state.turnFilters = {};
   state.nextTurn = null;
   state.draft.clear();
   state.invalid.clear();
@@ -268,7 +298,7 @@ $("disconnect").addEventListener("click", () => {
   state.listVersion++;
   resetMemoryConsole();
   // Remove data from the DOM when the credential is discarded.
-  for (const id of ["settings-content", "settings-status", "overview-view", "turn-list", "turn-detail"]) $(id).replaceChildren();
+  for (const id of ["settings-content", "settings-status", "overview-view", "logs-view", "turn-scopes", "turn-list", "turn-detail"]) $(id).replaceChildren();
   $("connect-dialog").close();
   setNotice("");
   updateConnection();
@@ -317,7 +347,7 @@ function getDescription(path) {
     if (path === "model.provider") {
       return ["模型供应商", "在 chatd 所在机器安装 agy，通过 GEMINI_API_KEY 或 agy acp --login 完成认证。Google 账号登录需要为 chatd 设置 KIRA_GOOGLE_ACP_HOME。"];
     }
-    if (path === "model.name") return ["Gemini 模型档位", "自动沿用 Antigravity 的模型配置。"];
+    if (path === "model.name") return ["Antigravity 模型", "选择自动、服务账号可用的模型，或直接输入模型标识。"];
     if (path === "model.input_modalities") return ["输入类型", "使用图片需要 Antigravity 在 ACP 握手时声明支持图片。"];
   }
   return descriptions[path] || [path, ""];
@@ -372,7 +402,8 @@ function updateSaveBar() {
 function renderField(path) {
   const schema = state.schema.get(path);
   const [title, detail, min, max] = getDescription(path);
-  const choices = path === "model.name" && usesGoogleAcp() ? acpTiers : options[path];
+  const googleName = path === "model.name" && usesGoogleAcp();
+  const choices = options[path];
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
   const field = el("div", "field" + (schema.multiline ? " wide" : ""));
   field.dataset.path = path;
@@ -381,7 +412,7 @@ function renderField(path) {
   label.htmlFor = path;
   const note = el("p", "", detail);
   note.id = path + "-hint";
-  info.append(label, note, el("code", "field-key", path));
+  info.append(label, note);
   if (schema.redacted) {
     info.append(el("p", "", "使用写令牌连接后可查看和编辑人格原文。"));
     field.append(info);
@@ -396,7 +427,9 @@ function renderField(path) {
   const pending = state.config.configured && !valuesEqual(state.config.effective?.[path], state.config.configured[path]);
   if (!schema.multiline) {
     info.append(el("p", pending ? "effective-value" : "", "当前生效 · " + display(effective)));
-    info.append(el("p", "", "默认值 · " + display(defaultValue(path))));
+    const technical = el("details", "setting-details");
+    technical.append(el("summary", "", "配置详情"), el("code", "", path), el("p", "", "默认值 · " + display(defaultValue(path))));
+    info.append(technical);
   } else if (pending) {
     const applied = el("details", "applied-persona");
     applied.append(el("summary", "", "查看当前生效的人格原文"), el("pre", "memory-text", effective));
@@ -443,6 +476,7 @@ function renderField(path) {
     input.placeholder = path === "model.name" ? "例如 deepseek-chat" : "使用默认值";
     control.append(input);
   }
+  if (googleName) bindGooglePicker(control, input, readOnly);
   input.id = path;
   input.disabled = readOnly;
   input.setAttribute("aria-describedby", note.id + " " + error.id);
@@ -480,7 +514,8 @@ function renderField(path) {
       if (!Number.isFinite(value) && value !== null) invalid = true;
     } else {
       value = path === "timezone" && !input.value.trim() ? null : input.value;
-      invalid = path === "persona.system_prompt" && !input.value.trim();
+      invalid = path === "persona.system_prompt" && !input.value.trim()
+        || googleName && value !== "" && !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(value);
     }
     if (path === "model.provider") {
       changeProvider(value);
@@ -649,49 +684,13 @@ $("save").addEventListener("click", async () => {
   }
 });
 
-async function showOverview() {
-  const token = state.token;
-  $("overview-view").replaceChildren(el("div", "card timeline-empty", "正在获取运行状态…"));
-  try {
-    const [{ data: status }, { data: budget }, { data: adapters }] = await Promise.all([
-      request("/status"), request("/budget"), request("/adapters"),
-    ]);
-    if (state.view !== "overview" || state.token !== token || !state.config) return;
-    const stats = el("div", "stats");
-    for (const [title, value] of [
-      ["待处理事件", status.unread_count],
-      ["待发 / 在途动作", status.queued_actions + " / " + status.in_flight_actions],
-      ["今日模型调用", budget.used + " / " + budget.limit],
-    ]) {
-      const card = el("section", "card stat");
-      card.append(el("p", "", title), el("strong", "", value ?? "—"));
-      stats.append(card);
-    }
-    const listing = el("section", "card");
-    const header = el("div", "panel-heading");
-    header.append(el("h2", "", "已连接适配器"));
-    listing.append(header);
-    for (const adapter of adapters.items) {
-      const row = el("div", "adapter-row");
-      row.append(el("strong", "", adapter.label || adapter.id),
-        el("small", "", adapter.account_count + " 个账号"),
-        el("small", "", (adapter.capabilities || []).join(" · ")));
-      listing.append(row);
-    }
-    if (!adapters.items.length) listing.append(el("p", "timeline-empty", "当前没有在线适配器。"));
-    $("overview-view").replaceChildren(stats, listing);
-  } catch (error) {
-    if (state.view === "overview") setNotice(error.message, "danger");
-  }
-}
-
 function renderTurnList() {
   const list = state.turns.map((turn) => {
     const entry = button("", "turn-button", () => inspectTurn(turn.id));
     entry.className = "turn-button";
     entry.setAttribute("aria-pressed", String(turn.id === state.selectedTurn));
-    entry.append(el("strong", "mono", "#" + turn.id), statusBadge(turn.outcome),
-      el("small", "", [turn.platform, turn.conversation].filter(Boolean).join(" · ")),
+    entry.append(el("strong", "", turn.title || turn.conversation || "会话"), statusBadge(turn.outcome),
+      el("small", "", [turn.platform, turn.account].filter(Boolean).join(" · ")),
       el("small", "", formatTime(turn.trigger_received_ms)));
     return entry;
   });
@@ -709,7 +708,7 @@ async function loadTurns(append = false) {
     $("turn-detail").replaceChildren(el("div", "timeline-empty", "选择一个回合查看详情。"));
   }
   try {
-    const query = new URLSearchParams({ limit: 20, ...state.turnFilters });
+    const query = params({ limit: 20, ...state.turnFilters });
     if (append) query.set("cursor", state.nextTurn);
     const { data } = await request("/turns?" + query);
     if (version !== state.listVersion || state.view !== "turns" || state.token !== token || !state.config) return;
@@ -729,7 +728,6 @@ async function loadTurns(append = false) {
 
 $("turn-filter").addEventListener("submit", (event) => {
   event.preventDefault();
-  state.turnFilters = { platform: $("filter-platform").value.trim(), conversation: $("filter-conversation").value.trim() };
   state.selectedTurn = null;
   state.detailVersion++;
   loadTurns();
@@ -776,13 +774,23 @@ async function inspectTurn(id) {
     if (state.view !== "turns" || version !== state.detailVersion || !state.config) return;
     const detail = $("turn-detail");
     const header = el("div", "panel-heading");
-    header.append(el("h2", "", "回合 #" + id), statusBadge(data.outcome));
+    header.append(el("h2", "", data.title || data.conversation || "回合详情"), statusBadge(data.outcome));
     const events = el("div", "timeline-row");
-    events.append(el("strong", "", "入站事件"), el("small", "mono", data.event_seqs.map((seq) => "#" + seq).join(" · ") || "—"),
+    events.append(el("strong", "", "回合 #" + id + " · 入站事件"), el("small", "mono", data.event_seqs.map((seq) => "#" + seq).join(" · ") || "—"),
       el("small", "", "输入 " + (data.input_tokens ?? "—") + " / 输出 " + (data.output_tokens ?? "—") + " tokens"));
     const scope = el("div", "timeline-row");
     scope.append(el("strong", "", "会话"), el("small", "", [data.platform, data.account, data.conversation].filter(Boolean).join(" / ") || "—"));
-    detail.replaceChildren(header, scope, events);
+    const sends = actions.filter(action => action.tool === "message.send");
+    const sent = sends.filter(action => action.status === "succeeded").length;
+    const summary = el("p", "turn-summary", [
+      data.event_seqs.length > 1 ? "合批处理 " + data.event_seqs.length + " 条事件" : "",
+      sends.length ? "平台确认发出 " + sent + " / " + sends.length + " 条" : "这轮没有生成回复动作",
+      sends.some(action => action.status === "in_flight") ? "仍在等待平台确认" : "",
+      sends.some(action => action.status === "superseded") ? "待发回复已被后续消息替代" : "",
+    ].filter(Boolean).join(" · "));
+    detail.replaceChildren(header, scope, summary);
+    const technical = el("details", "technical-details");
+    technical.append(el("summary", "", "技术详情"), events);
     const rows = new Map(actions.map((action) => [action.step + "/" + action.ordinal, action]));
     for (const tool of data.tools) {
       const action = rows.get(tool.step + "/" + tool.ordinal);
@@ -790,13 +798,13 @@ async function inspectTurn(id) {
       row.append(el("code", "", tool.name), statusBadge(action?.status || tool.status),
         el("small", "", "步骤 " + (tool.step + 1) + (action ? " · 动作 #" + action.id : "")));
       if (action?.completed_ms) row.append(el("small", "", formatTime(action.completed_ms)));
-      detail.append(row);
+      technical.append(row);
       rows.delete(tool.step + "/" + tool.ordinal);
     }
     for (const action of rows.values()) {
       const row = el("div", "timeline-row");
       row.append(el("code", "", action.tool), statusBadge(action.status), el("small", "mono", "#" + action.id));
-      detail.append(row);
+      technical.append(row);
     }
     const raw = JSON.stringify({ ...data, actions }, null, 2);
     const copyRow = el("div", "timeline-row");
@@ -818,7 +826,8 @@ async function inspectTurn(id) {
     const pre = el("pre", "metadata", raw);
     pre.hidden = true;
     copyRow.append(rawToggle, copy);
-    detail.append(copyRow, pre);
+    technical.append(copyRow, pre);
+    detail.append(technical);
   } catch (error) {
     if (state.view === "turns" && version === state.detailVersion) $("turn-detail").replaceChildren(el("div", "timeline-empty", error.message));
   }
@@ -838,6 +847,7 @@ $("refresh").addEventListener("click", async () => {
       renderSettings();
     } else if (state.view === "overview") await showOverview();
     else if (state.view === "turns") await loadTurns();
+    else if (state.view === "logs") await showLogs();
     else if (leaveMemoryEditor()) await loadMemoryConsole(state.view, true);
   } catch (error) {
     setNotice(error.message, "danger");
@@ -874,6 +884,17 @@ document.addEventListener("keydown", (event) => {
     $("settings-search").focus();
   }
 });
-updateConnection();
-loadView();
-openConnect();
+document.addEventListener("DOMContentLoaded", async () => {
+  updateConnection();
+  loadView();
+  const saved = storedToken();
+  if (saved) {
+    try {
+      await connect(saved, true);
+      return;
+    } catch (error) {
+      if (error.code === "unauthorized") rememberToken("");
+    }
+  }
+  openConnect();
+});

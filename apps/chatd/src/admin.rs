@@ -1,6 +1,7 @@
 mod configuration;
 mod events;
 mod memory_library;
+mod observability;
 mod ui;
 
 use crate::platforms::PlatformSessions;
@@ -67,12 +68,16 @@ pub(crate) struct AdminState {
     active: watch::Receiver<(Config, String)>,
     patch_lock: Arc<tokio::sync::Mutex<()>>,
     streams: Arc<tokio::sync::Semaphore>,
+    log_path: PathBuf,
+    logs_read: Arc<tokio::sync::Semaphore>,
+    model_probe: Arc<tokio::sync::Semaphore>,
 }
 
 pub(crate) fn router(
     inbox: Inbox,
     platforms: PlatformSessions,
     config_path: PathBuf,
+    log_path: PathBuf,
     active: watch::Receiver<(Config, String)>,
 ) -> Result<Router, &'static str> {
     let credentials = Credentials::load()?;
@@ -80,12 +85,18 @@ pub(crate) fn router(
         inbox,
         platforms,
         config_path,
+        log_path,
+        logs_read: Arc::new(tokio::sync::Semaphore::new(2)),
+        model_probe: Arc::new(tokio::sync::Semaphore::new(1)),
         active,
         patch_lock: Default::default(),
         streams: Arc::new(tokio::sync::Semaphore::new(16)),
     };
     Ok(Router::new()
         .route("/admin/v1/status", get(status))
+        .route("/admin/v1/activity", get(observability::activity))
+        .route("/admin/v1/logs", get(observability::logs))
+        .route("/admin/v1/models/google-acp", get(observability::models))
         .route("/admin/v1/adapters", get(adapters))
         .route("/admin/v1/budget", get(budget))
         .route("/admin/v1/turns", get(turns))
@@ -274,6 +285,11 @@ struct TurnPage {
     limit: Option<u32>,
     platform: Option<String>,
     conversation: Option<String>,
+    client_id: Option<String>,
+    account: Option<String>,
+    room: Option<String>,
+    since: Option<i64>,
+    until: Option<i64>,
 }
 
 async fn turns(State(state): State<AdminState>, Query(query): Query<TurnPage>) -> ApiResponse {
@@ -287,8 +303,14 @@ async fn turns(State(state): State<AdminState>, Query(query): Query<TurnPage>) -
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let scope = [
+        query.client_id.as_deref(),
+        query.account.as_deref(),
+        query.room.as_deref(),
+    ];
     if [platform, conversation]
         .into_iter()
+        .chain(scope)
         .flatten()
         .any(|value| value.len() > 256)
     {
@@ -306,6 +328,8 @@ async fn turns(State(state): State<AdminState>, Query(query): Query<TurnPage>) -
                 .limit(),
                 platform,
                 conversation,
+                scope,
+                [query.since, query.until],
             )
             .await
             .map_err(ApiError::internal)?,

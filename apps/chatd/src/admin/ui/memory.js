@@ -307,7 +307,13 @@ function renderLibrary(root) {
   header.append(el("h2", "", memoryKinds[page.kind]), more);
   const rows = el("div", "library-rows");
   list.append(header, rows);
+  rows.tabIndex = -1;
   const details = el("section", "card library-detail");
+  details.addEventListener("click", (event) => {
+    if (!event.target.closest(".memory-back")) return;
+    rows.focus({ preventScroll: true });
+    list.scrollIntoView({ block: "start" });
+  });
   layout.append(list, details);
 
 
@@ -318,10 +324,15 @@ function renderLibrary(root) {
       ? [page.pinned, ...page.items] : page.items;
     for (const item of items) {
       const row = button("", "library-row", () => {
-        if (page.selected === item.id || !leaveMemoryEditor()) return;
-        page.selected = item.id;
-        renderList();
-        renderMemoryDetail(details, item);
+        if (page.selected !== item.id) {
+          if (!leaveMemoryEditor()) return;
+          page.selected = item.id;
+          const offset = rows.scrollTop;
+          renderList();
+          rows.scrollTop = offset;
+          renderMemoryDetail(details, item);
+        }
+        if (matchMedia("(max-width: 920px)").matches) details.scrollIntoView({ block: "start" });
       });
       row.className = "library-row";
       row.setAttribute("aria-pressed", String(page.selected === item.id));
@@ -351,6 +362,9 @@ function renderMemoryDetail(detail, item) {
   const content = el("div", "editor-body");
   content.append(el("p", "editor-scope", [memoryKinds[item.kind], scopeLabel(item) || "无会话范围", item.actor].filter(Boolean).join(" · ")));
   if (item.time_ms) content.append(el("p", "editor-time", formatTime(item.time_ms)));
+  const back = el("button", "button secondary small memory-back", "返回列表");
+  back.type = "button";
+  heading.append(back);
   renderMemoryMetadata(content, item);
   if (item.kind === "recent") renderRecentUses(content, item, detail);
   const sources = el("div", "source-links");
@@ -447,15 +461,18 @@ function renderMemoryMetadata(content, item) {
       : typeof value === "boolean" || ["shareable", "invited"].includes(key) ? (value ? "是" : "否") : String(value);
     metadata.append(el("dt", "", metadataLabels[key]), el("dd", "", display));
   }
-  if (metadata.childElementCount) content.append(metadata);
+  const details = el("details", "setting-details");
+  details.append(el("summary", "", "记录详情"));
+  if (metadata.childElementCount) details.append(metadata);
   const parts = item.metadata?.parts || [];
   if (parts.length) {
     const attachments = el("ul", "memory-parts");
     for (const part of parts) {
       attachments.append(el("li", "", [partLabels[part.type] || part.type, part.name, part.label, part.mime, part.summary, part.id].filter(Boolean).join(" · ")));
     }
-    content.append(attachments);
+    details.append(attachments);
   }
+  if (details.childElementCount > 1) content.append(details);
 }
 
 function renderRecentUses(content, item, detail) {

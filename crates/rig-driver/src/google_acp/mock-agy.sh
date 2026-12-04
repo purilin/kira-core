@@ -1,9 +1,15 @@
 #!/bin/sh
 # Test fixture for the ACP JSON-RPC handshake; exits on an unexpected frame.
 set -eu
-[ "$*" = 'acp --agent kira-chat --sandbox --disable-telemetry' ]
+case "$*" in
+    'acp --agent kira-chat --sandbox --disable-telemetry')
+        model=flash ;;
+    'acp --agent kira-chat --sandbox --disable-telemetry --model gemini-fixture-low')
+        model=inherit ;;
+    *) exit 1 ;;
+esac
 [ "$HOME" = "$PWD" ]
-grep -q '^model: flash$' .agents/agents/kira-chat.md
+grep -q "^model: $model\$" .agents/agents/kira-chat.md
 grep -q '^tools: \[\]$' .agents/agents/kira-chat.md
 grep -q 'Kira test persona' .agents/agents/kira-chat.md
 
@@ -21,9 +27,17 @@ expect '"id":1' '"method":"initialize"'
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}}'
 
 expect '"id":2' '"method":"session/new"' '"mcpServers":[]'
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test-session"}}'
+if [ "$model" = inherit ]; then
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test-session","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"auto"}]}}'
+    expect '"id":3' '"method":"session/set_config_option"' '"value":"gemini-fixture-low"'
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"gemini-fixture-low"}]}}'
+    prompt_id=4
+else
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test-session"}}'
+    prompt_id=3
+fi
 
-expect '"id":3' '"method":"session/prompt"' 'available_kira_tools' 'AQID' 'image/webp' 'previous_kira_tool_result' 'succeeded'
+expect "\"id\":$prompt_id" '"method":"session/prompt"' 'available_kira_tools' 'AQID' 'image/webp' 'previous_kira_tool_result' 'succeeded'
 printf '%s\n' '{"jsonrpc":"2.0","id":"permission","method":"session/request_permission","params":{"sessionId":"test-session"}}'
 expect '"id":"permission"' '"outcome":"cancelled"'
 
@@ -31,4 +45,4 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test-session","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"ignore private reasoning"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"text\":\"\",\"calls\":[{\"name\":\"message_send\",\"arguments\":{\"text\":\"one\"}},"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"name\":\"message_send\",\"arguments\":{\"text\":\"two\"}}]}"}}}}'
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":25,"outputTokens":9}}}'
+printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":25,"outputTokens":9}}}\n' "$prompt_id"

@@ -11,6 +11,7 @@ type TurnSummaryRow = (
     String,
     String,
     String,
+    Option<String>,
 );
 type TurnDetailRow = (
     String,
@@ -20,6 +21,7 @@ type TurnDetailRow = (
     String,
     String,
     String,
+    Option<String>,
 );
 type ActionRow = (i64, i64, i64, String, Option<i64>, Option<String>);
 
@@ -64,7 +66,8 @@ impl Inbox {
     }
 
     pub async fn admin_turns(&self, before: Option<i64>, limit: u32) -> Result<Value, sqlx::Error> {
-        self.admin_find_turns(before, limit, None, None).await
+        self.admin_find_turns(before, limit, None, None, [None; 3], [None; 2])
+            .await
     }
 
     pub async fn admin_find_turns(
@@ -73,22 +76,29 @@ impl Inbox {
         limit: u32,
         platform: Option<&str>,
         conversation: Option<&str>,
+        scope: [Option<&str>; 3],
+        time: [Option<i64>; 2],
     ) -> Result<Value, sqlx::Error> {
         let limit = limit.clamp(1, 100) as usize;
         let rows: Vec<TurnSummaryRow> = sqlx::query_as(
             "SELECT t.event_seq,e.received_ms,t.outcome,t.input_tokens,t.output_tokens,
-                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),'')
+                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),''),
+                    e.payload ->> '$.conversation_title'
              FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
              WHERE (?1 IS NULL OR t.event_seq < ?1)
                AND (?3 IS NULL OR instr(lower(coalesce(c.label,e.client_id)),lower(?3))>0
                     OR e.client_id=?3)
                AND (?4 IS NULL OR instr(lower(json_extract(e.payload,'$.conversation')),lower(?4))>0)
+               AND (?5 IS NULL OR e.client_id=?5) AND (?6 IS NULL OR e.account=?6)
+               AND (?7 IS NULL OR e.payload ->> '$.conversation'=?7)
+               AND (?8 IS NULL OR e.received_ms>=?8) AND (?9 IS NULL OR e.received_ms<?9)
              ORDER BY t.event_seq DESC LIMIT ?2",
         )
         .bind(before)
         .bind((limit + 1) as i64)
         .bind(platform)
         .bind(conversation)
+        .bind(scope[0]).bind(scope[1]).bind(scope[2]).bind(time[0]).bind(time[1])
         .fetch_all(&self.0)
         .await?;
         let more = rows.len() > limit;
@@ -97,10 +107,20 @@ impl Inbox {
             .into_iter()
             .take(limit)
             .map(
-                |(id, received_ms, outcome, input, output, platform, account, conversation)| {
+                |(
+                    id,
+                    received_ms,
+                    outcome,
+                    input,
+                    output,
+                    platform,
+                    account,
+                    conversation,
+                    title,
+                )| {
                     json!({"id": id, "trigger_received_ms": received_ms, "outcome": outcome,
                 "input_tokens": input, "output_tokens": output, "platform":platform,
-                "account":account,"conversation":conversation})
+                "account":account,"conversation":conversation,"title":title})
                 },
             )
             .collect();
@@ -110,14 +130,15 @@ impl Inbox {
     pub async fn admin_turn(&self, event_seq: i64) -> Result<Option<Value>, sqlx::Error> {
         let row: Option<TurnDetailRow> = sqlx::query_as(
             "SELECT t.outcome,t.input_tokens,t.output_tokens,e.received_ms,
-                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),'')
+                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),''), e.payload ->> '$.conversation_title'
              FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
              WHERE t.event_seq=?",
         )
         .bind(event_seq)
         .fetch_optional(&self.0)
         .await?;
-        let Some((outcome, input, output, received_ms, platform, account, conversation)) = row
+        let Some((outcome, input, output, received_ms, platform, account, conversation, title)) =
+            row
         else {
             return Ok(None);
         };
@@ -142,7 +163,7 @@ impl Inbox {
         Ok(Some(json!({
             "id": event_seq, "trigger_received_ms": received_ms, "outcome": outcome,
             "input_tokens": input, "output_tokens": output, "event_seqs": events,
-            "platform":platform,"account":account,"conversation":conversation,
+            "platform":platform,"account":account,"conversation":conversation,"title":title,
             "action_ids": actions, "tools": tools,
         })))
     }
@@ -202,5 +223,91 @@ impl Inbox {
             .execute(&self.0)
             .await?;
         Ok(())
+    }
+}
+
+impl Inbox {
+    pub async fn admin_activity(
+        &self,
+        since: i64,
+        until: i64,
+        bucket: i64,
+        scope: [Option<&str>; 3],
+        selected: Option<i64>,
+    ) -> Result<Value, sqlx::Error> {
+        let rows: Vec<(i64, String, String, String, String, i64, i64)> = sqlx::query_as(
+            "WITH activity AS (
+                SELECT (e.received_ms - ?1) / ?3 AS slot, e.client_id, e.account,
+                    e.payload ->> '$.conversation' AS room,
+                    e.payload ->> '$.conversation_title' AS title, 1 AS incoming
+                FROM events e WHERE e.received_ms >= ?1 AND e.received_ms < ?2
+                    AND e.payload ->> '$.kind' = 'message'
+                UNION ALL
+                SELECT (a.completed_ms - ?1) / ?3, coalesce(a.payload ->> '$.client_id', e.client_id),
+                    coalesce(a.payload ->> '$.account',e.account),
+                    coalesce(a.payload ->> '$.conversation', e.payload ->> '$.conversation'),
+                    e.payload ->> '$.conversation_title', 0
+                FROM actions a JOIN events e ON e.seq = a.event_seq
+                WHERE a.completed_ms >= ?1 AND a.completed_ms < ?2
+                    AND a.status = 'succeeded' AND a.payload ->> '$.tool' IS NULL
+            ), scoped AS (
+                SELECT * FROM activity WHERE room IS NOT NULL
+                    AND (?4 IS NULL OR client_id = ?4)
+                    AND (?5 IS NULL OR account = ?5)
+                    AND (?6 IS NULL OR room = ?6)
+            ), rooms AS (
+                SELECT -1 AS slot, s.client_id, s.account, s.room,
+                    coalesce(max(nullif(s.title,'')), s.room) AS title,
+                    sum(incoming) AS received, sum(1-incoming) AS sent
+                FROM scoped s WHERE ?7 IS NULL OR s.slot = ?7
+                GROUP BY s.client_id, s.account, s.room
+                ORDER BY count(*) DESC, s.client_id, s.account, s.room LIMIT 30
+            )
+            SELECT slot, '', '', '', '', sum(incoming), sum(1-incoming) FROM scoped GROUP BY slot
+            UNION ALL
+            SELECT -1, rooms.client_id, account, room,
+                coalesce(clients.label, rooms.client_id) || char(31) || title, received, sent
+            FROM rooms LEFT JOIN clients ON clients.id = rooms.client_id"
+        ).bind(since).bind(until).bind(bucket).bind(scope[0]).bind(scope[1]).bind(scope[2]).bind(selected)
+            .fetch_all(&self.0).await?;
+        let mut points: Vec<_> = (0..(until - since) / bucket)
+            .map(|i| {
+                json!({
+                    "start_ms":since + i*bucket, "received":0, "sent":0
+                })
+            })
+            .collect();
+        let mut conversations = Vec::new();
+        for (slot, client, account, room, display, received, sent) in rows {
+            if slot == -1 {
+                let (platform, title) = display.split_once('\u{1f}').unwrap_or((&client, &room));
+                conversations.push(
+                    json!({"client_id":client,"platform":platform,"account":account,
+                    "conversation":room,"title":title,"received":received,"sent":sent}),
+                );
+            } else if let Some(point) = points.get_mut(slot as usize) {
+                point["received"] = json!(received);
+                point["sent"] = json!(sent);
+            }
+        }
+        Ok(
+            json!({"points":points,"conversations":conversations,"bucket_ms":bucket,"since":since,"until":until}),
+        )
+    }
+}
+
+impl Inbox {
+    pub async fn admin_log_contexts(
+        &self,
+        links: &Value,
+    ) -> Result<Vec<(i64, i64, String, String, String, String, Option<String>)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT CAST(l.key AS INTEGER), e.seq, e.client_id, coalesce(c.label,e.client_id),
+                    e.account, e.payload ->> '$.conversation', e.payload ->> '$.conversation_title'
+             FROM json_each(?1) l
+             LEFT JOIN actions a ON a.action_id=l.value ->> '$.action_id'
+             JOIN events e ON e.seq=coalesce(l.value ->> '$.turn_id',l.value ->> '$.event_seq',a.event_seq)
+             LEFT JOIN clients c ON c.id=e.client_id WHERE json_type(e.payload,'$.conversation')='text'"
+        ).bind(links.to_string()).fetch_all(&self.0).await
     }
 }
