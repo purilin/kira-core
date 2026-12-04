@@ -517,7 +517,13 @@ where
                     Some(crate::event::ConversationKind::Direct)
                 )
         });
-    let mut memory_dependencies = MemoryDependencies::default();
+    let mut memory_dependencies = MemoryDependencies {
+        admin_revision: inbox
+            .admin_memory_revision()
+            .await
+            .map_err(|error| error.to_string())?,
+        ..Default::default()
+    };
     let now = jiff::Timestamp::now().as_millisecond();
     recent.extend(
         inbox

@@ -95,6 +95,10 @@ impl Inbox {
           .bind(filters.limit.unwrap_or(6).clamp(1,8)).fetch_all(&mut *tx).await?;
         let mut entries = Vec::new();
         let mut remaining = 12 * 1024;
+        let revision: i64 =
+            sqlx::query_scalar("SELECT coalesce(max(id),0) FROM memory_admin_edits")
+                .fetch_one(&mut *tx)
+                .await?;
         for (kind, id, platform, account, room, actor, actor_name, text, at) in rows {
             let excerpt = &text[..text.floor_char_boundary(text.len().min(640))];
             let entry = json!({"kind":kind, "source_id":id, "platform":platform,
@@ -112,6 +116,9 @@ impl Inbox {
                 .execute(&mut *tx)
                 .await?;
             entries.push(entry);
+        }
+        if !entries.is_empty() {
+            Self::record_admin_memory_snapshot(&mut tx, turn, revision).await?;
         }
         tx.commit().await?;
         Ok(json!({"entries":entries}))

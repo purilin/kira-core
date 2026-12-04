@@ -1,3 +1,8 @@
+mod admin_library;
+pub use admin_library::{
+    AdminLibraryKind, AdminMemoryChange, AdminMemoryError, AdminMemoryFilter,
+    AdminRelationshipChange, AdminRelationshipCreate,
+};
 mod dynamic;
 pub use dynamic::{DialogueGuidance, GuidanceError, GuidanceUpdate};
 mod episodes;
@@ -75,6 +80,7 @@ pub struct MemorySummary {
 
 #[derive(Default)]
 pub(crate) struct MemoryDependencies {
+    pub(crate) admin_revision: i64,
     pub(crate) guidance: Option<i64>,
     pub(crate) observations: Vec<i64>,
     pub(crate) facts: Vec<i64>,
@@ -705,6 +711,9 @@ impl Inbox {
                 .execute(&mut *conn)
                 .await?;
         }
+        if !dependencies.facts.is_empty() || !dependencies.episodes.is_empty() {
+            Self::record_admin_memory_snapshot(conn, turn_id, dependencies.admin_revision).await?;
+        }
         for id in &dependencies.facts {
             sqlx::query("INSERT OR IGNORE INTO turn_memory_facts(turn_id,fact_id) VALUES(?1,?2)")
                 .bind(turn_id)
@@ -730,7 +739,7 @@ impl Inbox {
         conn: &mut SqliteConnection,
         turn_id: i64,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_episodes WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_guidance WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_observations WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_global_memory WHERE turn_id=?1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_episodes WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_guidance WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_observations WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_global_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_admin_memory WHERE turn_id=?1)")
             .bind(turn_id)
             .fetch_one(conn)
             .await
@@ -841,6 +850,7 @@ mod tests {
             &mut txn,
             target,
             &MemoryDependencies {
+                admin_revision: 0,
                 guidance: None,
                 observations: Vec::new(),
                 facts: vec![cross[0].fact_id],

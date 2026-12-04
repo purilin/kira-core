@@ -33,7 +33,13 @@ pub async fn run_contact(
         .map_err(|error| error.to_string())?;
     let entries = history["entries"].as_array().cloned().unwrap_or_default();
     let now = jiff::Timestamp::now().as_millisecond();
-    let mut dependencies = MemoryDependencies::default();
+    let mut dependencies = MemoryDependencies {
+        admin_revision: inbox
+            .admin_memory_revision()
+            .await
+            .map_err(|error| error.to_string())?,
+        ..Default::default()
+    };
     let mut memory = inbox
         .recent_observations(&scope, trigger.seq, now, &mut dependencies)
         .await

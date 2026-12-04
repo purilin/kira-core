@@ -6,6 +6,19 @@
 传递，写令牌可查询与修改，读令牌只可查询。专用监听与适配器端口分别认证。
 浏览器写请求采用同源策略，响应禁止缓存。
 
+## 浏览器管理台
+
+启用管理监听后，访问 http://127.0.0.1:4711/admin/。页面由 chatd 随二进制提供，无独立前端服务。用读令牌查看运行和配置，用写令牌提交更改。令牌保存在当前页面内存中，刷新页面后需重新连接。
+
+配置页支持分组、搜索、筛选配置文件中明确设置的字段，以及逐项恢复默认值。修改先进入草稿，点击保存后才写入 TOML。应用状态区展示磁盘修订、生效修订、等待加载或等待重启。发生版本冲突时，可以加载磁盘内容并保留草稿，然后重新确认保存。人格提示词可以替换或恢复默认，当前全文通过配置文件查看。供应商密钥沿用宿主环境变量。
+
+回合调试页按平台或会话筛选，可输入入站事件 ID 查看仍在等待的事件或跳到已经生成的回合。回合详情提供工具调用、动作回执状态和 token 用量，可展开或复制元数据 JSON。运行概览展示待处理事件、出站队列、模型额度与在线适配器。
+
+记忆库按平台、账号和会话筛选情景、事实与聊天记录，支持关键词及来源事件跳转。用写令牌编辑情景摘要、主题、重要程度或事实内容，保存时核对修订。聊天原文和成功发送的回复保留为只读记录。记忆正文通过独立的管理接口读取，原有元数据接口提供排障所需的状态。
+
+关系图谱按平台与会话区分图中的节点。可以拖动与缩放画布、点选节点聚焦邻接关系，也可用列表选择。写令牌可以从私聊情景添加关系、修改关系对象和描述，以及停用关系。原始情景、事件和编辑审计继续保留。
+
+
 `GET /admin/v1/status` 可看待处理事件与出站队列。已知入站 seq 时先读
 `GET /admin/v1/events/{seq}`，再根据 turn_id 查回合、工具状态和对应 action。
 CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect turn ID`
@@ -44,3 +57,11 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
     }
 
 通过管理配置或 TOML 修改 [memory].cross_conversation_search 可控制显式的全局记忆搜索。默认关闭，启用后模型可以查询 Core 保存的所有平台、账号和会话。该开关会向所有会话开放这项查询。
+
+
+## 记忆库接口
+
+- GET /admin/v1/memory/scopes 返回最近 300 个可供筛选的会话范围。返回客户端 ID、平台名称、账号和会话 ID。
+- GET /admin/v1/memory/library 使用 kind（episode、fact 或 history）、platform（客户端 ID 或名称）、account、conversation、query、cursor 和 limit。返回有界正文、来源事件和编辑修订。history 含已确认的回复节选。
+- PATCH /admin/v1/memory/library/{id} 需要写令牌。fact 接受 kind、value 和 expected_revision；episode 接受 kind、topic、summary、importance 和 expected_revision。
+- GET /admin/v1/memory/relationships 支持平台、账号、会话和关键词筛选。POST 使用 episode_id、peer 和 relation 创建关联。PATCH /admin/v1/memory/relationships/{id} 使用 expected_revision 加 peer、relation 或 retire。修订过时或关系重复时返回 409。

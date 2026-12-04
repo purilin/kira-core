@@ -1,5 +1,7 @@
 mod configuration;
 mod events;
+mod memory_library;
+mod ui;
 
 use crate::platforms::PlatformSessions;
 use axum::{
@@ -99,12 +101,19 @@ pub(crate) fn router(
         .route("/admin/v1/identities/unlink", post(unlink_identity))
         .route("/admin/v1/jobs", get(jobs))
         .route("/admin/v1/jobs/{id}/retry", post(retry))
+        .merge(memory_library::router())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(credentials, authorize))
+        .merge(ui::router())
         .with_state(state))
 }
 
-async fn authorize(State(keys): State<Credentials>, request: Request, next: Next) -> Response {
+#[derive(Clone, Copy)]
+struct AdminAccess {
+    can_write: bool,
+}
+
+async fn authorize(State(keys): State<Credentials>, mut request: Request, next: Next) -> Response {
     let key = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -128,6 +137,9 @@ async fn authorize(State(keys): State<Credentials>, request: Request, next: Next
             return ApiError::new(StatusCode::FORBIDDEN, "origin_rejected").into_response();
         }
     }
+    request
+        .extensions_mut()
+        .insert(AdminAccess { can_write: write });
     let mut response = next.run(request).await;
     response
         .headers_mut()
@@ -156,26 +168,31 @@ fn same_origin(request: &Request) -> bool {
 }
 
 #[derive(Debug)]
-struct ApiError(StatusCode, &'static str);
+struct ApiError(StatusCode, &'static str, Option<&'static str>);
 impl ApiError {
     fn new(status: StatusCode, code: &'static str) -> Self {
-        Self(status, code)
+        Self(status, code, None)
     }
+    fn with_field(mut self, field: &'static str) -> Self {
+        self.2 = Some(field);
+        self
+    }
+
     fn internal<T>(_: T) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
     }
     fn not_found() -> Self {
-        Self(StatusCode::NOT_FOUND, "not_found")
+        Self::new(StatusCode::NOT_FOUND, "not_found")
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            Json(json!({"error":{"code":self.1,"request_id":uuid::Uuid::new_v4()}})),
-        )
-            .into_response()
+        let mut error = json!({"code":self.1,"request_id":uuid::Uuid::new_v4()});
+        if let Some(field) = self.2 {
+            error["field"] = json!(field);
+        }
+        (self.0, Json(json!({"error":error}))).into_response()
     }
 }
 
@@ -242,11 +259,45 @@ impl Page {
     }
 }
 
-async fn turns(State(state): State<AdminState>, Query(page): Query<Page>) -> ApiResponse {
+#[derive(Deserialize)]
+struct TurnPage {
+    cursor: Option<i64>,
+    limit: Option<u32>,
+    platform: Option<String>,
+    conversation: Option<String>,
+}
+
+async fn turns(State(state): State<AdminState>, Query(query): Query<TurnPage>) -> ApiResponse {
+    let platform = query
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let conversation = query
+        .conversation
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if [platform, conversation]
+        .into_iter()
+        .flatten()
+        .any(|value| value.len() > 256)
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter"));
+    }
     Ok(Json(
         state
             .inbox
-            .admin_turns(page.cursor, page.limit())
+            .admin_find_turns(
+                query.cursor,
+                Page {
+                    cursor: query.cursor,
+                    limit: query.limit,
+                }
+                .limit(),
+                platform,
+                conversation,
+            )
             .await
             .map_err(ApiError::internal)?,
     ))

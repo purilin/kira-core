@@ -2,7 +2,25 @@
 use super::Inbox;
 use serde_json::{Value, json};
 
-type TurnSummaryRow = (i64, i64, String, Option<i64>, Option<i64>);
+type TurnSummaryRow = (
+    i64,
+    i64,
+    String,
+    Option<i64>,
+    Option<i64>,
+    String,
+    String,
+    String,
+);
+type TurnDetailRow = (
+    String,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    String,
+    String,
+    String,
+);
 type ActionRow = (i64, i64, i64, String, Option<i64>, Option<String>);
 
 impl Inbox {
@@ -46,14 +64,31 @@ impl Inbox {
     }
 
     pub async fn admin_turns(&self, before: Option<i64>, limit: u32) -> Result<Value, sqlx::Error> {
+        self.admin_find_turns(before, limit, None, None).await
+    }
+
+    pub async fn admin_find_turns(
+        &self,
+        before: Option<i64>,
+        limit: u32,
+        platform: Option<&str>,
+        conversation: Option<&str>,
+    ) -> Result<Value, sqlx::Error> {
         let limit = limit.clamp(1, 100) as usize;
         let rows: Vec<TurnSummaryRow> = sqlx::query_as(
-            "SELECT t.event_seq,e.received_ms,t.outcome,t.input_tokens,t.output_tokens
-             FROM turns t JOIN events e ON e.seq=t.event_seq
-             WHERE (?1 IS NULL OR t.event_seq < ?1) ORDER BY t.event_seq DESC LIMIT ?2",
+            "SELECT t.event_seq,e.received_ms,t.outcome,t.input_tokens,t.output_tokens,
+                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),'')
+             FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
+             WHERE (?1 IS NULL OR t.event_seq < ?1)
+               AND (?3 IS NULL OR instr(lower(coalesce(c.label,e.client_id)),lower(?3))>0
+                    OR e.client_id=?3)
+               AND (?4 IS NULL OR instr(lower(json_extract(e.payload,'$.conversation')),lower(?4))>0)
+             ORDER BY t.event_seq DESC LIMIT ?2",
         )
         .bind(before)
         .bind((limit + 1) as i64)
+        .bind(platform)
+        .bind(conversation)
         .fetch_all(&self.0)
         .await?;
         let more = rows.len() > limit;
@@ -61,23 +96,29 @@ impl Inbox {
         let items: Vec<_> = rows
             .into_iter()
             .take(limit)
-            .map(|(id, received_ms, outcome, input, output)| {
-                json!({"id": id, "trigger_received_ms": received_ms, "outcome": outcome,
-                "input_tokens": input, "output_tokens": output})
-            })
+            .map(
+                |(id, received_ms, outcome, input, output, platform, account, conversation)| {
+                    json!({"id": id, "trigger_received_ms": received_ms, "outcome": outcome,
+                "input_tokens": input, "output_tokens": output, "platform":platform,
+                "account":account,"conversation":conversation})
+                },
+            )
             .collect();
         Ok(json!({"items": items, "next_cursor": next}))
     }
 
     pub async fn admin_turn(&self, event_seq: i64) -> Result<Option<Value>, sqlx::Error> {
-        let row: Option<(String, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
-            "SELECT t.outcome,t.input_tokens,t.output_tokens,e.received_ms
-             FROM turns t JOIN events e ON e.seq=t.event_seq WHERE t.event_seq=?",
+        let row: Option<TurnDetailRow> = sqlx::query_as(
+            "SELECT t.outcome,t.input_tokens,t.output_tokens,e.received_ms,
+                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),'')
+             FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
+             WHERE t.event_seq=?",
         )
         .bind(event_seq)
         .fetch_optional(&self.0)
         .await?;
-        let Some((outcome, input, output, received_ms)) = row else {
+        let Some((outcome, input, output, received_ms, platform, account, conversation)) = row
+        else {
             return Ok(None);
         };
         let events: Vec<i64> = sqlx::query_scalar(
@@ -101,6 +142,7 @@ impl Inbox {
         Ok(Some(json!({
             "id": event_seq, "trigger_received_ms": received_ms, "outcome": outcome,
             "input_tokens": input, "output_tokens": output, "event_seqs": events,
+            "platform":platform,"account":account,"conversation":conversation,
             "action_ids": actions, "tools": tools,
         })))
     }

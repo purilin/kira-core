@@ -50,7 +50,8 @@ impl Inbox {
                 UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq)))",
+                UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq)))",
         )
         .bind(action_id)
         .fetch_one(&self.0)
@@ -210,6 +211,7 @@ impl Inbox {
                 UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq
               ))",
         ).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
         sqlx::query(

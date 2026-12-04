@@ -1,0 +1,805 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const svgNS = "http://www.w3.org/2000/svg";
+
+function el(tag, className = "", text) {
+  const element = document.createElement(tag);
+  element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function icon(name) {
+  const svg = document.createElementNS(svgNS, "svg");
+  const use = document.createElementNS(svgNS, "use");
+  svg.classList.add("icon");
+  svg.setAttribute("aria-hidden", "true");
+  use.setAttribute("href", "#i-" + name);
+  svg.append(use);
+  return svg;
+}
+
+function button(text, className, onClick) {
+  const control = el("button", "button " + className, text);
+  control.type = "button";
+  control.addEventListener("click", onClick);
+  return control;
+}
+
+const views = {
+  overview: ["运行概览", "查看收件、出站队列和本日模型额度。"],
+  turns: ["回合调试", "从入站事件追踪模型回合、工具调用与平台动作。"],
+  memories: ["记忆库", "按平台和会话查看情景、事实和聊天记录。"],
+  relationships: ["关系图谱", "浏览对话里积累的关系及其来源。"],
+  settings: ["配置", "管理模型、回复节奏和记忆行为。"],
+};
+
+const groups = [
+  { id: "model", title: "模型与人格", icon: "chip", sections: [
+    ["模型", ["model.name", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
+    ["人格", ["persona.system_prompt"]],
+    ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
+  ] },
+  { id: "attention", title: "回复与注意力", icon: "clock", sections: [
+    ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
+    ["回合限制", ["turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
+  ] },
+  { id: "memory", title: "记忆与预算", icon: "stack", sections: [
+    ["记忆", ["memory.cross_conversation_search", "memory.semantic_calls_per_day", "turn.history_items", "turn.history_bytes"]],
+    ["每日额度", ["budget.total_cloud_calls_per_day", "budget.proactive_cloud_calls_per_day"]],
+  ] },
+  { id: "runtime", title: "运行", icon: "terminal", sections: [
+    ["运行设置", ["timezone", "server.write_action_timeout_secs", "logging.level"]],
+  ] },
+];
+
+const descriptions = {
+  "model.name": ["模型名称", "填供应商提供的模型 ID。留空时只接收事件。"],
+  "model.input_modalities": ["输入类型", "启用图片前，确认端点支持图文与工具调用。"],
+  "model.image_read_mode": ["读图方式", "可以按需打开，也可以随当前回合发送图片。"],
+  "model.max_output_tokens": ["最大输出 token", "单次模型请求的输出上限。", 1, 65536],
+  "model.temperature": ["Temperature", "留空时采用供应商默认值。", 0, 2],
+  "model.top_p": ["Top P", "留空时采用供应商默认值。", 0, 1],
+  "model.presence_penalty": ["Presence penalty", "调整模型引入新话题的倾向。", -2, 2],
+  "model.frequency_penalty": ["Frequency penalty", "调整模型重复已有措辞的倾向。", -2, 2],
+  "persona.system_prompt": ["新的人格提示词", "输入全文以替换当前提示词。原文保存在配置文件中。"],
+  "attention.pace_replies": ["启用回复节奏", "对合批会话按回复长度安排发送间隔。"],
+  "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
+  "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
+  "attention.max_batch_wait_ms": ["最长合批等待", "毫秒。不能小于任一静默窗口。", 1],
+  "attention.background_check_interval_secs": ["后台检查间隔", "秒。后台主动检查的最小间隔。", 1],
+  "turn.max_model_calls": ["每轮模型调用上限", "包含最初回复和工具续步。", 1],
+  "turn.max_tool_calls": ["每轮工具调用上限", "同一回合可处理的工具调用总数。", 1],
+  "turn.max_visible_tools": ["模型可见工具上限", "每次模型请求最多附带的工具数。", 1],
+  "memory.cross_conversation_search": ["跨会话记忆查询", "开启后，所有会话都可以查询 Core 保存的跨平台聊天与记忆。"],
+  "memory.semantic_calls_per_day": ["每日空闲整理额度", "计入总额度。设为 0 时关闭模型整理。", 0],
+  "turn.history_items": ["近期历史条数", "加入回合上下文的最大条数。", 1, 64],
+  "turn.history_bytes": ["近期历史字节数", "加入回合上下文的大小上限。", 1024, 65536],
+  "budget.total_cloud_calls_per_day": ["每日调用总额度", "按 UTC 日计数，包括前台、主动和后台调用。", 0],
+  "budget.proactive_cloud_calls_per_day": ["每日主动联系额度", "计入总额度。设为 0 时关闭主动联系。", 0],
+  "timezone": ["时区", "使用 IANA 时区名，例如 Asia/Shanghai。留空时沿用运行默认值。"],
+  "server.write_action_timeout_secs": ["平台写入超时", "秒。用于等待平台确认写动作。", 1, 120],
+  "logging.level": ["日志级别", "更详细的级别会记录更多运行元数据。"],
+};
+
+const options = {
+  "model.input_modalities": [[["text"], "仅文本"], [["text", "image"], "文本和图片"]],
+  "model.image_read_mode": [["on_demand", "按需打开"], ["inline", "随回合传入"]],
+  "logging.level": [["trace", "Trace"], ["debug", "Debug"], ["info", "Info"], ["warn", "Warn"], ["error", "Error"], ["off", "关闭"]],
+};
+
+const state = {
+  token: "", view: "settings", group: "model", schema: new Map(),
+  config: null, etag: "", baseEtag: "", stale: false,
+  draft: new Map(), invalid: new Set(), saving: false, refreshing: false,
+  turns: [], nextTurn: null, selectedTurn: null, detailVersion: 0, listVersion: 0,
+  turnFilters: {}, jumpEvent: null,
+};
+
+const errorTexts = {
+  unauthorized: "令牌无效或已过期。",
+  read_only: "当前令牌只有读取权限。",
+  stale_config: "配置已被另一处修改。加载磁盘版本后再确认保存。",
+  invalid_config: "配置校验失败。检查各项取值及额度、静默窗口之间的约束。",
+  invalid_field: "该字段的值不符合接口要求。",
+  config_not_regular: "配置文件由外部工具管理。请在文件来源处修改。",
+  not_found: "未找到这条记录。",
+  invalid_memory: "内容或长度不符合该记录的要求。",
+  memory_conflict: "记录已被修改，或同一会话中已有相同关系。请刷新后再试。",
+  origin_rejected: "管理接口拒绝了当前页面来源。",
+};
+
+async function request(path, { method = "GET", body, etag, token = state.token } = {}) {
+  const headers = new Headers({ Accept: "application/json", Authorization: "Bearer " + token });
+  if (etag) headers.set("If-Match", etag);
+  if (body !== undefined) headers.set("Content-Type", "application/json");
+  let response;
+  try {
+    response = await fetch("/admin/v1" + path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store", credentials: "same-origin",
+    });
+  } catch {
+    throw new Error("无法连接管理接口。请确认 chatd 正在运行。");
+  }
+  const data = await response.json();
+  if (!response.ok) {
+    const error = new Error(errorTexts[data.error?.code] || "请求失败（HTTP " + response.status + "）。");
+    error.code = data.error?.code;
+    error.field = data.error?.field;
+    throw error;
+  }
+  return { data, etag: response.headers.get("ETag") };
+}
+
+function setNotice(text, tone = "") {
+  const notice = $("notice");
+  notice.hidden = !text;
+  notice.textContent = text;
+  notice.className = "notice " + tone;
+}
+
+function updateConnection() {
+  const connected = Boolean(state.config);
+  $("access-badge").className = "badge " + (connected ? "good" : "neutral");
+  $("access-badge").replaceChildren(el("span", "status-dot"), connected ? (state.config.can_write ? "已连接 · 读写" : "已连接 · 只读") : "未连接");
+  $("connection-state").textContent = connected ? "已连接" : "未连接";
+  $("disconnect").hidden = !connected;
+  $("refresh").disabled = !connected || state.saving || state.refreshing;
+}
+
+function showView() {
+  const [title, summary] = views[state.view];
+  $("breadcrumb").textContent = title;
+  $("page-title").textContent = title;
+  $("page-summary").textContent = summary;
+  for (const link of document.querySelectorAll("[data-view]")) {
+    if (link.dataset.view === state.view) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  $("disconnected").hidden = Boolean(state.config);
+  for (const name of Object.keys(views)) $(name + "-view").hidden = state.view !== name || !state.config;
+}
+
+function loadView() {
+  const name = location.hash.slice(1);
+  const view = Object.hasOwn(views, name) ? name : "settings";
+  if (view !== state.view && ["memories", "relationships"].includes(state.view) && !leaveMemoryEditor()) {
+    location.hash = state.view;
+    return;
+  }
+  state.view = view;
+  showView();
+  if (!state.config) return;
+  if (state.view === "overview") showOverview();
+  else if (state.view === "turns") {
+    const source = state.jumpEvent;
+    state.jumpEvent = null;
+    if (source) {
+      $("event-id").value = String(source);
+      loadTurns().then(() => { if (state.view === "turns") inspectIncoming(String(source)); });
+    } else loadTurns();
+  }
+  else if (state.view === "settings") renderSettings();
+  else loadMemoryConsole(state.view);
+}
+
+function openConnect() {
+  if (state.saving || $("connect-dialog").open) return;
+  $("connect-error").hidden = true;
+  $("token").value = "";
+  $("connect-dialog").showModal();
+  $("token").focus();
+}
+
+function mustDiscard() {
+  return (state.draft.size || memoryConsole.dirty) && !window.confirm("还有未保存的更改。确认丢弃？");
+}
+
+$("connect-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (mustDiscard()) return;
+  const token = $("token").value.trim();
+  if (!token) return;
+  $("connect-submit").disabled = true;
+  $("connect-error").hidden = true;
+  try {
+    const [config, schema] = await Promise.all([
+      request("/config", { token }), request("/config/schema", { token }),
+    ]);
+    if (!$("connect-dialog").open) return;
+    resetMemoryConsole();
+    state.token = token;
+    state.schema = new Map(schema.data.items.map((item) => [item.path, item]));
+    applyConfig(config, true);
+    $("token").value = "";
+    $("connect-dialog").close();
+    setNotice("");
+    loadView();
+  } catch (error) {
+    $("connect-error").textContent = error.message;
+    $("connect-error").hidden = false;
+  } finally {
+    $("connect-submit").disabled = false;
+  }
+});
+
+function applyConfig(response, reset = false) {
+  state.config = response.data;
+  state.etag = response.etag || "";
+  if (reset) {
+    state.draft.clear();
+    state.invalid.clear();
+    state.baseEtag = state.etag;
+  }
+  state.stale = Boolean(state.draft.size && state.baseEtag !== state.etag);
+  updateConnection();
+}
+
+$("disconnect").addEventListener("click", () => {
+  if (state.saving || mustDiscard()) return;
+  state.token = "";
+  state.config = null;
+  state.schema.clear();
+  state.turns = [];
+  state.nextTurn = null;
+  state.draft.clear();
+  state.invalid.clear();
+  state.selectedTurn = null;
+  state.detailVersion++;
+  state.listVersion++;
+  resetMemoryConsole();
+  // Remove data from the DOM when the credential is discarded.
+  for (const id of ["settings-content", "settings-status", "overview-view", "turn-list", "turn-detail"]) $(id).replaceChildren();
+  $("connect-dialog").close();
+  setNotice("");
+  updateConnection();
+  showView();
+});
+
+function formatTime(ms) {
+  if (!ms) return "—";
+  return new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium" }).format(ms);
+}
+
+const outcomes = {
+  action_recorded: "已生成动作", silent: "未回复", waiting: "等待事件", succeeded: "成功",
+  rejected: "已拒绝", unknown: "结果未知", pending: "待处理", in_flight: "等待平台确认",
+  superseded: "已被替代", recorded: "已收件", provider_failed: "模型请求失败", incomplete: "模型输出不完整",
+  memory_source_invalid: "记忆来源已失效", waiting_for_actions: "等待动作",
+  contact_claimed: "主动联系待处理", stopped: "已停止",
+};
+
+function statusBadge(status) {
+  const tone = status === "succeeded" || status === "action_recorded" ? "good"
+    : status === "rejected" || status === "provider_failed" || status?.endsWith("_failed") ? "danger"
+      : ["pending", "unknown", "waiting", "in_flight"].includes(status) ? "warn" : "neutral";
+  return el("span", "badge " + tone, outcomes[status] || status || "—");
+}
+
+function valuesEqual(left, right) {
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+  }
+  return left === right;
+}
+
+function defaultValue(path) {
+  return state.schema.get(path)?.default ?? null;
+}
+
+function draftValue(path) {
+  if (state.draft.has(path)) return state.draft.get(path) ?? defaultValue(path);
+  return state.config.configured?.[path] ?? state.config.effective?.[path] ?? defaultValue(path);
+}
+
+function getDescription(path) {
+  return descriptions[path] || [path, ""];
+}
+
+function updateDraft(path, value, invalid = false) {
+  if (!state.draft.size) state.baseEtag = state.etag;
+  const active = state.config.configured?.[path] ?? defaultValue(path);
+  const exists = (state.config.configured_paths || []).includes(path);
+  if (value === null ? !exists : valuesEqual(value, active)) state.draft.delete(path);
+  else state.draft.set(path, value);
+  if (invalid) state.invalid.add(path);
+  else state.invalid.delete(path);
+  state.stale = Boolean(state.draft.size && state.baseEtag !== state.etag);
+  updateSaveBar();
+}
+
+function updateSaveBar() {
+  const count = state.draft.size;
+  $("save-summary").textContent = state.saving ? "正在保存…"
+    : state.stale ? count + " 项修改等待确认"
+      : count ? count + " 项待保存" : "没有待保存的更改";
+  $("discard").disabled = !count || state.saving;
+  $("save").disabled = !count || state.invalid.size > 0 || state.stale || !state.config?.can_write
+    || !state.config.configured || !state.etag || state.saving;
+  updateConnection();
+}
+
+function renderField(path) {
+  const schema = state.schema.get(path);
+  const [title, detail, min, max] = getDescription(path);
+  const readOnly = !state.config.can_write || !state.config.configured || state.saving;
+  const field = el("div", "field" + (schema.redacted ? " wide" : ""));
+  field.dataset.path = path;
+  const info = el("div");
+  const label = el("label", "", title);
+  label.htmlFor = path;
+  const note = el("p", "", detail);
+  note.id = path + "-hint";
+  info.append(label, note, el("code", "field-key", path));
+  const effective = state.config.effective?.[path];
+  if (!schema.redacted && state.config.configured && !valuesEqual(effective, state.config.configured[path])) {
+    const display = options[path]?.find(([value]) => valuesEqual(value, effective))?.[1]
+      ?? (typeof effective === "boolean" ? (effective ? "开启" : "关闭") : (effective ?? "默认"));
+    info.append(el("p", "effective-value", "当前生效 · " + display));
+  }
+  const control = el("div", "field-control");
+  const error = el("p", "field-error");
+  error.id = path + "-error";
+  error.hidden = true;
+  const value = draftValue(path);
+  let input;
+  if (schema.type === "boolean") {
+    const toggle = el("div", "switch");
+    input = el("input");
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.checked = value === true;
+    toggle.append(input, el("span"));
+    control.append(toggle);
+  } else if (options[path]) {
+    input = el("select", "field-input");
+    for (const [optionValue, optionLabel] of options[path]) {
+      const option = el("option", "", optionLabel);
+      option.value = JSON.stringify(optionValue);
+      option.selected = valuesEqual(optionValue, value);
+      input.append(option);
+    }
+    control.append(input);
+  } else {
+    input = el(schema.redacted ? "textarea" : "input", "field-input");
+    if (schema.type === "number" || schema.type === "integer") {
+      input.type = "number";
+      input.classList.add("number");
+      input.step = schema.type === "integer" ? "1" : "any";
+      if (min !== undefined) input.min = min;
+      if (max !== undefined) input.max = max;
+      if (schema.type === "integer") input.required = true;
+    }
+    input.value = value ?? "";
+    input.placeholder = schema.redacted ? "输入新提示词…" : (path === "model.name" ? "例如 deepseek-chat" : "使用默认值");
+    control.append(input);
+  }
+  input.id = path;
+  input.disabled = readOnly;
+  input.setAttribute("aria-describedby", note.id + " " + error.id);
+
+  const reset = button("恢复默认", "reset", () => {
+    updateDraft(path, null);
+    renderSettings();
+    $(path)?.focus();
+  });
+  function reflectField() {
+    field.classList.toggle("dirty", state.draft.has(path));
+    field.classList.toggle("invalid", state.invalid.has(path));
+    input.setAttribute("aria-invalid", String(state.invalid.has(path)));
+    error.hidden = !state.invalid.has(path);
+    error.textContent = state.invalid.has(path) ? "请输入允许范围内的值。" : "";
+    const declared = (state.config.configured_paths || []).includes(path);
+    reset.hidden = readOnly || (!declared && !state.draft.has(path)) || (declared && state.draft.has(path) && state.draft.get(path) === null);
+  }
+  input.addEventListener("input", () => {
+    if (schema.redacted && !input.value.trim()) {
+      state.draft.delete(path);
+      state.invalid.delete(path);
+      updateSaveBar();
+      reflectField();
+      return;
+    }
+    let value;
+    let invalid = false;
+    if (schema.type === "boolean") value = input.checked;
+    else if (options[path]) value = JSON.parse(input.value);
+    else if (schema.type === "number" || schema.type === "integer") {
+      value = input.value === "" ? null : Number(input.value);
+      invalid = input.validity.badInput || !input.validity.valid;
+      if (!Number.isFinite(value) && value !== null) invalid = true;
+    } else {
+      value = ["timezone", "persona.system_prompt"].includes(path) && !input.value.trim() ? null : input.value;
+    }
+    updateDraft(path, value, invalid);
+    // Keep a temporarily invalid field visible and block saving until it is corrected.
+    if (invalid && !state.draft.has(path)) state.draft.set(path, value);
+    updateSaveBar();
+    reflectField();
+  });
+  reflectField();
+  control.append(error, reset);
+  field.append(info, control);
+  return field;
+}
+
+function renderSettingsStatus() {
+  const config = state.config;
+  const status = el("section", "card");
+  const header = el("div", "panel-heading");
+  header.append(el("h2", "", "应用状态"), icon("info"));
+  const body = el("div", "status-content");
+  const list = el("dl");
+  let stateLabel = ["已生效", "good"];
+  if (!config.configured) stateLabel = ["磁盘配置无效", "danger"];
+  else if (config.pending_restart) stateLabel = ["等待重启", "warn"];
+  else if (config.pending_reload) stateLabel = ["等待加载", "warn"];
+  for (const [label, value, css] of [
+    ["运行状态", stateLabel[0], "badge " + stateLabel[1]],
+    ["磁盘修订", config.revision.slice(0, 8), "mono"],
+    ["生效修订", config.active_revision.slice(0, 8), "mono"],
+    ["生效时区", config.timezone_effective || "—", ""],
+  ]) {
+    const row = el("div");
+    const cell = el("dd");
+    cell.append(el("span", css, value));
+    row.append(el("dt", "", label), cell);
+    list.append(row);
+  }
+  body.append(list);
+  if (state.stale) {
+    body.append(el("p", "", "磁盘上有新改动。合并后可以继续编辑并重新确认保存。"),
+      button("加载磁盘并保留草稿", "secondary small", rebase));
+  } else if (!config.configured) {
+    body.append(el("p", "", "当前显示运行中的设置。修正磁盘配置后刷新。"));
+  } else if (config.pending_restart) {
+    body.append(el("p", "", "重启 chatd 后载入磁盘上的配置。"));
+  } else if (!config.can_write) {
+    body.append(el("p", "", "当前使用读令牌。可以在管理接口中切换令牌。"));
+  }
+  status.append(header, body);
+  $("settings-status").replaceChildren(status);
+}
+
+function renderSettings() {
+  if (!state.config) return;
+  const nav = groups.map((group) => {
+    const tab = button(group.title, "", () => {
+      state.group = group.id;
+      $("settings-search").value = "";
+      renderSettings();
+      $("groups").querySelector('[aria-pressed="true"]')?.focus();
+    });
+    tab.prepend(icon(group.icon));
+    tab.setAttribute("aria-pressed", String(state.group === group.id));
+    return tab;
+  });
+  $("groups").replaceChildren(...nav);
+  const search = $("settings-search").value.trim().toLowerCase();
+  const modifiedOnly = $("modified-only").checked;
+  const configured = state.config.configured_paths || [];
+  const contents = [];
+  for (const group of groups) {
+    if (group.id !== state.group && !search && !modifiedOnly) continue;
+    for (const [title, paths] of group.sections) {
+      const matches = paths.filter((path) => state.schema.has(path)
+        && (!modifiedOnly || configured.includes(path) || state.draft.has(path))
+        && (!search || [path, group.title, title, ...getDescription(path)].join(" ").toLowerCase().includes(search)));
+      if (!matches.length) continue;
+      const section = el("section", "card");
+      const heading = el("div", "panel-heading");
+      heading.append(el("h2", "", title));
+      section.append(heading, ...matches.map(renderField));
+      contents.push(section);
+    }
+  }
+  if (!contents.length) contents.push(el("div", "card timeline-empty", "没有符合条件的设置。"));
+  $("settings-content").replaceChildren(...contents);
+  renderSettingsStatus();
+  updateSaveBar();
+}
+
+async function rebase() {
+  const token = state.token;
+  try {
+    const response = await request("/config", { token });
+    if (state.token !== token) return;
+    applyConfig(response);
+    state.baseEtag = state.etag;
+    state.stale = false;
+    setNotice("已加载磁盘配置。请检查保留的修改，再保存。", "warn");
+    renderSettings();
+  } catch (error) {
+    setNotice(error.message, "danger");
+  }
+}
+
+$("discard").addEventListener("click", () => {
+  if (!state.config) return;
+  state.draft.clear();
+  state.invalid.clear();
+  state.stale = false;
+  state.baseEtag = state.etag;
+  setNotice("");
+  renderSettings();
+});
+
+async function waitForReload(revision, token) {
+  for (let attempt = 0; attempt < 7; attempt++) {
+    if (token !== state.token) return;
+    const response = await request("/config", { token });
+    if (token !== state.token) return;
+    applyConfig(response);
+    if (response.data.revision !== revision || response.data.pending_restart || !response.data.pending_reload) return;
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  }
+}
+
+$("save").addEventListener("click", async () => {
+  if ($("save").disabled) return;
+  state.saving = true;
+  const changes = Object.fromEntries(state.draft);
+  const token = state.token;
+  updateSaveBar();
+  renderSettings();
+  let saved = false;
+  try {
+    const { data } = await request("/config", { method: "PATCH", body: changes, etag: state.baseEtag });
+    state.draft.clear();
+    state.invalid.clear();
+    saved = true;
+    setNotice("配置已写入磁盘，正在确认运行状态。", "good");
+    await waitForReload(data.revision, token);
+    if (state.config.revision !== data.revision) {
+      setNotice("配置已保存。磁盘随后又收到一份更新。", "warn");
+    } else if (state.config.pending_restart) {
+      setNotice("配置已保存，重启 chatd 后生效。", "warn");
+    } else if (state.config.pending_reload) {
+      setNotice("配置已保存，等待 chatd 加载。", "warn");
+    } else {
+      setNotice("配置已保存并生效。", "good");
+    }
+  } catch (error) {
+    if (error.code === "stale_config") {
+      state.stale = true;
+      try { applyConfig(await request("/config")); } catch { state.stale = true; }
+    }
+    const field = error.field && getDescription(error.field)[0];
+    const message = saved ? "配置已写入磁盘，暂时无法确认运行状态。" : error.message;
+    setNotice((field ? field + " · " : "") + message, "danger");
+  } finally {
+    state.saving = false;
+    if (state.view === "settings") renderSettings();
+    updateSaveBar();
+  }
+});
+
+async function showOverview() {
+  const token = state.token;
+  $("overview-view").replaceChildren(el("div", "card timeline-empty", "正在获取运行状态…"));
+  try {
+    const [{ data: status }, { data: budget }, { data: adapters }] = await Promise.all([
+      request("/status"), request("/budget"), request("/adapters"),
+    ]);
+    if (state.view !== "overview" || state.token !== token || !state.config) return;
+    const stats = el("div", "stats");
+    for (const [title, value] of [
+      ["待处理事件", status.unread_count],
+      ["待发 / 在途动作", status.queued_actions + " / " + status.in_flight_actions],
+      ["今日模型调用", budget.used + " / " + budget.limit],
+    ]) {
+      const card = el("section", "card stat");
+      card.append(el("p", "", title), el("strong", "", value ?? "—"));
+      stats.append(card);
+    }
+    const listing = el("section", "card");
+    const header = el("div", "panel-heading");
+    header.append(el("h2", "", "已连接适配器"));
+    listing.append(header);
+    for (const adapter of adapters.items) {
+      const row = el("div", "adapter-row");
+      row.append(el("strong", "", adapter.label || adapter.id),
+        el("small", "", adapter.account_count + " 个账号"),
+        el("small", "", (adapter.capabilities || []).join(" · ")));
+      listing.append(row);
+    }
+    if (!adapters.items.length) listing.append(el("p", "timeline-empty", "当前没有在线适配器。"));
+    $("overview-view").replaceChildren(stats, listing);
+  } catch (error) {
+    if (state.view === "overview") setNotice(error.message, "danger");
+  }
+}
+
+function renderTurnList() {
+  const list = state.turns.map((turn) => {
+    const entry = button("", "turn-button", () => inspectTurn(turn.id));
+    entry.className = "turn-button";
+    entry.setAttribute("aria-pressed", String(turn.id === state.selectedTurn));
+    entry.append(el("strong", "mono", "#" + turn.id), statusBadge(turn.outcome),
+      el("small", "", [turn.platform, turn.conversation].filter(Boolean).join(" · ")),
+      el("small", "", formatTime(turn.trigger_received_ms)));
+    return entry;
+  });
+  if (!list.length) list.push(el("div", "timeline-empty", "还没有可查看的回合。"));
+  $("turn-list").replaceChildren(...list);
+  $("next-turns").hidden = state.nextTurn === null;
+}
+
+async function loadTurns(append = false) {
+  const token = state.token;
+  const version = ++state.listVersion;
+  $("next-turns").disabled = true;
+  if (!append) {
+    $("turn-list").replaceChildren(el("div", "timeline-empty", "正在加载回合…"));
+    $("turn-detail").replaceChildren(el("div", "timeline-empty", "选择一个回合查看详情。"));
+  }
+  try {
+    const query = new URLSearchParams({ limit: 20, ...state.turnFilters });
+    if (append) query.set("cursor", state.nextTurn);
+    const { data } = await request("/turns?" + query);
+    if (version !== state.listVersion || state.view !== "turns" || state.token !== token || !state.config) return;
+    state.turns = append ? [...state.turns, ...data.items] : data.items;
+    state.nextTurn = data.next_cursor;
+    renderTurnList();
+    if (!append && data.items.length) {
+      const selected = data.items.find((item) => item.id === state.selectedTurn);
+      inspectTurn(selected?.id ?? data.items[0].id);
+    }
+  } catch (error) {
+    if (state.view === "turns") setNotice(error.message, "danger");
+  } finally {
+    if (version === state.listVersion) $("next-turns").disabled = false;
+  }
+}
+
+$("turn-filter").addEventListener("submit", (event) => {
+  event.preventDefault();
+  state.turnFilters = { platform: $("filter-platform").value.trim(), conversation: $("filter-conversation").value.trim() };
+  state.selectedTurn = null;
+  state.detailVersion++;
+  loadTurns();
+});
+
+$("event-jump").addEventListener("submit", (event) => {
+  event.preventDefault();
+  inspectIncoming($("event-id").value.trim());
+});
+
+async function inspectIncoming(id) {
+  if (!/^[0-9]{1,19}$/.test(id)) return;
+  const version = ++state.detailVersion;
+  state.listVersion++;
+  $("next-turns").disabled = false;
+  const detail = $("turn-detail");
+  detail.replaceChildren(el("p", "timeline-empty", "正在读取入站事件…"));
+  try {
+    const { data } = await request("/events/" + encodeURIComponent(id));
+    if (state.view !== "turns" || version !== state.detailVersion || !state.config) return;
+    if (data.turn_id !== null) {
+      inspectTurn(data.turn_id);
+      return;
+    }
+    state.selectedTurn = null;
+    renderTurnList();
+    const heading = el("div", "panel-heading");
+    heading.append(el("h2", "", "入站事件 #" + data.seq), statusBadge(data.pending ? "pending" : "recorded"));
+    detail.replaceChildren(heading, el("p", "timeline-empty",
+      (data.pending ? "事件仍在待处理队列中。" : "该事件目前没有关联的回合。") + " 收件于 " + formatTime(data.received_ms)));
+  } catch (error) {
+    if (version === state.detailVersion && state.view === "turns") detail.replaceChildren(el("p", "timeline-empty", error.message));
+  }
+}
+
+async function inspectTurn(id) {
+  const version = ++state.detailVersion;
+  state.selectedTurn = id;
+  renderTurnList();
+  $("turn-detail").replaceChildren(el("div", "timeline-empty", "正在读取回合…"));
+  try {
+    const { data } = await request("/turns/" + encodeURIComponent(id));
+    const actions = await Promise.all(data.action_ids.map(async (action) => (await request("/actions/" + encodeURIComponent(action))).data));
+    if (state.view !== "turns" || version !== state.detailVersion || !state.config) return;
+    const detail = $("turn-detail");
+    const header = el("div", "panel-heading");
+    header.append(el("h2", "", "回合 #" + id), statusBadge(data.outcome));
+    const events = el("div", "timeline-row");
+    events.append(el("strong", "", "入站事件"), el("small", "mono", data.event_seqs.map((seq) => "#" + seq).join(" · ") || "—"),
+      el("small", "", "输入 " + (data.input_tokens ?? "—") + " / 输出 " + (data.output_tokens ?? "—") + " tokens"));
+    const scope = el("div", "timeline-row");
+    scope.append(el("strong", "", "会话"), el("small", "", [data.platform, data.account, data.conversation].filter(Boolean).join(" / ") || "—"));
+    detail.replaceChildren(header, scope, events);
+    const rows = new Map(actions.map((action) => [action.step + "/" + action.ordinal, action]));
+    for (const tool of data.tools) {
+      const action = rows.get(tool.step + "/" + tool.ordinal);
+      const row = el("div", "timeline-row");
+      row.append(el("code", "", tool.name), statusBadge(action?.status || tool.status),
+        el("small", "", "步骤 " + (tool.step + 1) + (action ? " · 动作 #" + action.id : "")));
+      if (action?.completed_ms) row.append(el("small", "", formatTime(action.completed_ms)));
+      detail.append(row);
+      rows.delete(tool.step + "/" + tool.ordinal);
+    }
+    for (const action of rows.values()) {
+      const row = el("div", "timeline-row");
+      row.append(el("code", "", action.tool), statusBadge(action.status), el("small", "mono", "#" + action.id));
+      detail.append(row);
+    }
+    const raw = JSON.stringify({ ...data, actions }, null, 2);
+    const copyRow = el("div", "timeline-row");
+    const copy = button("复制元数据", "secondary small", async () => {
+      try {
+        await navigator.clipboard.writeText(raw);
+        setNotice("已复制回合元数据。", "good");
+      } catch {
+        setNotice("剪贴板不可用，可以从原始元数据中选中复制。", "warn");
+      }
+    });
+    copy.prepend(icon("copy"));
+    const rawToggle = button("查看 JSON", "secondary small", () => {
+      pre.hidden = !pre.hidden;
+      rawToggle.textContent = pre.hidden ? "查看 JSON" : "收起 JSON";
+      rawToggle.setAttribute("aria-expanded", String(!pre.hidden));
+    });
+    rawToggle.setAttribute("aria-expanded", "false");
+    const pre = el("pre", "metadata", raw);
+    pre.hidden = true;
+    copyRow.append(rawToggle, copy);
+    detail.append(copyRow, pre);
+  } catch (error) {
+    if (state.view === "turns" && version === state.detailVersion) $("turn-detail").replaceChildren(el("div", "timeline-empty", error.message));
+  }
+}
+
+$("refresh").addEventListener("click", async () => {
+  if (state.refreshing || !state.config || state.saving) return;
+  state.refreshing = true;
+  updateConnection();
+  try {
+    setNotice("");
+    if (state.view === "settings") {
+      const token = state.token;
+      const response = await request("/config", { token });
+      if (state.token !== token) return;
+      applyConfig(response);
+      renderSettings();
+    } else if (state.view === "overview") await showOverview();
+    else if (state.view === "turns") await loadTurns();
+    else if (leaveMemoryEditor()) await loadMemoryConsole(state.view, true);
+  } catch (error) {
+    setNotice(error.message, "danger");
+  } finally {
+    state.refreshing = false;
+    updateConnection();
+  }
+});
+
+$("next-turns").addEventListener("click", () => loadTurns(true));
+for (const id of ["access-badge", "empty-connect", "connection-button"]) $(id).addEventListener("click", openConnect);
+$("close-connect").addEventListener("click", () => $("connect-dialog").close());
+$("connect-dialog").addEventListener("close", () => { $("token").value = ""; });
+$("settings-search").addEventListener("input", renderSettings);
+$("modified-only").addEventListener("change", renderSettings);
+$("theme").addEventListener("click", () => {
+  const dark = document.documentElement.dataset.theme !== "dark";
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  $("theme").replaceChildren(icon(dark ? "sun" : "moon"));
+  $("theme").setAttribute("aria-pressed", String(dark));
+  window.dispatchEvent(new Event("console-theme"));
+});
+window.addEventListener("hashchange", () => {
+  setNotice("");
+  loadView();
+});
+window.addEventListener("beforeunload", (event) => {
+  if (state.draft.size || memoryConsole.dirty) event.preventDefault();
+});
+document.addEventListener("keydown", (event) => {
+  const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
+  if (event.key === "/" && !editing && !$("connect-dialog").open && state.config && state.view === "settings") {
+    event.preventDefault();
+    $("settings-search").focus();
+  }
+});
+updateConnection();
+loadView();

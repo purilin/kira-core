@@ -3,10 +3,11 @@ mod admin;
 mod memory;
 pub(crate) use memory::MemoryDependencies;
 pub use memory::{
-    Consolidation, DialogueGuidance, FollowUp, FollowUpIntent, GLOBAL_MEMORY_TARGET,
-    GLOBAL_MEMORY_TOOL, GlobalMemoryQuery, GuidanceError, GuidanceUpdate, LabelMerge, MemoryFact,
-    MemoryIdentity, MemoryJob, MemoryLabel, MemoryProposal, MemorySummary, SemanticEvidence,
-    SemanticMemoryClaim,
+    AdminLibraryKind, AdminMemoryChange, AdminMemoryError, AdminMemoryFilter,
+    AdminRelationshipChange, AdminRelationshipCreate, Consolidation, DialogueGuidance, FollowUp,
+    FollowUpIntent, GLOBAL_MEMORY_TARGET, GLOBAL_MEMORY_TOOL, GlobalMemoryQuery, GuidanceError,
+    GuidanceUpdate, LabelMerge, MemoryFact, MemoryIdentity, MemoryJob, MemoryLabel, MemoryProposal,
+    MemorySummary, SemanticEvidence, SemanticMemoryClaim,
 };
 mod batches;
 mod clients;
@@ -61,7 +62,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 22 {
+        if version > 23 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -240,6 +241,14 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
             sqlx::query("PRAGMA user_version = 22")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 23 {
+            sqlx::raw_sql(include_str!("../migrations/0023_admin_memory_editing.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 23")
                 .execute(&mut *transaction)
                 .await?;
         }

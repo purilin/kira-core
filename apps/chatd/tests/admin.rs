@@ -69,6 +69,27 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    let admin_ui = admin.strip_suffix("/v1").unwrap();
+    let page = client.get(format!("{admin_ui}/")).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("connect-src 'self'")
+    );
+    let markup = page.text().await.unwrap();
+    assert!(markup.contains("Kira Core 管理台"));
+    assert!(!markup.contains(READ) && !markup.contains(WRITE));
+    assert!(
+        client
+            .get(format!("{admin_ui}/console.js"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
     let url = format!("{admin}/config");
     let response = client.get(&url).bearer_auth(READ).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -76,11 +97,22 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     let data = response.text().await.unwrap();
     assert!(!data.contains("hidden-test-prompt"));
     assert!(!data.contains(READ) && !data.contains(WRITE));
+    let initial: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(initial["can_write"], false);
+    assert!(
+        initial["configured_paths"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("persona.system_prompt"))
+    );
     let patch = || {
         client
             .patch(&url)
             .header(header::IF_MATCH, revision.clone())
-            .json(&json!({"attention.pace_replies":false}))
+            .json(&json!({
+                "attention.pace_replies":false, "model.temperature":0.7,
+                "model.input_modalities":["text","image"], "server.write_action_timeout_secs":15
+            }))
     };
     assert_eq!(
         patch().bearer_auth(READ).send().await.unwrap().status(),
@@ -100,6 +132,25 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     assert_eq!(response.status(), StatusCode::OK);
     let next = response.headers()[header::ETAG].clone();
     assert_ne!(next, revision);
+    let config_after: Value = client
+        .get(&url)
+        .bearer_auth(WRITE)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config_after["can_write"], true);
+    assert_eq!(config_after["configured"]["model.temperature"], 0.7);
+    assert_eq!(
+        config_after["configured"]["model.input_modalities"],
+        json!(["text", "image"])
+    );
+    assert_eq!(
+        config_after["configured"]["server.write_action_timeout_secs"],
+        15
+    );
     assert_eq!(
         patch().bearer_auth(WRITE).send().await.unwrap().status(),
         StatusCode::PRECONDITION_FAILED
@@ -115,6 +166,11 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(
+        error["error"]["field"],
+        "budget.proactive_cloud_calls_per_day"
+    );
     let mut events = client
         .get(format!("{admin}/events"))
         .bearer_auth(READ)

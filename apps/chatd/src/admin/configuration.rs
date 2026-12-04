@@ -1,6 +1,6 @@
-use super::{AdminState, ApiError, ApiResponse};
+use super::{AdminAccess, AdminState, ApiError, ApiResponse};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -14,6 +14,8 @@ use toml_edit::{DocumentMut, Item, Table};
 enum ValueType {
     Bool,
     Integer,
+    Number,
+    StringList,
     Text,
 }
 
@@ -24,6 +26,69 @@ struct Field {
 }
 
 const FIELDS: &[Field] = &[
+    Field {
+        path: "turn.max_visible_tools",
+        kind: ValueType::Integer,
+        get: |c| json!(c.turn.max_visible_tools),
+    },
+    Field {
+        path: "turn.max_tool_calls",
+        kind: ValueType::Integer,
+        get: |c| json!(c.turn.max_tool_calls),
+    },
+    Field {
+        path: "turn.max_model_calls",
+        kind: ValueType::Integer,
+        get: |c| json!(c.turn.max_model_calls),
+    },
+    Field {
+        path: "attention.background_check_interval_secs",
+        kind: ValueType::Integer,
+        get: |c| json!(c.attention.background_check_interval_secs),
+    },
+    Field {
+        path: "server.write_action_timeout_secs",
+        kind: ValueType::Integer,
+        get: |c| json!(c.server.write_action_timeout_secs),
+    },
+    Field {
+        path: "model.frequency_penalty",
+        kind: ValueType::Number,
+        get: |c| json!(c.model.frequency_penalty),
+    },
+    Field {
+        path: "model.presence_penalty",
+        kind: ValueType::Number,
+        get: |c| json!(c.model.presence_penalty),
+    },
+    Field {
+        path: "model.top_p",
+        kind: ValueType::Number,
+        get: |c| json!(c.model.top_p),
+    },
+    Field {
+        path: "model.temperature",
+        kind: ValueType::Number,
+        get: |c| json!(c.model.temperature),
+    },
+    Field {
+        path: "model.image_read_mode",
+        kind: ValueType::Text,
+        get: |c| {
+            json!(
+                if c.model.image_read_mode == chat_core::config::ImageReadMode::Inline {
+                    "inline"
+                } else {
+                    "on_demand"
+                }
+            )
+        },
+    },
+    Field {
+        path: "model.input_modalities",
+        kind: ValueType::StringList,
+        get: |c| json!(c.model.input_modalities),
+    },
     Field {
         path: "timezone",
         kind: ValueType::Text,
@@ -117,7 +182,27 @@ fn view_response(body: Value, revision: &str) -> Response {
     response
 }
 
-pub(super) async fn view(State(state): State<AdminState>) -> ApiResponseWithEtag {
+fn configured_paths(source: &str) -> Vec<&'static str> {
+    let Ok(document) = source.parse::<DocumentMut>() else {
+        return Vec::new();
+    };
+    FIELDS
+        .iter()
+        .filter(|field| match field.path.split_once('.') {
+            Some((section, name)) => document
+                .get(section)
+                .and_then(|value| value.get(name))
+                .is_some(),
+            None => document.get(field.path).is_some(),
+        })
+        .map(|field| field.path)
+        .collect()
+}
+
+pub(super) async fn view(
+    State(state): State<AdminState>,
+    Extension(access): Extension<AdminAccess>,
+) -> ApiResponseWithEtag {
     let source = std::fs::read_to_string(&state.config_path).map_err(ApiError::internal)?;
     let revision = crate::digest(&source);
     let parsed = Config::parse(&source).ok();
@@ -126,6 +211,8 @@ pub(super) async fn view(State(state): State<AdminState>) -> ApiResponseWithEtag
         json!({
             "revision":revision, "active_revision":active_revision,
             "configured":parsed.as_ref().map(values),"effective":values(active),
+            "configured_paths":configured_paths(&source),
+            "can_write":access.can_write,
             "timezone_effective":active.social_contact.timezone,
             "pending_reload":revision != *active_revision,
             "pending_restart":parsed.as_ref().is_some_and(|candidate| crate::requires_restart(active,candidate)),
@@ -141,7 +228,7 @@ pub(super) async fn schema() -> ApiResponse {
         let secret = field.path == "persona.system_prompt";
         json!({
             "path":field.path,
-            "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Text=>"string" },
+            "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array",ValueType::Text=>"string" },
             "default":if secret { Value::Null } else {(field.get)(&defaults)},
             "redacted":secret,"reload":"hot"
         })
@@ -153,11 +240,13 @@ type ApiResponseWithEtag = Result<Response, ApiError>;
 
 fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(), ApiError> {
     for (key, value) in changes {
-        let invalid_field = || ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field");
         let field = FIELDS
             .iter()
             .find(|field| field.path == key)
-            .ok_or_else(invalid_field)?;
+            .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field"))?;
+        let invalid_field = || {
+            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field").with_field(field.path)
+        };
         let (table, name) = match key.split_once('.') {
             Some((section, name)) => {
                 let entry = document.entry(section).or_insert(Item::Table(Table::new()));
@@ -175,10 +264,22 @@ fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(),
         let data = match field.kind {
             ValueType::Bool => value.as_bool().map(toml_edit::value),
             ValueType::Integer => value.as_i64().map(toml_edit::value),
+            ValueType::Number => value.as_f64().map(toml_edit::value),
+            ValueType::StringList => value.as_array().and_then(|items| {
+                items
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<toml_edit::Array>>()
+                    .map(toml_edit::value)
+            }),
             ValueType::Text => value.as_str().map(toml_edit::value),
         }
         .ok_or_else(invalid_field)?;
         if let Some(original) = table.get_mut(name) {
+            let mut data = data;
+            if let (Some(old), Some(new)) = (original.as_value(), data.as_value_mut()) {
+                *new.decor_mut() = old.decor().clone();
+            }
             *original = data;
         } else {
             table.insert(name, data);
@@ -214,8 +315,14 @@ pub(super) async fn update(
         .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config"))?;
     apply(&mut document, &changes)?;
     let candidate = document.to_string();
-    let parsed = Config::parse(&candidate)
-        .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config"))?;
+    let parsed = Config::parse(&candidate).map_err(|message| {
+        let error = ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config");
+        let path = message.split_once(':').map(|(path, _)| path);
+        match FIELDS.iter().find(|field| Some(field.path) == path) {
+            Some(field) => error.with_field(field.path),
+            None => error,
+        }
+    })?;
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().expect("resolved config path"))
         .map_err(ApiError::internal)?;
     temp.write_all(candidate.as_bytes())

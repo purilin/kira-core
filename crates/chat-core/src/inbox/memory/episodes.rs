@@ -327,7 +327,7 @@ impl Inbox {
             let rows: Vec<(i64, String, String)> = sqlx::query_as(
                 "SELECT e.id,r.peer,r.relation FROM memory_relationship_edges r
                  JOIN live_memory_episodes e ON r.episode_id=e.id JOIN memory_jobs j ON j.job_id=r.job_id
-                 WHERE j.client_id=? AND j.account=? AND j.conversation=? AND r.actor=? AND r.ended_at_seq IS NULL
+                 WHERE j.client_id=? AND j.account=? AND j.conversation=? AND r.actor=? AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin
                  AND instr(?,lower(r.peer))>0 ORDER BY r.source_seq DESC LIMIT 1")
                 .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
                 .bind(actor).bind(&input).fetch_all(&self.0).await?;

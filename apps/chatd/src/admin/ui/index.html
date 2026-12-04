@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Kira Core 管理台</title>
+  <link rel="stylesheet" href="/admin/console.css">
+  <script src="/admin/console.js" defer></script>
+  <script src="/admin/memory.js" defer></script>
+</head>
+<body>
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M5 5l14 14M5 19 19 5"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-trace" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h4M5 10h9"/><circle cx="5" cy="5" r="2"/><rect x="14" y="7" width="7" height="6" rx="1"/><rect x="12" y="16" width="7" height="6" rx="1"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h7m4 0h5M4 12h3m4 0h9M4 18h11m4 0h1"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.4 15a8.8 8.8 0 0 1-11.5-11.5A8.9 8.9 0 1 0 20.4 15Z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8h3v3l-3 3h-3v3l-3 2"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/><rect x="10" y="10" width="4" height="4" rx="1"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-stack" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 5 9 5 9-5"/></symbol>
+  <symbol id="i-network" viewBox="0 0 24 24"><path d="m5 12 7-6m-7 6 7 6m0-12 7 6m-7 6 7-6"/><circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="6" r="2.2"/><circle cx="12" cy="18" r="2.2"/><circle cx="19" cy="12" r="2.2"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M7 3v6h9V3M7 21v-7h10v7"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M12 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h7m4-12 5 5-5 5m-7-5h12"/></symbol>
+</svg>
+<div class="shell">
+  <aside class="sidebar" aria-label="主导航">
+    <a class="brand" href="#settings">
+      <span class="brand-mark"><svg class="icon"><use href="#i-spark"/></svg></span>
+      <span><strong>Kira Core</strong><small>本地管理台</small></span>
+    </a>
+    <nav class="navigation">
+      <a href="#overview" data-view="overview"><svg class="icon"><use href="#i-grid"/></svg>运行概览</a>
+      <a href="#turns" data-view="turns"><svg class="icon"><use href="#i-trace"/></svg>回合调试</a>
+      <a href="#memories" data-view="memories"><svg class="icon"><use href="#i-stack"/></svg>记忆库</a>
+      <a href="#relationships" data-view="relationships"><svg class="icon"><use href="#i-network"/></svg>关系图谱</a>
+      <a href="#settings" data-view="settings"><svg class="icon"><use href="#i-sliders"/></svg>配置</a>
+    </nav>
+    <div class="sidebar-bottom">
+      <button id="connection-button" class="connection" type="button">
+        <span class="connection-icon"><svg class="icon"><use href="#i-terminal"/></svg></span>
+        <span><strong>管理接口</strong><small id="connection-state">未连接</small></span>
+        <svg class="icon connection-arrow"><use href="#i-chevron"/></svg>
+      </button>
+    </div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <div class="breadcrumb"><span>管理台</span><svg class="icon"><use href="#i-chevron"/></svg><strong id="breadcrumb">配置</strong></div>
+      <div class="toolbar">
+        <button id="access-badge" type="button" class="badge neutral" title="管理接口令牌"><span class="status-dot"></span>未连接</button>
+        <button id="refresh" class="icon-button" type="button" title="刷新数据" aria-label="刷新数据"><svg class="icon"><use href="#i-refresh"/></svg></button>
+        <button id="theme" class="icon-button" type="button" title="切换主题" aria-label="切换主题"><svg class="icon"><use href="#i-moon"/></svg></button>
+      </div>
+    </header>
+    <main id="main" tabindex="-1">
+      <div class="page-intro">
+        <div><h1 id="page-title">配置</h1><p id="page-summary">管理模型、回复节奏和记忆行为。</p></div>
+      </div>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <section id="disconnected" class="empty card">
+        <span class="empty-icon"><svg class="icon"><use href="#i-key"/></svg></span>
+        <h2>连接 Kira Core</h2>
+        <p>输入管理令牌后即可查看运行状态、调试回合和编辑配置。</p>
+        <button type="button" id="empty-connect" class="button primary">输入管理令牌</button>
+      </section>
+      <section id="settings-view" hidden>
+        <div class="settings-header">
+          <div class="search-wrap">
+            <svg class="icon"><use href="#i-search"/></svg>
+            <input id="settings-search" type="search" autocomplete="off" placeholder="搜索设置…" aria-label="搜索设置">
+            <kbd>/</kbd>
+          </div>
+          <label class="filter"><input type="checkbox" id="modified-only">仅看已设置</label>
+        </div>
+        <nav id="groups" class="groups" aria-label="配置分类"></nav>
+        <div class="settings-layout">
+          <div id="settings-content"></div>
+          <aside id="settings-status" class="settings-status"></aside>
+        </div>
+        <div id="save-bar" class="save-bar">
+          <span id="save-summary">没有待保存的更改</span>
+          <div>
+            <button type="button" id="discard" class="button secondary" disabled>撤销修改</button>
+            <button type="button" id="save" class="button primary" disabled><svg class="icon"><use href="#i-save"/></svg>保存配置</button>
+          </div>
+        </div>
+      </section>
+      <section id="overview-view" hidden></section>
+      <section id="memories-view" hidden></section>
+      <section id="relationships-view" hidden></section>
+      <section id="turns-view" hidden>
+        <div class="turn-toolbar">
+          <form id="turn-filter" class="turn-form" role="search" aria-label="筛选回合">
+            <input id="filter-platform" class="field-input" type="search" maxlength="128" placeholder="平台名称" aria-label="平台名称">
+            <input id="filter-conversation" class="field-input" type="search" maxlength="128" placeholder="会话 ID" aria-label="会话 ID">
+            <button type="submit" class="button secondary"><svg class="icon"><use href="#i-search"/></svg>筛选</button>
+          </form>
+          <form id="event-jump" class="turn-form" aria-label="按事件查看">
+            <input id="event-id" class="field-input" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="19" placeholder="入站事件 ID" aria-label="入站事件 ID" required>
+            <button type="submit" class="button secondary">查看事件</button>
+          </form>
+        </div>
+        <div class="turn-layout">
+          <div class="card turn-list">
+            <div class="panel-heading"><h2>最近回合</h2><button type="button" class="button secondary small" id="next-turns" hidden>加载更多</button></div>
+            <div id="turn-list"></div>
+          </div>
+          <div id="turn-detail" class="card turn-detail" aria-live="polite"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+<dialog id="connect-dialog" aria-labelledby="connect-title">
+  <form id="connect-form" method="dialog">
+    <div class="dialog-heading">
+      <span class="empty-icon"><svg class="icon"><use href="#i-key"/></svg></span>
+      <button class="icon-button" type="button" id="close-connect" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <h2 id="connect-title">连接管理接口</h2>
+    <p>用读令牌查看，或用写令牌修改配置。</p>
+    <label for="token">管理令牌</label>
+    <input type="password" id="token" autocomplete="off" required>
+    <p id="connect-error" class="dialog-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button id="disconnect" type="button" class="button secondary" hidden>断开连接</button>
+      <button id="connect-submit" type="submit" class="button primary">连接</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

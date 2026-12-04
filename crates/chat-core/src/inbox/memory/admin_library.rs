@@ -1,0 +1,593 @@
+//! Management access to stored memory and its provenance. This API is separate from model tools.
+
+use super::{Inbox, profile::valid_profile_value};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::SqliteConnection;
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminLibraryKind {
+    #[default]
+    Episode,
+    Fact,
+    History,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdminMemoryFilter {
+    pub kind: AdminLibraryKind,
+    pub platform: Option<String>,
+    pub account: Option<String>,
+    pub conversation: Option<String>,
+    pub query: Option<String>,
+    pub cursor: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+impl AdminMemoryFilter {
+    pub fn valid(&self) -> bool {
+        [
+            &self.platform,
+            &self.account,
+            &self.conversation,
+            &self.query,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| value.len() <= 256)
+    }
+
+    fn limit(&self) -> i64 {
+        i64::from(self.limit.unwrap_or(30).clamp(1, 100))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdminMemoryChange {
+    Fact {
+        expected_revision: i64,
+        value: String,
+    },
+    Episode {
+        expected_revision: i64,
+        topic: String,
+        summary: String,
+        importance: u8,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRelationshipChange {
+    pub expected_revision: i64,
+    pub peer: Option<String>,
+    pub relation: Option<String>,
+    #[serde(default)]
+    pub retire: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRelationshipCreate {
+    pub episode_id: i64,
+    pub peer: String,
+    pub relation: String,
+}
+
+#[derive(Debug)]
+pub enum AdminMemoryError {
+    Invalid,
+    NotFound,
+    Conflict,
+    Storage(sqlx::Error),
+}
+
+impl From<sqlx::Error> for AdminMemoryError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+type LibraryRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    Option<i64>,
+);
+type EdgeRow = (
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+);
+
+impl Inbox {
+    pub async fn admin_memory_scopes(&self) -> Result<Value, sqlx::Error> {
+        let entries: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT e.client_id,coalesce(c.label,e.client_id),e.account,e.payload ->> '$.conversation'
+             FROM events e LEFT JOIN clients c ON c.id=e.client_id
+             WHERE json_type(e.payload,'$.conversation')='text'
+             GROUP BY e.client_id,e.account,e.payload ->> '$.conversation'
+             ORDER BY max(e.seq) DESC LIMIT 300"
+        ).fetch_all(&self.0).await?;
+        Ok(
+            json!({"items": entries.into_iter().map(|(client,platform,account,conversation)|
+            json!({"client_id":client,"platform":platform,"account":account,"conversation":conversation})).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub async fn admin_memory_library(
+        &self,
+        filter: &AdminMemoryFilter,
+    ) -> Result<Value, sqlx::Error> {
+        let (kind, source) = match filter.kind {
+            AdminLibraryKind::Episode => ("episode",
+                "SELECT l.id,j.client_id,j.account,j.conversation,l.actor,l.topic,l.summary,l.created_ms,
+                    l.source_seqs,l.operator_revision,l.importance
+                 FROM live_memory_episodes l JOIN memory_jobs j USING(job_id)"),
+            AdminLibraryKind::Fact => ("fact",
+                "SELECT f.fact_id,f.client_id,f.account,f.conversation,f.actor,f.topic,f.value,
+                    f.valid_from_ms,json_array(f.source_seq),f.operator_revision,NULL
+                 FROM memory_facts f JOIN searchable_memory_events e ON e.seq=f.source_seq
+                 WHERE f.value<>'' AND f.ended_ms IS NULL
+                   AND (f.valid_until_ms IS NULL OR f.valid_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))"),
+            AdminLibraryKind::History => ("history",
+                "SELECT e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
+                    coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
+                    e.payload ->> '$.kind',
+                    coalesce((SELECT group_concat(CASE WHEN part.type='object' THEN
+                        CASE WHEN part.value ->> 'type'='text' THEN part.value ->> 'text' END END,' ')
+                        FROM json_each(e.payload,'$.content.parts') part WHERE part.key<32),
+                        e.payload ->> '$.content.text',e.payload ->> '$.content.summary',''),
+                    e.received_ms,json_array(e.seq),0,NULL
+                 FROM searchable_memory_events e
+                 WHERE e.payload ->> '$.kind' IN ('message','message.edit','interaction')"),
+        };
+        let rows: Vec<LibraryRow> = sqlx::query_as(&format!(
+            "WITH entries(id,client,account,room,actor,topic,body,at,sources,revision,importance) AS ({source})
+             SELECT e.id,coalesce(c.label,e.client),e.account,e.room,e.actor,e.topic,substr(e.body,1,1400),
+                    e.at,e.sources,e.revision,e.importance
+             FROM entries e LEFT JOIN clients c ON c.id=e.client
+             WHERE trim(e.body)<>'' AND (?1 IS NULL OR e.id<?1)
+               AND (?2 IS NULL OR e.client=?2 OR c.label=?2)
+               AND (?3 IS NULL OR e.account=?3) AND (?4 IS NULL OR e.room=?4)
+               AND instr(lower(e.topic || ' ' || e.body),lower(coalesce(?5,'')))>0
+             ORDER BY e.id DESC LIMIT ?6"
+        )).bind(filter.cursor).bind(&filter.platform).bind(&filter.account).bind(&filter.conversation)
+            .bind(&filter.query).bind(filter.limit()+1).fetch_all(&self.0).await?;
+        let limit = filter.limit() as usize;
+        let next = (rows.len() > limit).then(|| rows[limit - 1].0);
+        let mut items = Vec::new();
+        for (
+            id,
+            platform,
+            account,
+            conversation,
+            actor,
+            topic,
+            value,
+            time_ms,
+            sources,
+            revision,
+            importance,
+        ) in rows.into_iter().take(limit)
+        {
+            let sources: Vec<i64> =
+                serde_json::from_str(&sources).map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+            items.push(json!({"id":id,"kind":kind,"platform":platform,"account":account,"conversation":conversation,
+                "actor":actor,"topic":topic,"value":value,"time_ms":time_ms,"source_seqs":sources,
+                "revision":revision,"importance":importance}));
+        }
+        if matches!(filter.kind, AdminLibraryKind::History) && !items.is_empty() {
+            let ids: Vec<i64> = items
+                .iter()
+                .filter_map(|item| item["id"].as_i64())
+                .collect();
+            let replies: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT event_seq,substr(a.payload ->> '$.text',1,1024) FROM actions a
+                 JOIN events e ON e.seq=a.event_seq
+                 WHERE a.event_seq IN (SELECT value FROM json_each(?1)) AND a.status='succeeded'
+                   AND a.payload ->> '$.tool' IS NULL AND json_type(a.payload,'$.text')='text'
+                   AND a.payload ->> '$.client_id'=e.client_id AND a.payload ->> '$.account'=e.account
+                   AND a.payload ->> '$.conversation'=e.payload ->> '$.conversation'
+                 ORDER BY a.action_id LIMIT 300"
+            ).bind(json!(ids).to_string()).fetch_all(&self.0).await?;
+            for item in &mut items {
+                let id = item["id"].as_i64();
+                item["replies"] = json!(
+                    replies
+                        .iter()
+                        .filter(|(source, _)| Some(*source) == id)
+                        .map(|(_, text)| text)
+                        .take(8)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        Ok(json!({"items":items,"next_cursor":next}))
+    }
+
+    pub(crate) async fn admin_memory_revision(&self) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT coalesce(max(id),0) FROM memory_admin_edits")
+            .fetch_one(&self.0)
+            .await
+    }
+
+    pub(super) async fn record_admin_memory_snapshot(
+        conn: &mut SqliteConnection,
+        turn_id: i64,
+        revision: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO turn_memory_admin_snapshot VALUES (?,?) ON CONFLICT(turn_id)
+             DO UPDATE SET revision=min(revision,excluded.revision)",
+        )
+        .bind(turn_id)
+        .bind(revision)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn edit_admin_memory(
+        &self,
+        id: i64,
+        change: &AdminMemoryChange,
+    ) -> Result<i64, AdminMemoryError> {
+        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let (kind, revision) = match change {
+            AdminMemoryChange::Fact {
+                expected_revision,
+                value,
+            } => {
+                let value = value.trim();
+                let Some((key, audience, revision)): Option<(String, String, i64)> =
+                    sqlx::query_as(
+                        "SELECT f.topic_key,f.audience,f.operator_revision FROM memory_facts f
+                     JOIN searchable_memory_events e ON e.seq=f.source_seq
+                     WHERE f.fact_id=? AND f.value<>'' AND f.ended_ms IS NULL",
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                else {
+                    return Err(AdminMemoryError::NotFound);
+                };
+                if revision != *expected_revision {
+                    return Err(AdminMemoryError::Conflict);
+                }
+                if value.is_empty()
+                    || value.len() > 1024
+                    || (key.starts_with("dialogue.")
+                        && !valid_profile_value(&key, value, audience == "linked_private"))
+                {
+                    return Err(AdminMemoryError::Invalid);
+                }
+                sqlx::query("UPDATE memory_facts SET value=?,operator_revision=operator_revision+1 WHERE fact_id=?")
+                    .bind(value).bind(id).execute(&mut *tx).await?;
+                ("fact", revision)
+            }
+            AdminMemoryChange::Episode {
+                expected_revision,
+                topic,
+                summary,
+                importance,
+            } => {
+                let topic = topic.trim().to_lowercase();
+                let summary = summary.trim();
+                if topic.is_empty()
+                    || topic.len() > 96
+                    || summary.is_empty()
+                    || summary.len() > 512
+                    || !(1..=3).contains(importance)
+                {
+                    return Err(AdminMemoryError::Invalid);
+                }
+                let revision: Option<i64> = sqlx::query_scalar(
+                    "SELECT operator_revision FROM live_memory_episodes WHERE id=?",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let revision = revision.ok_or(AdminMemoryError::NotFound)?;
+                if revision != *expected_revision {
+                    return Err(AdminMemoryError::Conflict);
+                }
+                let changed = sqlx::query(
+                    "UPDATE memory_episodes AS source SET topic=?1,summary=?2,importance=?3,operator_revision=operator_revision+1
+                     WHERE source.id=?4 AND NOT EXISTS (SELECT 1 FROM memory_episodes other
+                      WHERE other.id<>source.id AND other.job_id=source.job_id AND other.actor=source.actor
+                        AND other.source_seq=source.source_seq AND other.topic=?1)"
+                ).bind(topic).bind(summary).bind(i64::from(*importance)).bind(id).execute(&mut *tx).await?;
+                if changed.rows_affected() == 0 {
+                    return Err(AdminMemoryError::Conflict);
+                }
+                ("episode", revision)
+            }
+        };
+        record_edit(&mut tx, kind, id).await?;
+        tx.commit().await?;
+        Ok(revision + 1)
+    }
+
+    pub async fn admin_relationships(
+        &self,
+        filter: &AdminMemoryFilter,
+    ) -> Result<Value, sqlx::Error> {
+        let rows: Vec<EdgeRow> = sqlx::query_as(
+            "SELECT r.id,r.episode_id,r.source_seq,coalesce(c.label,j.client_id),j.account,j.conversation,
+                    r.actor,r.peer,r.relation,j.client_id,r.operator_revision
+             FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
+             JOIN memory_jobs j ON j.job_id=r.job_id LEFT JOIN clients c ON c.id=j.client_id
+             WHERE r.ended_at_seq IS NULL AND NOT r.retired_by_admin
+               AND (?1 IS NULL OR j.client_id=?1 OR c.label=?1)
+               AND (?2 IS NULL OR j.account=?2)
+               AND (?3 IS NULL OR j.conversation=?3)
+               AND instr(lower(r.actor || ' ' || r.peer || ' ' || r.relation),lower(coalesce(?4,'')))>0
+             ORDER BY r.source_seq DESC,r.id DESC LIMIT ?5"
+        ).bind(&filter.platform).bind(&filter.account).bind(&filter.conversation).bind(&filter.query)
+            .bind(filter.limit()+1).fetch_all(&self.0).await?;
+        let limit = filter.limit() as usize;
+        let truncated = rows.len() > limit;
+        Ok(
+            json!({"truncated":truncated,"items":rows.into_iter().take(limit).map(
+            |(id,episode,source,platform,account,conversation,actor,peer,relation,client,revision)|
+                json!({"id":id,"episode_id":episode,"source_seq":source,"client_id":client,
+                    "platform":platform,"account":account,"conversation":conversation,
+                    "actor":actor,"peer":peer,"relation":relation,"revision":revision})
+        ).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub async fn add_admin_relationship(
+        &self,
+        change: &AdminRelationshipCreate,
+    ) -> Result<i64, AdminMemoryError> {
+        let (peer, relation) = relationship_fields(&change.peer, &change.relation)?;
+        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let Some((job, actor, source)): Option<(i64, String, i64)> = sqlx::query_as(
+            "SELECT l.job_id,l.actor,l.source_seq FROM live_memory_episodes l JOIN events e ON e.seq=l.source_seq
+             WHERE l.id=? AND l.actor<>'' AND e.payload ->> '$.conversation_kind'='direct'"
+        ).bind(change.episode_id).fetch_optional(&mut *tx).await? else { return Err(AdminMemoryError::NotFound); };
+        let id: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO memory_relationship_edges(job_id,actor,peer,relation,episode_id,source_seq,operator_revision)
+             SELECT ?1,?2,?3,?4,?5,?6,1
+             WHERE NOT EXISTS (SELECT 1 FROM memory_relationship_edges r WHERE r.job_id=?1 AND r.actor=?2
+                AND r.peer=?3 AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin)
+             ON CONFLICT DO NOTHING RETURNING id"
+        ).bind(job).bind(actor).bind(peer).bind(relation).bind(change.episode_id).bind(source)
+            .fetch_optional(&mut *tx).await?;
+        let id = id.ok_or(AdminMemoryError::Conflict)?;
+        record_edit(&mut tx, "episode", change.episode_id).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn edit_admin_relationship(
+        &self,
+        id: i64,
+        change: &AdminRelationshipChange,
+    ) -> Result<i64, AdminMemoryError> {
+        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let Some((episode, revision, peer, relation)): Option<(i64, i64, String, String)> =
+            sqlx::query_as(
+                "SELECT r.episode_id,r.operator_revision,r.peer,r.relation
+             FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
+             WHERE r.id=? AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Err(AdminMemoryError::NotFound);
+        };
+        if revision != change.expected_revision {
+            return Err(AdminMemoryError::Conflict);
+        }
+        let (peer, relation) = relationship_fields(
+            change.peer.as_deref().unwrap_or(&peer),
+            change.relation.as_deref().unwrap_or(&relation),
+        )?;
+        let result = sqlx::query(
+            "UPDATE OR IGNORE memory_relationship_edges AS source SET peer=?1,relation=?2,
+                retired_by_admin=?3,operator_revision=operator_revision+1 WHERE source.id=?4
+             AND (?3 OR NOT EXISTS (SELECT 1 FROM memory_relationship_edges r
+                WHERE r.id<>source.id AND r.job_id=source.job_id AND r.actor=source.actor
+                  AND r.peer=?1 AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin))",
+        )
+        .bind(peer)
+        .bind(relation)
+        .bind(change.retire)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(AdminMemoryError::Conflict);
+        }
+        record_edit(&mut tx, "episode", episode).await?;
+        tx.commit().await?;
+        Ok(revision + 1)
+    }
+}
+
+async fn record_edit(
+    conn: &mut SqliteConnection,
+    kind: &str,
+    source_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO memory_admin_edits(kind,source_id) VALUES (?,?)")
+        .bind(kind)
+        .bind(source_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn relationship_fields<'a>(
+    peer: &'a str,
+    relation: &'a str,
+) -> Result<(&'a str, &'a str), AdminMemoryError> {
+    let (peer, relation) = (peer.trim(), relation.trim());
+    if peer.is_empty()
+        || relation.is_empty()
+        || peer.len() > 64
+        || relation.len() > 64
+        || peer.chars().chain(relation.chars()).any(char::is_control)
+    {
+        return Err(AdminMemoryError::Invalid);
+    }
+    Ok((peer, relation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{event::Event, inbox::MemoryDependencies};
+
+    #[tokio::test]
+    async fn library_filters_edits_and_retires_edges_without_losing_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&temp.path().join("store.db")).await.unwrap();
+        let event: Event = serde_json::from_value(json!({
+            "account":"bot", "conversation":"private-room", "actor":"someone", "external_event_id":"1",
+            "kind":"message", "conversation_kind":"direct", "content":{"text":"小岚是我的同事"}
+        })).unwrap();
+        let seq = inbox.publish("adapter", &event).await.unwrap().seq;
+        let mut tx = inbox.0.begin().await.unwrap();
+        let job: i64 = sqlx::query_scalar(
+            "INSERT INTO memory_jobs(client_id,account,conversation,through_seq)
+            VALUES('adapter','bot','private-room',?) RETURNING job_id",
+        )
+        .bind(seq)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let episode: i64 = sqlx::query_scalar("INSERT INTO memory_episodes(job_id,actor,topic,summary,importance,created_ms,source_seqs,source_seq)
+            VALUES(?1,'someone','工作','小岚是同事',2,100,json_array(?2),?2) RETURNING id")
+            .bind(job).bind(seq).fetch_one(&mut *tx).await.unwrap();
+        let fact: i64 = sqlx::query_scalar("INSERT INTO memory_facts(source_seq,client_id,account,conversation,actor,topic,topic_key,value,
+            audience,valid_from_ms,revision) VALUES(?,'adapter','bot','private-room','someone','工作','工作','一同维护项目','conversation',100,1)
+            RETURNING fact_id").bind(seq).fetch_one(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES (?,'action_recorded')")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Inbox::record_memory_dependencies(
+            &mut tx,
+            seq,
+            &MemoryDependencies {
+                episodes: vec![episode],
+                facts: vec![fact],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!inbox.turn_memory_invalidated(seq).await.unwrap());
+
+        let mut filter = AdminMemoryFilter {
+            platform: Some("adapter".into()),
+            account: Some("bot".into()),
+            conversation: Some("private-room".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            inbox.admin_memory_library(&filter).await.unwrap()["items"][0]["source_seqs"],
+            json!([seq])
+        );
+        let edit = AdminMemoryChange::Episode {
+            expected_revision: 0,
+            topic: "工作".into(),
+            summary: "已经核对过的摘要".into(),
+            importance: 3,
+        };
+        assert_eq!(inbox.edit_admin_memory(episode, &edit).await.unwrap(), 1);
+        assert!(matches!(
+            inbox.edit_admin_memory(episode, &edit).await,
+            Err(AdminMemoryError::Conflict)
+        ));
+        assert!(inbox.turn_memory_invalidated(seq).await.unwrap());
+        assert_eq!(
+            inbox.admin_memory_library(&filter).await.unwrap()["items"][0]["value"],
+            "已经核对过的摘要"
+        );
+        assert_eq!(
+            inbox
+                .edit_admin_memory(
+                    fact,
+                    &AdminMemoryChange::Fact {
+                        expected_revision: 0,
+                        value: "项目已交接".into()
+                    }
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        filter.kind = AdminLibraryKind::Fact;
+        assert_eq!(
+            inbox.admin_memory_library(&filter).await.unwrap()["items"][0]["value"],
+            "项目已交接"
+        );
+
+        let edge = inbox
+            .add_admin_relationship(&AdminRelationshipCreate {
+                episode_id: episode,
+                peer: "小岚".into(),
+                relation: "同事".into(),
+            })
+            .await
+            .unwrap();
+        let change = AdminRelationshipChange {
+            expected_revision: 1,
+            peer: None,
+            relation: Some("协作者".into()),
+            retire: false,
+        };
+        assert_eq!(
+            inbox.edit_admin_relationship(edge, &change).await.unwrap(),
+            2
+        );
+        let graph = inbox.admin_relationships(&filter).await.unwrap();
+        assert_eq!(graph["items"][0]["source_seq"], seq);
+        assert_eq!(graph["items"][0]["relation"], "协作者");
+        let retire = AdminRelationshipChange {
+            expected_revision: 2,
+            peer: None,
+            relation: None,
+            retire: true,
+        };
+        assert_eq!(
+            inbox.edit_admin_relationship(edge, &retire).await.unwrap(),
+            3
+        );
+        assert_eq!(
+            inbox.admin_relationships(&filter).await.unwrap()["items"],
+            json!([])
+        );
+        filter.conversation = Some("other".into());
+        assert_eq!(
+            inbox.admin_memory_library(&filter).await.unwrap()["items"],
+            json!([])
+        );
+    }
+}
