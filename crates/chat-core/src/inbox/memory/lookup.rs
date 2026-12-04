@@ -17,6 +17,9 @@ pub struct GlobalMemoryQuery {
     pub actor: Option<String>,
     pub limit: Option<u32>,
     pub kind: Option<MemoryLookupKind>,
+    pub other_conversations: bool,
+    pub recent_minutes: Option<u32>,
+    pub linked_identity_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,30 +58,30 @@ impl Inbox {
         let history = !matches!(filters.kind, Some(MemoryLookupKind::Memory));
         let memory = !matches!(filters.kind, Some(MemoryLookupKind::History));
         let rows: Vec<LookupRow> = sqlx::query_as(
-            "WITH hits(kind,source_id,client_id,account,room,speaker,speaker_name,text,at) AS (
+            "WITH hits(kind,source_id,client_id,account,room,speaker,speaker_name,text,at,owner) AS (
                 SELECT 'event',e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
                     e.payload ->> '$.actor',e.payload ->> '$.actor_name',
                     COALESCE((SELECT group_concat(CASE WHEN p.type='object' THEN
                        CASE WHEN p.value ->> 'type'='text' THEN p.value ->> 'text' END END, ' ')
                      FROM json_each(e.payload,'$.content.parts') p WHERE p.key<32),
                      e.payload ->> '$.content.text',e.payload ->> '$.content.summary',''),
-                    e.received_ms
+                    e.received_ms,e.payload ->> '$.actor'
                 FROM searchable_memory_events e
                 WHERE ?1 AND e.payload ->> '$.kind' IN ('message','message.edit','interaction')
                 UNION ALL
                 SELECT 'event',e.seq,e.client_id,e.account,e.payload ->> '$.conversation','assistant',NULL,
-                    a.payload ->> '$.text',coalesce(a.completed_ms,e.received_ms)
+                    a.payload ->> '$.text',coalesce(a.completed_ms,e.received_ms),e.payload ->> '$.actor'
                 FROM searchable_memory_events e JOIN actions a ON a.event_seq=e.seq
                 WHERE ?1 AND a.status='succeeded' AND a.payload ->> '$.tool' IS NULL
                   AND a.payload ->> '$.client_id'=e.client_id AND a.payload ->> '$.account'=e.account
                   AND a.payload ->> '$.conversation'=e.payload ->> '$.conversation'
                 UNION ALL
                 SELECT 'episode',e.id,j.client_id,j.account,j.conversation,e.actor,NULL,
-                    e.topic || ' — ' || e.summary,e.created_ms
+                    e.topic || ' — ' || e.summary,e.created_ms,e.actor
                 FROM live_memory_episodes e JOIN memory_jobs j USING(job_id) WHERE ?2
                 UNION ALL
                 SELECT 'fact',f.fact_id,f.client_id,f.account,f.conversation,f.actor,NULL,
-                    f.topic || ' — ' || f.value,f.valid_from_ms
+                    f.topic || ' — ' || f.value,f.valid_from_ms,f.actor
                 FROM memory_facts f JOIN searchable_memory_events e ON e.seq=f.source_seq
                 WHERE ?2 AND f.ended_ms IS NULL AND f.value<>''
                   AND (f.valid_until_ms IS NULL OR f.valid_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))
@@ -89,10 +92,29 @@ impl Inbox {
                AND (?4 IS NULL OR h.client_id=?4 OR c.label=?4)
                AND (?5 IS NULL OR h.account=?5) AND (?6 IS NULL OR h.room=?6)
              AND (?7 IS NULL OR h.speaker=?7 OR lower(h.speaker_name)=lower(?7))
+             AND (NOT ?9 OR NOT EXISTS (
+                SELECT 1 FROM events current
+                WHERE current.seq=?10 AND current.client_id=h.client_id AND current.account=h.account
+                    AND current.payload ->> '$.conversation'=h.room
+             ))
+             AND (?11 IS NULL OR h.at>=CAST(unixepoch('subsec')*1000 AS INTEGER)-?11*60000)
+             AND (NOT ?12 OR EXISTS (
+                SELECT 1 FROM events current
+                JOIN memory_identities origin ON origin.client_id=current.client_id AND origin.account=current.account
+                    AND origin.conversation=current.payload ->> '$.conversation' AND origin.actor=current.payload ->> '$.actor'
+                JOIN memory_identities linked USING(person_id)
+                WHERE current.seq=?10 AND current.payload ->> '$.conversation_kind'='direct'
+                    AND linked.client_id=h.client_id AND linked.account=h.account
+                    AND linked.conversation=h.room AND linked.actor=h.owner
+             ))
              ORDER BY h.at DESC,h.source_id DESC LIMIT ?8"
         ).bind(history).bind(memory).bind(filters.query.as_deref().unwrap_or("").trim())
           .bind(&filters.platform).bind(&filters.account).bind(&filters.conversation).bind(&filters.actor)
-          .bind(filters.limit.unwrap_or(6).clamp(1,8)).fetch_all(&mut *tx).await?;
+          .bind(filters.limit.unwrap_or(6).clamp(1,8))
+          .bind(filters.other_conversations).bind(turn)
+          .bind(filters.recent_minutes.map(|minutes| minutes.clamp(1,120)))
+          .bind(filters.linked_identity_only)
+          .fetch_all(&mut *tx).await?;
         let mut entries = Vec::new();
         let mut remaining = 12 * 1024;
         let revision: i64 =
@@ -143,7 +165,7 @@ mod tests {
     async fn publish(db: &Inbox, client: &str, id: &str, text: &str) -> i64 {
         let event: Event = serde_json::from_value(json!({
             "account":"account","conversation":"room","actor":"member",
-            "external_event_id":id,"kind":"message","content":{"text":text}
+            "external_event_id":id,"kind":"message","conversation_kind":"direct","content":{"text":text}
         }))
         .unwrap();
         db.publish(client, &event).await.unwrap().seq
@@ -177,6 +199,40 @@ mod tests {
         assert!(entries.iter().any(|entry| entry["actor"] == "assistant"));
         assert!(db.action_uses_global_memory(action).await.unwrap());
         assert!(!db.turn_memory_invalidated(local).await.unwrap());
+
+        let unrelated = publish(&db, "unrelated", "third", "a different person").await;
+        let window = GlobalMemoryQuery {
+            kind: Some(MemoryLookupKind::History),
+            other_conversations: true,
+            recent_minutes: Some(15),
+            linked_identity_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            db.global_memory_search(action, &window).await.unwrap()["entries"],
+            json!([])
+        );
+        sqlx::raw_sql(
+            "INSERT INTO memory_identities VALUES ('remote','account','room','member','person');
+             INSERT INTO memory_identities VALUES ('local','account','room','member','person');",
+        )
+        .execute(&db.0)
+        .await
+        .unwrap();
+        let data = db.global_memory_search(action, &window).await.unwrap();
+        let entries = data["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry["source_id"] == foreign));
+        assert!(entries.iter().all(|entry| entry["source_id"] != unrelated));
+        sqlx::query("UPDATE events SET received_ms=0 WHERE seq=?")
+            .bind(foreign)
+            .execute(&db.0)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.global_memory_search(action, &window).await.unwrap()["entries"],
+            json!([])
+        );
 
         let retract: Event = serde_json::from_value(json!({
             "account":"account","conversation":"room","actor":"member","external_event_id":"withdraw",

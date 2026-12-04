@@ -864,12 +864,14 @@ fn global_memory_spec() -> ToolSpec {
     ToolSpec {
         id: GLOBAL_MEMORY_TOOL.into(), category: "memory".into(),
         description: "Search saved conversations, memories and confirmed replies across accounts and platforms.".into(),
-        usage: "Use for other chats or platforms. Filter by platform, account, conversation, speaker ID or display name (actor), or kind if helpful. Omitting query returns recent entries.".into(),
+        usage: "For explicit requests about what was just said elsewhere, use kind=history, other_conversations=true, and recent_minutes (for example 15). In private chat, linked_identity_only refers to the current speaker's explicitly linked accounts. Filter by platform, account, conversation or speaker when known. Omit query unless you know a keyword from the original message. Use results only for the requested recall.".into(),
         effect: EffectKind::Read, min_role: None,
         input_schema: json!({"type":"object","properties":{
             "query":{"type":"string","maxLength":256},"platform":{"type":"string","maxLength":256},
             "account":{"type":"string","maxLength":256},"conversation":{"type":"string","maxLength":256},
-            "actor":{"type":"string","maxLength":256},"kind":{"type":"string","enum":["history","memory"]},"limit":{"type":"integer","minimum":1,"maximum":8}
+            "actor":{"type":"string","maxLength":256},"kind":{"type":"string","enum":["history","memory"]},"limit":{"type":"integer","minimum":1,"maximum":8},
+            "other_conversations":{"type":"boolean"},"recent_minutes":{"type":"integer","minimum":1,"maximum":120},
+            "linked_identity_only":{"type":"boolean"}
         },"additionalProperties":false}),
         output_schema: json!({"type":"object"}),
     }
