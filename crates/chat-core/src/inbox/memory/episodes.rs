@@ -6,18 +6,6 @@ use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
 const DAY: i64 = 86_400_000;
-const INTERESTS: &[(&str, &[&str])] = &[
-    (
-        "astronomy",
-        &["观星", "流星", "星空", "天很清", "astronomy", "stargazing"],
-    ),
-    ("outdoors", &["徒步", "露营", "散步", "outdoors", "hiking"]),
-    ("music", &["音乐", "歌曲", "乐器", "music", "song"]),
-    ("cooking", &["做饭", "食谱", "烹饪", "cooking", "recipe"]),
-    ("reading", &["读书", "小说", "书单", "books", "reading"]),
-    ("games", &["游戏", "联机", "游戏机", "gaming", "game"]),
-];
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consolidation {
@@ -36,6 +24,7 @@ pub struct Episode {
     familiar: Option<bool>,
     follow_up_closed: Option<i64>,
     relationship: Option<Relationship>,
+    personal_interest: Option<Fact>,
 }
 
 #[derive(Deserialize)]
@@ -230,18 +219,41 @@ impl Inbox {
                     Inbox::complete_follow_up(conn, last, follow_up, now_ms).await?;
                 }
             }
-            if let Some(label) = item.interest.as_deref()
-                && let Some((_, cues)) = INTERESTS.iter().find(|(valid, _)| *valid == label)
-                && claim.evidence.iter().any(|e| {
-                    sources.contains(&e.seq)
-                        && cues.iter().any(|cue| e.text.to_lowercase().contains(cue))
-                })
+            let evidence: Vec<_> = claim
+                .evidence
+                .iter()
+                .filter(|entry| sources.contains(&entry.seq))
+                .map(|entry| entry.text.as_str())
+                .collect();
+            if let Some(proposed) = &item.interest
+                && let Some(label) = super::labels::resolve_label(conn, proposed, &evidence).await?
             {
                 sqlx::query("INSERT INTO memory_interests VALUES (?,?)")
                     .bind(id)
                     .bind(label)
                     .execute(&mut *conn)
                     .await?;
+            }
+            if direct
+                && let Some(interest) = &item.personal_interest
+                && sources.contains(&interest.source_seq)
+                && let Some(source) = claim.evidence.iter().find(|e| e.seq == interest.source_seq)
+                && let Some(value) = grounded_excerpt(&source.text, &interest.value)
+                && let Some(label) =
+                    super::labels::resolve_label(conn, &interest.topic, &[value]).await?
+            {
+                Inbox::save_memory_fact(
+                    conn,
+                    interest.source_seq,
+                    &MemoryProposal {
+                        topic: format!("interest: {}", label.trim_start_matches('~')),
+                        value: value.to_owned(),
+                        share_with_linked_dm: false,
+                        ttl_days: None,
+                    },
+                    now_ms,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -287,21 +299,20 @@ impl Inbox {
                     && (!direct || e.actor == event.actor)
             })
         {
-            let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
-                "SELECT e.id,e.topic,e.summary,e.created_ms FROM live_memory_episodes e JOIN memory_jobs j USING(job_id)
-                 WHERE j.client_id=? AND j.account=? AND j.conversation=? AND e.actor=?
-                 AND (e.created_ms>=? - (CASE WHEN e.importance=3 THEN 7776000000 ELSE 2592000000 END)
-                      OR (? AND (e.importance=3 OR e.created_ms>=? - 15552000000)))
-                 ORDER BY e.importance DESC,e.created_ms DESC LIMIT 100")
+            let rows: Vec<(i64, String, String, i64, bool)> = sqlx::query_as(
+                "SELECT e.id,e.topic,e.summary,e.created_ms,EXISTS(SELECT 1 FROM memory_interests i
+                    WHERE i.episode_id=e.id AND ((i.label GLOB '~*' AND instr(?7,substr(i.label,2))>0) OR EXISTS(
+                        SELECT 1 FROM memory_labels l JOIN memory_label_aliases a ON a.label_id=l.id
+                        WHERE l.id=i.label AND l.enabled AND instr(?7,a.alias)>0)))
+                    FROM live_memory_episodes e JOIN memory_jobs j USING(job_id)
+                 WHERE j.client_id=?1 AND j.account=?2 AND j.conversation=?3 AND e.actor=?4
+                 AND (e.created_ms>=?5 - (CASE WHEN e.importance=3 THEN 7776000000 ELSE 2592000000 END)
+                      OR (?6 AND (e.importance=3 OR e.created_ms>=?5 - 15552000000)))
+                 ORDER BY (instr(?7,e.topic)>0) DESC,5 DESC,e.importance DESC,e.created_ms DESC LIMIT 100")
                 .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(actor)
                 .bind(now_ms).bind(asks_past).bind(now_ms).fetch_all(&self.0).await?;
-            for (id, topic, summary, time) in rows {
-                if input.contains(&topic)
-                    || INTERESTS.iter().any(|(label, cues)| {
-                        (*label == topic || cues.iter().any(|cue| topic.contains(cue)))
-                            && cues.iter().any(|cue| input.contains(cue))
-                    })
-                {
+            for (id, topic, summary, time, topic_match) in rows {
+                if input.contains(&topic) || topic_match {
                     context.push(HistoryItem { role: "remembered_episode",
                         content: json!({"summary":summary,"occurred_ms":time,"usage":"Mention only if relevant, as a past event."}) });
                     deps.push(id);
@@ -329,51 +340,39 @@ impl Inbox {
             }
         }
 
-        if context.len() < 2 && (asks_past || turn_id.rem_euclid(5) == 0) {
-            let row: Option<(i64, String, i64)> = sqlx::query_as(
-                "SELECT e.id,e.summary,e.created_ms FROM live_memory_episodes e JOIN memory_jobs j USING(job_id)
+        if context.len() < 2 {
+            let shared: Option<(i64, String, i64, bool)> = sqlx::query_as(
+                "SELECT e.id,CASE WHEN ?6 AND instr(?4,e.topic)>0 THEN e.summary
+                    ELSE coalesce(l.name,e.topic) END,e.created_ms,(?6 AND instr(?4,e.topic)>0)
+                 FROM live_memory_episodes e JOIN memory_jobs j USING(job_id)
+                 LEFT JOIN memory_interests tag ON tag.episode_id=e.id
+                 LEFT JOIN memory_labels l ON l.id=tag.label AND l.enabled
                  WHERE e.shareable AND (j.client_id,j.account,j.conversation)<>(?1,?2,?3)
-                   AND instr(?4,e.topic)>0 AND (e.created_ms>=?5 OR (?6 AND e.importance=3))
-                   AND NOT EXISTS (
-                       SELECT 1 FROM turn_memory_episodes d JOIN events current ON current.seq=d.turn_id
-                       WHERE d.episode_id=e.id AND current.client_id=?1 AND current.account=?2
-                         AND current.payload ->> '$.conversation'=?3 AND current.seq<>?7 AND current.received_ms>=?8
+                   AND (e.created_ms>=?5 OR (?6 AND e.importance=3))
+                   AND ((?6 AND instr(?4,e.topic)>0) OR EXISTS (
+                       SELECT 1 FROM memory_label_aliases a WHERE a.label_id=l.id AND instr(?4,a.alias)>0))
+                   AND NOT EXISTS(
+                     SELECT 1 FROM turn_memory_episodes d JOIN events target ON target.seq=d.turn_id
+                     JOIN memory_episodes prior ON prior.id=d.episode_id JOIN memory_jobs src ON src.job_id=prior.job_id
+                     WHERE target.client_id=?1 AND target.account=?2 AND target.payload ->> '$.conversation'=?3
+                       AND (src.client_id,src.account,src.conversation)<>(?1,?2,?3)
+                       AND target.seq<>?7 AND target.received_ms>=?8
                    )
-                 ORDER BY e.importance DESC,e.created_ms DESC LIMIT 1")
-                .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(&input)
-                .bind(now_ms-30*DAY).bind(asks_past).bind(turn_id).bind(if asks_past { i64::MAX } else { now_ms-DAY })
-                .fetch_optional(&self.0).await?;
-            if let Some((id, summary, time)) = row {
-                context.push(HistoryItem { role: "shared_episode",
-                    content: json!({"summary":summary,"occurred_ms":time,"usage":"An authorized shared recollection. Mention only if useful."}) });
+                 ORDER BY e.importance DESC,e.created_ms DESC LIMIT 1"
+            ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(&input)
+             .bind(now_ms-30*DAY).bind(asks_past).bind(turn_id).bind(now_ms-DAY).fetch_optional(&self.0).await?;
+            if let Some((id, text, time, explicit_recall)) = shared {
+                let role = if explicit_recall {
+                    "shared_episode"
+                } else {
+                    "shared_interest"
+                };
+                context.push(HistoryItem { role, content: if explicit_recall {
+                    json!({"summary":text,"occurred_ms":time,"usage":"An authorized shared recollection. Use only if relevant."})
+                } else {
+                    json!({"theme":text,"usage":"A possible association. It implies no personal event or identity."})
+                } });
                 deps.push(id);
-            }
-        }
-
-        if !asks_past && turn_id.rem_euclid(5) == 0 {
-            for (label, _) in INTERESTS
-                .iter()
-                .filter(|(_, cues)| cues.iter().any(|cue| input.contains(cue)))
-            {
-                let ids: Vec<i64> = sqlx::query_scalar(
-                    "SELECT max(e.id) FROM live_memory_episodes e JOIN memory_interests i ON i.episode_id=e.id
-                     WHERE i.label=? AND e.created_ms>=? GROUP BY e.job_id ORDER BY max(e.id) DESC LIMIT 4")
-                    .bind(label).bind(now_ms - 30*DAY).fetch_all(&self.0).await?;
-                if !ids.is_empty() {
-                    let already: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM turn_memory_episodes d JOIN memory_interests i ON i.episode_id=d.episode_id
-                         JOIN events e ON e.seq=d.turn_id WHERE e.client_id=? AND e.account=?
-                         AND e.payload ->> '$.conversation'=? AND i.label=? AND e.seq<>? AND e.received_ms>=?)")
-                        .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
-                        .bind(label).bind(turn_id).bind(now_ms-DAY).fetch_one(&self.0).await?;
-                    if already {
-                        continue;
-                    }
-                    context.push(HistoryItem { role: "shared_interest",
-                        content: json!({"theme":label,"usage":"A possible association. Only use it when it naturally fits. It implies no personal event or identity."}) });
-                    deps.extend(ids);
-                    break;
-                }
             }
         }
         let mut available = 1024usize;
@@ -422,14 +421,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_experiences_contribute_only_a_relevant_shared_interest() {
+    async fn shared_experiences_contribute_only_a_relevant_shared_interest() {
         let dir = tempfile::tempdir().unwrap();
         let inbox = Inbox::open(&dir.path().join("memory.db")).await.unwrap();
         let now = jiff::Timestamp::now().as_millisecond();
         for room in ["first", "second"] {
             let event: Event = serde_json::from_value(json!({
                 "account":"bot","conversation":room,"actor":"friend","external_event_id":room,
-                "kind":"message","conversation_kind":"direct","content":{"text":"我们聊了观星"}
+                "kind":"message","conversation_kind":"direct","share_memory":room=="first","content":{"text":"我们聊了观星"}
             }))
             .unwrap();
             let seq = inbox.publish("client", &event).await.unwrap().seq;
@@ -480,7 +479,7 @@ mod tests {
             .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content["theme"], "astronomy");
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.len(), 1);
         assert!(!items[0].content.to_string().contains("私人"));
         let (items, _) = inbox
             .episodic_context(&scope, &[query("快递到了吗")], 10, now)

@@ -240,6 +240,7 @@ impl Default for Turn {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Memory {
+    pub cross_conversation_search: bool,
     pub semantic_calls_per_day: u32,
 }
 

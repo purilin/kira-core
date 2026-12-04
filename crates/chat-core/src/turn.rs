@@ -519,6 +519,12 @@ where
         });
     let mut memory_dependencies = MemoryDependencies::default();
     let now = jiff::Timestamp::now().as_millisecond();
+    recent.extend(
+        inbox
+            .recent_observations(&origin, pending.seq, now, &mut memory_dependencies)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
     let (episodes, ids) = inbox
         .episodic_context(&origin, &unread, pending.seq, now)
         .await
@@ -538,21 +544,17 @@ where
     memory_dependencies.episodes = ids;
     recent.extend(episodes);
     if direct_chat {
-        let profile = inbox
-            .dialogue_profile(&origin, &pending.event.actor, now)
-            .await
-            .map_err(|e| e.to_string())?;
-        if !profile.is_empty() {
-            let mut preferences = serde_json::Map::new();
-            for (id, key, value) in profile {
-                memory_dependencies.facts.push(id);
-                preferences.insert(key, json!(value));
-            }
-            recent.push(HistoryItem {
-                role: "dialogue_profile",
-                content: Value::Object(preferences),
-            });
-        }
+        recent.extend(
+            inbox
+                .private_memory_context(
+                    &origin,
+                    &pending.event.actor,
+                    now,
+                    &mut memory_dependencies,
+                )
+                .await
+                .map_err(|e| e.to_string())?,
+        );
         let query = unread
             .iter()
             .map(|event| {
@@ -655,6 +657,21 @@ where
     if exchanges.is_empty() && config.turn.max_visible_tools >= 5 {
         let text = pending.event.content.to_string().to_lowercase();
         let desired = [
+            (
+                crate::inbox::GLOBAL_MEMORY_TOOL,
+                &[
+                    "跨会话",
+                    "跨平台",
+                    "其他平台",
+                    "别的会话",
+                    "另一个号",
+                    "小号",
+                    "别人和你",
+                    "across conversations",
+                    "another platform",
+                    "other chat",
+                ][..],
+            ),
             (
                 "history_search",
                 &[

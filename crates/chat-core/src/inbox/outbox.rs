@@ -1,4 +1,4 @@
-use super::{Inbox, PendingEvent};
+use super::{Inbox, MemoryDependencies, PendingEvent};
 use crate::{
     media::MAX_PARTS_PER_EVENT,
     turn::{Action, ActionStatus},
@@ -47,7 +47,10 @@ impl Inbox {
             "SELECT EXISTS (SELECT 1 FROM actions a
                 WHERE a.action_id = ? AND (a.event_seq IN (SELECT event_seq FROM blocked_contact_claims)
                     OR EXISTS (SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq)))",
+                UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq)))",
         )
         .bind(action_id)
         .fetch_one(&self.0)
@@ -59,6 +62,7 @@ impl Inbox {
         trigger: &PendingEvent,
         step: Option<&crate::model::ModelStep>,
         send: Option<(&str, String)>,
+        dependencies: &MemoryDependencies,
     ) -> Result<bool, sqlx::Error> {
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let current: bool = sqlx::query_scalar(
@@ -73,6 +77,15 @@ impl Inbox {
         };
         let mut recorded = false;
         if let Some((id, text)) = send.filter(|_| current) {
+            Self::record_memory_dependencies(&mut txn, trigger.seq, dependencies).await?;
+            if Self::has_invalid_memory(&mut txn, trigger.seq).await? {
+                sqlx::query("UPDATE turns SET outcome='memory_source_invalid' WHERE event_seq=?")
+                    .bind(trigger.seq)
+                    .execute(&mut *txn)
+                    .await?;
+                txn.commit().await?;
+                return Ok(false);
+            }
             let payload = serde_json::json!({
                 "client_id": trigger.client_id, "account": trigger.event.account,
                 "conversation": trigger.event.conversation, "text": text
@@ -194,6 +207,9 @@ impl Inbox {
               ) OR EXISTS (
                 SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
+                UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
               ))",
         ).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
         sqlx::query(

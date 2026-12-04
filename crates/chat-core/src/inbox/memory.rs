@@ -1,5 +1,11 @@
+mod dynamic;
+pub use dynamic::{DialogueGuidance, GuidanceError, GuidanceUpdate};
 mod episodes;
 mod interaction;
+mod labels;
+pub use labels::{LabelMerge, MemoryLabel};
+mod lookup;
+pub use lookup::{GLOBAL_MEMORY_TARGET, GLOBAL_MEMORY_TOOL, GlobalMemoryQuery};
 mod profile;
 pub use episodes::Consolidation;
 use interaction::PrivateInteraction;
@@ -69,6 +75,8 @@ pub struct MemorySummary {
 
 #[derive(Default)]
 pub(crate) struct MemoryDependencies {
+    pub(crate) guidance: Option<i64>,
+    pub(crate) observations: Vec<i64>,
     pub(crate) facts: Vec<i64>,
     pub(crate) summary: Option<(i64, i64)>,
     pub(crate) episodes: Vec<i64>,
@@ -85,12 +93,12 @@ pub struct SemanticMemoryClaim {
     interaction: Option<PrivateInteraction>,
     pub evidence: Vec<SemanticEvidence>,
     pub follow_ups: Vec<(i64, String)>,
+    labels: Vec<(String, String, String)>,
 }
 
 impl SemanticMemoryClaim {
     pub fn model_input(&self) -> serde_json::Value {
-        let mut input =
-            serde_json::json!({"evidence": self.evidence, "open_follow_ups": self.follow_ups});
+        let mut input = serde_json::json!({"evidence": self.evidence, "open_follow_ups": self.follow_ups, "label_candidates": self.labels.iter().map(|(id,name,description)| serde_json::json!({"id":id,"name":name,"description":description})).collect::<Vec<_>>()});
         if let Some(interaction) = &self.interaction {
             input["private_interaction"] = serde_json::json!(interaction);
         }
@@ -151,6 +159,7 @@ const PRIVATE_ACTOR: &str = "
        FROM events observed WHERE observed.client_id=?1 AND observed.account=?2
           AND json_extract(observed.payload,'$.conversation')=?3
           AND observed.payload ->> '$.conversation_kind' IS NOT NULL
+          AND observed.payload ->> '$.kind' != 'host.contact'
        ORDER BY observed.seq DESC LIMIT 1)";
 const JOB_FIELDS: &str = "job_id,through_seq,processed_seq,semantic_seq,attempts,next_attempt_ms,lease_until_ms,last_error";
 
@@ -534,6 +543,19 @@ impl Inbox {
         } else {
             Vec::new()
         };
+        let words = evidence
+            .iter()
+            .map(|entry| entry.text.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let labels = sqlx::query_as(
+            "SELECT l.id,l.name,l.description FROM memory_labels l
+            JOIN memory_label_aliases a ON a.label_id=l.id WHERE l.enabled AND instr(?1,a.alias)>0
+            GROUP BY l.id ORDER BY max(length(a.alias)) DESC,l.id LIMIT 8",
+        )
+        .bind(words)
+        .fetch_all(&mut *txn)
+        .await?;
         let token: String = sqlx::query_scalar(
             "UPDATE memory_jobs SET attempts=attempts+1,lease_until_ms=?1,lease_token=hex(randomblob(16))
              WHERE job_id=?2 RETURNING lease_token",
@@ -549,6 +571,7 @@ impl Inbox {
             evidence,
             interaction,
             follow_ups,
+            labels,
         }))
     }
 
@@ -668,6 +691,20 @@ impl Inbox {
         turn_id: i64,
         dependencies: &MemoryDependencies,
     ) -> Result<(), sqlx::Error> {
+        if let Some(id) = dependencies.guidance {
+            sqlx::query("INSERT OR IGNORE INTO turn_dialogue_guidance VALUES (?,?)")
+                .bind(turn_id)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        for source in &dependencies.observations {
+            sqlx::query("INSERT OR IGNORE INTO turn_recent_observations VALUES (?,?)")
+                .bind(turn_id)
+                .bind(source)
+                .execute(&mut *conn)
+                .await?;
+        }
         for id in &dependencies.facts {
             sqlx::query("INSERT OR IGNORE INTO turn_memory_facts(turn_id,fact_id) VALUES(?1,?2)")
                 .bind(turn_id)
@@ -693,7 +730,7 @@ impl Inbox {
         conn: &mut SqliteConnection,
         turn_id: i64,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_episodes WHERE turn_id=?1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_episodes WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_guidance WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_observations WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_global_memory WHERE turn_id=?1)")
             .bind(turn_id)
             .fetch_one(conn)
             .await
@@ -804,6 +841,8 @@ mod tests {
             &mut txn,
             target,
             &MemoryDependencies {
+                guidance: None,
+                observations: Vec::new(),
                 facts: vec![cross[0].fact_id],
                 summary: None,
                 episodes: Vec::new(),

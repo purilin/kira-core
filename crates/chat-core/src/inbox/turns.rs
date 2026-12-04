@@ -95,7 +95,9 @@ impl Inbox {
         if !stale {
             Self::record_memory_dependencies(&mut txn, seq, memory_dependencies).await?;
         }
-        let memory_invalid = if !memory_dependencies.facts.is_empty()
+        let memory_invalid = if !memory_dependencies.observations.is_empty()
+            || memory_dependencies.guidance.is_some()
+            || !memory_dependencies.facts.is_empty()
             || memory_dependencies.summary.is_some()
             || !memory_dependencies.episodes.is_empty()
             || step_no > 0

@@ -25,3 +25,22 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 `GET /admin/v1/events?after=ID` 提供带游标的 SSE。客户端也可用 `Last-Event-ID` 续读。
 管理护栏要求在 fetch 流上附 Bearer 凭据。历史窗口有界，游标超出时收到 `reset`，
 随后可重新读取快照。浏览器同时打开过多流会返回 503。
+
+## 常驻提示与兴趣目录
+
+- GET /admin/v1/memory/guidance 接受 client_id、account、conversation、actor 四个查询参数，返回最多 20 条修订。PUT 使用 identity、expected_revision 和 body。首次写入用 expected_revision 为 0，修改时使用当前版本。body 为 null 时停用。并发修改返回 409。
+- GET /admin/v1/memory/labels 返回目录。PUT 接受 id、name、description、enabled、aliases。id 是稳定的 ASCII 标识，展示名和别名可用中文。POST /admin/v1/memory/labels/merge 接受 from 和 into，将旧关联和别名并入目标。
+- CLI 提供 chatd memory guidance get|put JSON_FILE 和 chatd memory labels [put|merge JSON_FILE]。写入入口与现有管理权分离于平台接入令牌。
+
+设置常驻提示的 PUT 请求示例，client_id 可从 chatd inspect event ID 的事件记录查到。
+
+    {
+      "identity": {
+        "scope": {"client_id":"adapter-id","account":"bot","conversation":"dm-id"},
+        "actor":"person-id"
+      },
+      "expected_revision":0,
+      "body":"与我讨论代码时直接讲结论，必要时再展开。"
+    }
+
+通过管理配置或 TOML 修改 [memory].cross_conversation_search 可控制显式的全局记忆搜索。默认关闭，启用后模型可以查询 Core 保存的所有平台、账号和会话。该开关会向所有会话开放这项查询。

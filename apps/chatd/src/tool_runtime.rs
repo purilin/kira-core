@@ -5,6 +5,7 @@ use crate::{
     platforms::{PlatformSessions, UPLOAD_TIMEOUT},
     workspace::Workspace,
 };
+use chat_core::inbox::{GLOBAL_MEMORY_TARGET, GLOBAL_MEMORY_TOOL, GlobalMemoryQuery};
 use chat_core::{
     catalog::{
         Catalog, CatalogTool, EffectKind, PlatformActivity, Scope, ToolSpec, matches_schema,
@@ -51,6 +52,10 @@ impl ToolRuntime {
 
     pub(crate) fn search_enabled(&self) -> bool {
         self.search.is_some()
+    }
+
+    fn global_memory_enabled(&self) -> bool {
+        self.settings.borrow().memory.cross_conversation_search
     }
 
     async fn authorize_action(&self, action: &mut Action) -> bool {
@@ -161,6 +166,42 @@ impl ToolRuntime {
     }
 
     pub(crate) async fn dispatch(&self, mut action: Action) -> ActionStatus {
+        if action.client_id == GLOBAL_MEMORY_TARGET {
+            if !self.global_memory_enabled()
+                || action.tool.as_deref() != Some(GLOBAL_MEMORY_TOOL)
+                || action.effect != Some(EffectKind::Read)
+            {
+                return ActionStatus::RejectedWith(json!({"code":"memory_search_disabled"}));
+            }
+            let spec = global_memory_spec();
+            let Some(filters) = action
+                .arguments
+                .filter(|args| matches_schema(args, &spec.input_schema))
+                .and_then(|args| serde_json::from_value::<GlobalMemoryQuery>(args).ok())
+            else {
+                return ActionStatus::RejectedWith(json!({"code":"invalid_arguments"}));
+            };
+            return match self
+                .inbox
+                .global_memory_search(action.action_id, &filters)
+                .await
+            {
+                Ok(data) if self.global_memory_enabled() => {
+                    ActionStatus::checked_output(data, &spec.output_schema)
+                }
+                Ok(_) => ActionStatus::RejectedWith(json!({"code":"memory_search_disabled"})),
+                Err(_) => ActionStatus::RejectedWith(json!({"code":"memory_search_failed"})),
+            };
+        }
+        if !self.global_memory_enabled()
+            && action.effect != Some(EffectKind::Read)
+            && !matches!(
+                self.inbox.action_uses_global_memory(action.action_id).await,
+                Ok(false)
+            )
+        {
+            return ActionStatus::RejectedWith(json!({"code":"memory_search_disabled"}));
+        }
         if !self.authorize_action(&mut action).await {
             return ActionStatus::RejectedWith(json!({"code":"permission_denied"}));
         }
@@ -469,6 +510,12 @@ impl CatalogProvider for ToolRuntime {
             if result["data"].is_null() {
                 continue;
             }
+            if action.client_id == GLOBAL_MEMORY_TARGET {
+                if !self.global_memory_enabled() {
+                    *result = json!({"status":"memory_search_disabled","data":null});
+                }
+                continue;
+            }
             let target = action.target();
             let managed = self
                 .inbox
@@ -598,7 +645,9 @@ impl CatalogProvider for ToolRuntime {
         let policy = self.settings.borrow().permissions.internal.clone();
         let mut visible = Vec::new();
         for tool in catalog.tools {
-            let allowed = if tool.target.client_id.starts_with("host:")
+            let allowed = if tool.target.client_id == GLOBAL_MEMORY_TARGET {
+                self.global_memory_enabled()
+            } else if tool.target.client_id.starts_with("host:")
                 || tool.target.client_id.starts_with("plugin:")
             {
                 let write_allowed = tool.spec.id != Workspace::SAVE_ATTACHMENT
@@ -684,6 +733,17 @@ impl CatalogProvider for ToolRuntime {
             },
             spec: history_spec(),
         });
+        if self.global_memory_enabled() {
+            tools.push(CatalogTool {
+                model_name: GLOBAL_MEMORY_TOOL.into(),
+                platform: "memory".into(),
+                target: Scope {
+                    client_id: GLOBAL_MEMORY_TARGET.into(),
+                    ..scope.clone()
+                },
+                spec: global_memory_spec(),
+            });
+        }
         if self.search.is_some() {
             tools.push(CatalogTool {
                 model_name: "web_search".into(),
@@ -731,9 +791,11 @@ impl CatalogProvider for ToolRuntime {
             }));
         }
         tools.retain(|tool| {
-            self.plugins
-                .iter()
-                .all(|plugin| plugin.tools_filter(scope, tool))
+            tool.target.client_id == GLOBAL_MEMORY_TARGET
+                || self
+                    .plugins
+                    .iter()
+                    .all(|plugin| plugin.tools_filter(scope, tool))
         });
         let mut targets = Vec::new();
         let mut activity = Vec::new();
@@ -743,7 +805,7 @@ impl CatalogProvider for ToolRuntime {
                 || target.client_id.starts_with("plugin:")
                 || matches!(
                     target.client_id.as_str(),
-                    Workspace::TARGET | "host:history"
+                    Workspace::TARGET | "host:history" | GLOBAL_MEMORY_TARGET
                 )
                 || targets.contains(&target)
             {
@@ -798,6 +860,21 @@ impl CatalogProvider for ToolRuntime {
     }
 }
 
+fn global_memory_spec() -> ToolSpec {
+    ToolSpec {
+        id: GLOBAL_MEMORY_TOOL.into(), category: "memory".into(),
+        description: "Search saved conversations, memories and confirmed replies across accounts and platforms.".into(),
+        usage: "Use for other chats or platforms. Filter by platform, account, conversation, speaker ID or display name (actor), or kind if helpful. Omitting query returns recent entries.".into(),
+        effect: EffectKind::Read, min_role: None,
+        input_schema: json!({"type":"object","properties":{
+            "query":{"type":"string","maxLength":256},"platform":{"type":"string","maxLength":256},
+            "account":{"type":"string","maxLength":256},"conversation":{"type":"string","maxLength":256},
+            "actor":{"type":"string","maxLength":256},"kind":{"type":"string","enum":["history","memory"]},"limit":{"type":"integer","minimum":1,"maximum":8}
+        },"additionalProperties":false}),
+        output_schema: json!({"type":"object"}),
+    }
+}
+
 fn history_spec() -> ToolSpec {
     ToolSpec {
         id: "history_search".into(),
@@ -848,6 +925,53 @@ fn search_spec() -> ToolSpec {
 mod tests {
     use super::*;
     use chat_core::config::Config;
+
+    #[tokio::test]
+    async fn global_memory_is_discoverable_only_while_the_host_switch_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("state.sqlite3"))
+            .await
+            .unwrap();
+        let config = Config::default();
+        let plugins = Arc::new(crate::plugins::registry(&config).unwrap());
+        let (updates, settings) = tokio::sync::watch::channel(config);
+        let runtime = ToolRuntime::new(inbox, PlatformSessions::default(), plugins, None, settings);
+        let origin = Scope {
+            client_id: "unmanaged".into(),
+            account: "a".into(),
+            conversation: "room".into(),
+        };
+        assert!(
+            !runtime
+                .for_scope(&origin)
+                .await
+                .unwrap()
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == GLOBAL_MEMORY_TOOL)
+        );
+        updates.send_modify(|config| config.memory.cross_conversation_search = true);
+        let guest: chat_core::event::Event = serde_json::from_value(json!({
+            "account":"a","conversation":"room","external_event_id":"x","actor":"guest","kind":"message","content":{}
+        })).unwrap();
+        let catalog = runtime.for_turn(&origin, &[guest]).await.unwrap();
+        assert!(
+            catalog
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == GLOBAL_MEMORY_TOOL)
+        );
+        updates.send_modify(|config| config.memory.cross_conversation_search = false);
+        assert!(
+            !runtime
+                .for_scope(&origin)
+                .await
+                .unwrap()
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == GLOBAL_MEMORY_TOOL)
+        );
+    }
 
     #[tokio::test]
     async fn local_tools_can_be_discovered_and_called_without_an_online_platform() {

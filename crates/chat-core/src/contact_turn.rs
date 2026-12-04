@@ -2,7 +2,8 @@
 
 use crate::{
     catalog::Scope,
-    inbox::{ContactClaim, HistoryQuery, Inbox},
+    context::HistoryItem,
+    inbox::{ContactClaim, HistoryQuery, Inbox, MemoryDependencies},
     model::{ModelDriver, ModelStep},
     turn::{Effect, TurnOutcome, builtin_effect},
 };
@@ -12,6 +13,7 @@ use serde_json::Value;
 pub struct ContactRequest {
     pub history: Vec<Value>,
     pub thought: Option<String>,
+    pub memory: Vec<HistoryItem>,
 }
 
 pub async fn run_contact(
@@ -30,15 +32,34 @@ pub async fn run_contact(
         .await
         .map_err(|error| error.to_string())?;
     let entries = history["entries"].as_array().cloned().unwrap_or_default();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut dependencies = MemoryDependencies::default();
+    let mut memory = inbox
+        .recent_observations(&scope, trigger.seq, now, &mut dependencies)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(actor) = inbox
+        .contact_memory_actor(&scope, trigger.seq)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        memory.extend(
+            inbox
+                .private_memory_context(&scope, &actor, now, &mut dependencies)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
+    }
     let request = ContactRequest {
         history: entries.into_iter().rev().collect(),
         thought: claim.thought,
+        memory,
     };
     let result = driver.contact(&request).await;
     let step = result.as_ref().ok();
     let send = step.and_then(contact_send);
     let recorded = inbox
-        .finish_contact(trigger, step, send)
+        .finish_contact(trigger, step, send, &dependencies)
         .await
         .map_err(|error| error.to_string())?;
     result?;

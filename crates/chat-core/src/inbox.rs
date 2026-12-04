@@ -3,8 +3,10 @@ mod admin;
 mod memory;
 pub(crate) use memory::MemoryDependencies;
 pub use memory::{
-    Consolidation, FollowUp, FollowUpIntent, MemoryFact, MemoryIdentity, MemoryJob, MemoryProposal,
-    MemorySummary, SemanticEvidence, SemanticMemoryClaim,
+    Consolidation, DialogueGuidance, FollowUp, FollowUpIntent, GLOBAL_MEMORY_TARGET,
+    GLOBAL_MEMORY_TOOL, GlobalMemoryQuery, GuidanceError, GuidanceUpdate, LabelMerge, MemoryFact,
+    MemoryIdentity, MemoryJob, MemoryLabel, MemoryProposal, MemorySummary, SemanticEvidence,
+    SemanticMemoryClaim,
 };
 mod batches;
 mod clients;
@@ -59,7 +61,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 19 {
+        if version > 22 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -214,6 +216,30 @@ impl Inbox {
             .execute(&mut *transaction)
             .await?;
             sqlx::query("PRAGMA user_version = 19")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 20 {
+            sqlx::raw_sql(include_str!("../migrations/0020_memory_context.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 20")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 21 {
+            sqlx::raw_sql(include_str!("../migrations/0021_memory_labels.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 21")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 22 {
+            sqlx::raw_sql(include_str!("../migrations/0022_global_memory_lookup.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 22")
                 .execute(&mut *transaction)
                 .await?;
         }

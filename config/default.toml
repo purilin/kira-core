@@ -76,6 +76,8 @@ max_visible_tools = 7
 # history_bytes = 16384
 
 [memory]
+# 开启后，所有能与 Kira 对话的人均可通过她查询本机保存的各平台聊天和记忆。
+cross_conversation_search = false
 # 后台语义整理共用总预算。0 时只运行本地整理。
 semantic_calls_per_day = 0
 

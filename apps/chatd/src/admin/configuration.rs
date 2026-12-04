@@ -85,6 +85,11 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.turn.history_bytes),
     },
     Field {
+        path: "memory.cross_conversation_search",
+        kind: ValueType::Bool,
+        get: |c| json!(c.memory.cross_conversation_search),
+    },
+    Field {
         path: "memory.semantic_calls_per_day",
         kind: ValueType::Integer,
         get: |c| json!(c.memory.semantic_calls_per_day),

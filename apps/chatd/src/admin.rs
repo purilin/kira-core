@@ -12,7 +12,7 @@ use axum::{
 };
 use chat_core::{
     config::Config,
-    inbox::{Inbox, MemoryIdentity},
+    inbox::{GuidanceError, GuidanceUpdate, Inbox, LabelMerge, MemoryIdentity, MemoryLabel},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -88,6 +88,12 @@ pub(crate) fn router(
         )
         .route("/admin/v1/config/schema", get(configuration::schema))
         .route("/admin/v1/memories", get(memories))
+        .route(
+            "/admin/v1/memory/guidance",
+            get(guidance).put(update_guidance),
+        )
+        .route("/admin/v1/memory/labels", get(labels).put(update_label))
+        .route("/admin/v1/memory/labels/merge", post(merge_labels))
         .route("/admin/v1/memories/{id}/forget", post(forget))
         .route("/admin/v1/identities/link", post(link_identity))
         .route("/admin/v1/identities/unlink", post(unlink_identity))
@@ -369,4 +375,94 @@ async fn unlink_identity(
     record_mutation(&state.inbox, "unlink_identity", None, changed).await;
     tracing::info!(event = "admin.identity.unlink", changed);
     Ok(Json(json!({"changed":changed})))
+}
+
+#[derive(Deserialize)]
+struct GuidanceQuery {
+    client_id: String,
+    account: String,
+    conversation: String,
+    actor: String,
+}
+
+async fn guidance(
+    State(state): State<AdminState>,
+    Query(query): Query<GuidanceQuery>,
+) -> ApiResponse {
+    let identity = MemoryIdentity {
+        scope: chat_core::catalog::Scope {
+            client_id: query.client_id,
+            account: query.account,
+            conversation: query.conversation,
+        },
+        actor: query.actor,
+    };
+    let revisions = state
+        .inbox
+        .guidance_history(&identity)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({"revisions":revisions})))
+}
+
+async fn update_guidance(
+    State(state): State<AdminState>,
+    Json(update): Json<GuidanceUpdate>,
+) -> ApiResponse {
+    let revision = state
+        .inbox
+        .update_guidance(&update, now_ms())
+        .await
+        .map_err(|error| match error {
+            GuidanceError::Invalid => ApiError::new(StatusCode::BAD_REQUEST, "invalid_guidance"),
+            GuidanceError::Conflict => ApiError::new(StatusCode::CONFLICT, "revision_conflict"),
+            GuidanceError::UnknownIdentity => ApiError::not_found(),
+            GuidanceError::Storage(error) => ApiError::internal(error),
+        })?;
+    record_mutation(&state.inbox, "dialogue_guidance", Some(revision.id), true).await;
+    Ok(Json(json!(revision)))
+}
+
+async fn labels(State(state): State<AdminState>) -> ApiResponse {
+    let labels = state
+        .inbox
+        .memory_labels()
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({"labels":labels})))
+}
+
+async fn update_label(
+    State(state): State<AdminState>,
+    Json(label): Json<MemoryLabel>,
+) -> ApiResponse {
+    if !state
+        .inbox
+        .set_memory_label(&label)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_label_or_alias_conflict",
+        ));
+    }
+    record_mutation(&state.inbox, "memory_label", None, true).await;
+    Ok(Json(json!({"changed":true})))
+}
+
+async fn merge_labels(
+    State(state): State<AdminState>,
+    Json(merge): Json<LabelMerge>,
+) -> ApiResponse {
+    if !state
+        .inbox
+        .merge_memory_labels(&merge)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_merge"));
+    }
+    record_mutation(&state.inbox, "memory_label_merge", None, true).await;
+    Ok(Json(json!({"changed":true})))
 }

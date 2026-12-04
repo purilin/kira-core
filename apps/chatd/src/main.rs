@@ -180,6 +180,50 @@ async fn run() -> AppResult<()> {
                 return Err("unknown client label".into());
             }
         }
+        ["memory", "labels"] => {
+            let inbox = open_inbox(&mut paths).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&inbox.memory_labels().await?)?
+            );
+        }
+        ["memory", "labels", operation @ ("put" | "merge"), file] => {
+            let inbox = open_inbox(&mut paths).await?;
+            let source = read(Path::new(file))?;
+            let changed = if *operation == "put" {
+                inbox
+                    .set_memory_label(&serde_json::from_str(&source)?)
+                    .await?
+            } else {
+                inbox
+                    .merge_memory_labels(&serde_json::from_str(&source)?)
+                    .await?
+            };
+            if !changed {
+                return Err("invalid label, merge or alias conflict".into());
+            }
+        }
+        ["memory", "guidance", operation @ ("get" | "put"), file] => {
+            let inbox = open_inbox(&mut paths).await?;
+            let source = read(Path::new(file))?;
+            if *operation == "get" {
+                let identity = serde_json::from_str(&source)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&inbox.guidance_history(&identity).await?)?
+                );
+            } else {
+                let update = serde_json::from_str(&source)?;
+                let revision = inbox
+                    .update_guidance(
+                        &update,
+                        time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64 / 1_000_000,
+                    )
+                    .await
+                    .map_err(|err| format!("{err:?}"))?;
+                println!("{}", serde_json::to_string_pretty(&revision)?);
+            }
+        }
         ["inspect", "status"] => {
             let inbox = open_inbox(&mut paths).await?;
             let day = time::OffsetDateTime::now_utc().date().to_string();
@@ -203,7 +247,7 @@ async fn run() -> AppResult<()> {
         }
         [] | ["serve"] => serve(paths).await?,
         ["--help"] | ["-h"] => println!(
-            "usage: chatd [--config PATH] [serve | config path | config init | config example | config show | config check | inspect status | inspect turn ID | inspect action ID | inspect event ID | clients issue LABEL | clients revoke LABEL | clients grant|ungrant FROM ACCOUNT ROOM TO ACCOUNT ROOM TOOL | clients grant-local-read|ungrant-local-read LABEL ACCOUNT TOOL]"
+            "usage: chatd [--config PATH] [serve | config path | config init | config example | config show | config check | inspect status | inspect turn ID | inspect action ID | inspect event ID | memory guidance get|put JSON_FILE | memory labels [put|merge JSON_FILE] | clients issue LABEL | clients revoke LABEL | clients grant|ungrant FROM ACCOUNT ROOM TO ACCOUNT ROOM TOOL | clients grant-local-read|ungrant-local-read LABEL ACCOUNT TOOL]"
         ),
         _ => return Err("unknown command; use chatd --help".into()),
     }
@@ -355,6 +399,7 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         },
         "write_action_timeout_secs": config.server.write_action_timeout_secs,
         "history_items":config.turn.history_items,"history_bytes":config.turn.history_bytes,
+        "cross_conversation_search":config.memory.cross_conversation_search,
         "semantic_memory_calls":config.memory.semantic_calls_per_day,
         "total_calls":config.budget.total_cloud_calls_per_day,
         "proactive_calls":config.budget.proactive_cloud_calls_per_day,
