@@ -119,6 +119,14 @@ async fn exercise_three_sends(managed: bool) {
         );
         let messages = request["messages"].to_string();
         assert!(messages.contains("专用测试人格"));
+        assert!(messages.contains("platform_guidance"));
+        assert!(messages.contains("adapter direct marker"));
+        assert!(!messages.contains("adapter group marker"));
+        for message in request["messages"].as_array().unwrap() {
+            if message["role"] == "system" || message["role"] == "developer" {
+                assert!(!message.to_string().contains("adapter direct marker"));
+            }
+        }
         if messages.contains("which was second") {
             for part in 1..=3 {
                 assert!(messages.contains(&format!("part-{part}")));
@@ -195,7 +203,8 @@ async fn exercise_three_sends(managed: bool) {
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
     }
-    let mut hello = json!({"type":"hello","version":1,"accounts":["a"],"tools":["message.send"]});
+    let mut hello = json!({"type":"hello","version":1,"accounts":["a"],"tools":["message.send"],
+        "conversation_guidance":{"direct":"adapter direct marker","group":"adapter group marker"}});
     if managed {
         hello["authorization"] =
             json!({"version":1,"revision":"r1","standard":{"message.send":"user"}});

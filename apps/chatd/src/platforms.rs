@@ -6,6 +6,8 @@ pub(crate) mod media;
 
 use chat_core::{
     catalog::{Scope, ToolSpec},
+    context::HistoryItem,
+    event::ConversationKind,
     media::{AttachmentSource, IMAGE_TIMEOUT, ImageRequest, ImageStatus},
     permissions::ActionAuthorization,
     turn::{Action, ActionStatus},
@@ -35,6 +37,44 @@ pub(crate) struct Dispatch {
     pub(crate) completion: oneshot::Sender<ActionStatus>,
 }
 
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct ConversationGuidance {
+    common: Option<String>,
+    direct: Option<String>,
+    group: Option<String>,
+}
+
+impl ConversationGuidance {
+    pub(crate) fn oversized_field(&self) -> Option<&'static str> {
+        [
+            ("conversation_guidance.common", &self.common),
+            ("conversation_guidance.direct", &self.direct),
+            ("conversation_guidance.group", &self.group),
+        ]
+        .into_iter()
+        .find_map(|(field, value)| {
+            value
+                .as_ref()
+                .is_some_and(|text| text.len() > 512)
+                .then_some(field)
+        })
+    }
+
+    fn for_kind(&self, kind: Option<ConversationKind>) -> Vec<&str> {
+        let specific = match kind {
+            Some(ConversationKind::Direct) => self.direct.as_deref(),
+            Some(ConversationKind::Group) => self.group.as_deref(),
+            None => None,
+        };
+        [self.common.as_deref(), specific]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+}
+
 pub(crate) struct Session {
     pub(crate) id: Uuid,
     pub(crate) replaced: oneshot::Sender<()>,
@@ -44,6 +84,7 @@ pub(crate) struct Session {
     pub(crate) file_upload: bool,
     pub(crate) message_send: bool,
     pub(crate) label: String,
+    pub(crate) conversation_guidance: ConversationGuidance,
     pub(crate) accounts: HashSet<String>,
     pub(crate) capabilities: HashMap<String, ToolSpec>,
     pub(crate) authorization: Option<(
@@ -77,6 +118,23 @@ pub(crate) struct PlatformSessions {
 }
 
 impl PlatformSessions {
+    pub(crate) async fn conversation_guidance(
+        &self,
+        scope: &Scope,
+        kind: Option<ConversationKind>,
+    ) -> Option<HistoryItem> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(&scope.client_id)?;
+        if !session.accounts.contains(&scope.account) {
+            return None;
+        }
+        let guidance = session.conversation_guidance.for_kind(kind);
+        (!guidance.is_empty()).then(|| HistoryItem {
+            role: "platform_guidance",
+            content: serde_json::json!({"platform": session.label, "guidance": guidance}),
+        })
+    }
+
     pub(crate) async fn admin_adapters(&self) -> Vec<serde_json::Value> {
         let sessions = self.sessions.lock().await;
         let mut entries: Vec<_> = sessions
@@ -417,5 +475,99 @@ impl PlatformSessions {
         })
         .await
         .map_err(|_| ImageStatus::Timeout)?
+    }
+}
+
+#[cfg(test)]
+mod guidance_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session(label: &str, guidance: serde_json::Value) -> Session {
+        Session {
+            id: Uuid::new_v4(),
+            replaced: oneshot::channel().0,
+            actions: mpsc::channel(1).0,
+            media: MediaCapabilities::default(),
+            media_requests: mpsc::channel(1).0,
+            file_upload: false,
+            message_send: false,
+            label: label.into(),
+            accounts: HashSet::from(["bot".into()]),
+            capabilities: HashMap::new(),
+            authorization: None,
+            conversation_guidance: serde_json::from_value(guidance).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn guidance_is_scoped_and_replaced_on_reconnect() {
+        let platforms = PlatformSessions::default();
+        platforms
+            .register(
+                "a".into(),
+                session(
+                    "A",
+                    json!({"common":"A common","group":"A group","direct":"A direct"}),
+                ),
+            )
+            .await;
+        platforms
+            .register("b".into(), session("B", json!({"common":"B common"})))
+            .await;
+        let mut scope = Scope {
+            client_id: "a".into(),
+            account: "bot".into(),
+            conversation: "same".into(),
+        };
+        let group = platforms
+            .conversation_guidance(&scope, Some(ConversationKind::Group))
+            .await
+            .unwrap();
+        assert_eq!(
+            group.content,
+            json!({"platform":"A","guidance":["A common","A group"]})
+        );
+        assert_eq!(
+            platforms
+                .conversation_guidance(&scope, None)
+                .await
+                .unwrap()
+                .content["guidance"],
+            json!(["A common"])
+        );
+        scope.client_id = "b".into();
+        assert_eq!(
+            platforms
+                .conversation_guidance(&scope, Some(ConversationKind::Direct))
+                .await
+                .unwrap()
+                .content["guidance"],
+            json!(["B common"])
+        );
+        scope.account = "other".into();
+        assert!(
+            platforms
+                .conversation_guidance(&scope, None)
+                .await
+                .is_none()
+        );
+        scope.client_id = "a".into();
+        scope.account = "bot".into();
+        platforms
+            .register("a".into(), session("A", json!({})))
+            .await;
+        assert!(
+            platforms
+                .conversation_guidance(&scope, None)
+                .await
+                .is_none()
+        );
+        let oversized: ConversationGuidance =
+            serde_json::from_value(json!({"group":"群".repeat(171)})).unwrap();
+        assert_eq!(
+            oversized.oversized_field(),
+            Some("conversation_guidance.group")
+        );
     }
 }

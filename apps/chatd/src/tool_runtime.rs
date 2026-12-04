@@ -839,6 +839,14 @@ impl CatalogProvider for ToolRuntime {
         })
     }
 
+    async fn platform_context(
+        &self,
+        scope: &Scope,
+        kind: Option<chat_core::event::ConversationKind>,
+    ) -> Option<HistoryItem> {
+        self.platforms.conversation_guidance(scope, kind).await
+    }
+
     fn extend_context(&self, scope: &Scope) -> Vec<HistoryItem> {
         self.plugins
             .iter()

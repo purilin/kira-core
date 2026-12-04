@@ -33,6 +33,16 @@
 
 私聊入站请标记 `conversation_kind: "direct"`。模型直接写给对方的完整最终正文，会走与显式 `message_send` 相同的队列和回执。普通闲聊、提问和工具查询后的回答都能投递，模型也可以选择留空。群聊和未标记类型的会话沿用显式发送。
 
+### 平台场景说明
+
+适配器可在 `hello` 中声明 `conversation_guidance`，例如说明平台的轻触、表情反应或引用习惯。每个字段为可选字符串，上限为 512 UTF-8 字节。Core 对超长字段返回 `invalid_conversation_guidance`，其中 `field` 指明对应的字段。
+
+```json
+{"type":"hello","version":1,"accounts":["bot"],"conversation_guidance":{"common":"轻触是用户发起的互动。","group":"引用对象见 reply_to。"}}
+```
+
+Core 只在来源适配器及其已声明账号的对话中提供该说明。私聊使用 `common` 与 `direct`，群聊使用 `common` 与 `group`，未标记类型的会话使用 `common`。说明以 `platform_guidance` 数据项进入模型上下文，带有平台来源。人格由 Core 配置决定，工具调用仍经过现有授权。适配器重连后使用新握手中的说明，省略此字段即可清除。
+
 ### 互动事件与自定义消息段
 
 平台的按钮、轻触和表情反应可上报统一的 `kind: "interaction"`。子类型填在 `content.type`，展示文字填在 `content.label` 和 `content.summary`，均可省略。互动可以带与消息相同的 `content.parts`。

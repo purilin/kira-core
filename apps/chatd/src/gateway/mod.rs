@@ -4,7 +4,7 @@ mod files;
 use crate::{
     digest,
     platforms::{
-        Dispatch, FILE_UPLOAD, PlatformSessions, Session,
+        ConversationGuidance, Dispatch, FILE_UPLOAD, PlatformSessions, Session,
         media::{MAX_ATTACHMENT_BYTES, MAX_CHUNK_BYTES, MediaCapabilities, MediaDispatch, Upload},
     },
 };
@@ -76,6 +76,8 @@ enum Frame {
         media: MediaCapabilities,
         #[serde(default)]
         message_send: MessageSendCapabilities,
+        #[serde(default)]
+        conversation_guidance: ConversationGuidance,
     },
     Event(Event),
     #[serde(rename = "authz.result")]
@@ -176,12 +178,21 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         capabilities,
         media,
         mut message_send,
+        conversation_guidance,
         authorization,
     }) = serde_json::from_str(&text)
     else {
         send(&mut socket, json!({"type":"error","code":"invalid_hello"})).await;
         return;
     };
+    if let Some(field) = conversation_guidance.oversized_field() {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"invalid_conversation_guidance","field":field}),
+        )
+        .await;
+        return;
+    }
     let valid_revision = |revision: &str| !revision.is_empty() && revision.len() <= 128;
     let roles = authorization.is_some();
     let pinned = gateway.inbox.adapter_roles_required(&client).await;
@@ -249,6 +260,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 media_requests,
                 file_upload: tools.contains(FILE_UPLOAD),
                 label,
+                conversation_guidance,
                 accounts: accounts.clone(),
                 capabilities: available.clone(),
                 authorization: authorization.map(|auth| (auth, authorization_tx)),

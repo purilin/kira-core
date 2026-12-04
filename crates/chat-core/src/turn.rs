@@ -283,6 +283,13 @@ pub trait CatalogProvider {
     fn extend_context(&self, _scope: &Scope) -> Vec<HistoryItem> {
         Vec::new()
     }
+    fn platform_context(
+        &self,
+        _scope: &Scope,
+        _kind: Option<crate::event::ConversationKind>,
+    ) -> impl Future<Output = Option<HistoryItem>> + Send {
+        std::future::ready(None)
+    }
     fn fetch_image(
         &self,
         _request: &ImageRequest,
@@ -525,6 +532,14 @@ where
             .into_iter()
             .filter(|item| item.content.to_string().len() <= 2048)
             .take(4),
+    );
+    recent.extend(
+        catalog_for
+            .platform_context(
+                &origin,
+                pending.event.conversation_options.conversation_kind,
+            )
+            .await,
     );
     let direct_chat = pending.event.kind == "message"
         && batch.iter().all(|entry| {
