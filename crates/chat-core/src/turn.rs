@@ -566,6 +566,12 @@ where
     );
     memory_dependencies.episodes = ids;
     recent.extend(episodes);
+    recent.extend(
+        inbox
+            .group_people_context(&origin, &batch, now, &mut memory_dependencies)
+            .await
+            .map_err(|error| error.to_string())?,
+    );
     if direct_chat {
         recent.extend(
             inbox

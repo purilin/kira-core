@@ -3,7 +3,7 @@
 use super::{Inbox, profile::valid_profile_value};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::SqliteConnection;
+use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,19 +104,47 @@ type LibraryRow = (
     i64,
     Option<i64>,
 );
-type EdgeRow = (
-    i64,
-    i64,
-    i64,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-);
+#[derive(serde::Serialize)]
+struct EdgeRow {
+    id: i64,
+    episode_id: i64,
+    source_seq: i64,
+    platform: String,
+    account: String,
+    conversation: String,
+    actor: String,
+    peer: String,
+    relation: String,
+    client_id: String,
+    revision: i64,
+    group_room: bool,
+    actor_name: Option<String>,
+    peer_name: Option<String>,
+    actor_person: Option<String>,
+    peer_person: Option<String>,
+}
+impl sqlx::FromRow<'_, SqliteRow> for EdgeRow {
+    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            episode_id: row.try_get("episode_id")?,
+            source_seq: row.try_get("source_seq")?,
+            platform: row.try_get("platform")?,
+            account: row.try_get("account")?,
+            conversation: row.try_get("conversation")?,
+            actor: row.try_get("actor")?,
+            peer: row.try_get("peer")?,
+            relation: row.try_get("relation")?,
+            client_id: row.try_get("client_id")?,
+            revision: row.try_get("revision")?,
+            group_room: row.try_get("group_room")?,
+            actor_name: row.try_get("actor_name")?,
+            peer_name: row.try_get("peer_name")?,
+            actor_person: row.try_get("actor_person")?,
+            peer_person: row.try_get("peer_person")?,
+        })
+    }
+}
 
 impl Inbox {
     pub async fn admin_memory_scopes(&self) -> Result<Value, sqlx::Error> {
@@ -341,35 +369,42 @@ impl Inbox {
         filter: &AdminMemoryFilter,
     ) -> Result<Value, sqlx::Error> {
         let rows: Vec<EdgeRow> = sqlx::query_as(
-            "SELECT r.id,r.episode_id,r.source_seq,coalesce(c.label,j.client_id),j.account,j.conversation,
-                    r.actor,r.peer,r.relation,j.client_id,r.operator_revision
+            "SELECT r.id,r.episode_id,r.source_seq,coalesce(c.label,j.client_id) AS platform,j.account,j.conversation,
+                    r.actor,r.peer,r.relation,j.client_id,r.operator_revision AS revision,
+                    coalesce(source.payload ->> '$.conversation_kind'='group',false) AS group_room,
+                    source.payload ->> '$.actor_name' AS actor_name,
+                    (SELECT message.payload ->> '$.actor_name' FROM group_person_messages m
+                     JOIN events message USING(seq) WHERE m.client_id=j.client_id AND m.account=j.account
+                       AND m.conversation=j.conversation AND m.actor=r.peer
+                       AND message.payload ->> '$.actor_name' IS NOT NULL ORDER BY m.seq DESC LIMIT 1) AS peer_name,
+                    owner.person_id AS actor_person, peer.person_id AS peer_person
              FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
+             JOIN events source ON source.seq=r.source_seq
              JOIN memory_jobs j ON j.job_id=r.job_id LEFT JOIN clients c ON c.id=j.client_id
+             LEFT JOIN memory_identities owner ON (owner.client_id,owner.account,owner.conversation,owner.actor)
+                    =(j.client_id,j.account,j.conversation,r.actor)
+             LEFT JOIN memory_identities peer ON source.payload ->> '$.conversation_kind'='group'
+                    AND (peer.client_id,peer.account,peer.conversation,peer.actor)
+                    =(j.client_id,j.account,j.conversation,r.peer)
              WHERE r.ended_at_seq IS NULL AND NOT r.retired_by_admin
                AND (?1 IS NULL OR j.client_id=?1 OR c.label=?1)
                AND (?2 IS NULL OR j.account=?2)
                AND (?3 IS NULL OR j.conversation=?3)
-               AND instr(lower(r.actor || ' ' || r.peer || ' ' || r.relation),lower(coalesce(?4,'')))>0
+               AND instr(lower(r.actor || ' ' || r.peer || ' ' || r.relation || ' ' || coalesce(actor_name,'')
+                    || ' ' || coalesce(peer_name,'')),lower(coalesce(?4,'')))>0
              ORDER BY r.source_seq DESC,r.id DESC LIMIT ?5"
         ).bind(&filter.platform).bind(&filter.account).bind(&filter.conversation).bind(&filter.query)
             .bind(filter.limit()+1).fetch_all(&self.0).await?;
         let limit = filter.limit() as usize;
         let truncated = rows.len() > limit;
-        Ok(
-            json!({"truncated":truncated,"items":rows.into_iter().take(limit).map(
-            |(id,episode,source,platform,account,conversation,actor,peer,relation,client,revision)|
-                json!({"id":id,"episode_id":episode,"source_seq":source,"client_id":client,
-                    "platform":platform,"account":account,"conversation":conversation,
-                    "actor":actor,"peer":peer,"relation":relation,"revision":revision})
-        ).collect::<Vec<_>>() }),
-        )
+        Ok(json!({"truncated":truncated,"items":rows.into_iter().take(limit).collect::<Vec<_>>()}))
     }
 
     pub async fn add_admin_relationship(
         &self,
         change: &AdminRelationshipCreate,
     ) -> Result<i64, AdminMemoryError> {
-        let (peer, relation) = relationship_fields(&change.peer, &change.relation)?;
+        let (peer, relation) = relationship_fields(&change.peer, &change.relation, false)?;
         let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let Some((job, actor, source)): Option<(i64, String, i64)> = sqlx::query_as(
             "SELECT l.job_id,l.actor,l.source_seq FROM live_memory_episodes l JOIN events e ON e.seq=l.source_seq
@@ -395,11 +430,12 @@ impl Inbox {
         change: &AdminRelationshipChange,
     ) -> Result<i64, AdminMemoryError> {
         let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
-        let Some((episode, revision, peer, relation)): Option<(i64, i64, String, String)> =
+        let Some((episode, revision, peer, relation, group_room)): Option<(i64, i64, String, String, bool)> =
             sqlx::query_as(
-                "SELECT r.episode_id,r.operator_revision,r.peer,r.relation
+                "SELECT r.episode_id,r.operator_revision,r.peer,r.relation,
+                    coalesce(source.payload ->> '$.conversation_kind'='group',false)
              FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
-             WHERE r.id=? AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin",
+             JOIN events source ON source.seq=r.source_seq WHERE r.id=? AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -413,6 +449,7 @@ impl Inbox {
         let (peer, relation) = relationship_fields(
             change.peer.as_deref().unwrap_or(&peer),
             change.relation.as_deref().unwrap_or(&relation),
+            group_room,
         )?;
         let result = sqlx::query(
             "UPDATE OR IGNORE memory_relationship_edges AS source SET peer=?1,relation=?2,
@@ -452,11 +489,12 @@ async fn record_edit(
 fn relationship_fields<'a>(
     peer: &'a str,
     relation: &'a str,
+    group_room: bool,
 ) -> Result<(&'a str, &'a str), AdminMemoryError> {
     let (peer, relation) = (peer.trim(), relation.trim());
     if peer.is_empty()
         || relation.is_empty()
-        || peer.len() > 64
+        || peer.len() > if group_room { 256 } else { 64 }
         || relation.len() > 64
         || peer.chars().chain(relation.chars()).any(char::is_control)
     {

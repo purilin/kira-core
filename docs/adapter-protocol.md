@@ -21,6 +21,7 @@
 - 普通群聊可用 `hint: "background"`。它进入本地收件箱，由焦点、关注或主动预算决定阅读时机。
 - 私聊或点到 Kira 的一般对话可用 `hint: "interactive"` 和 `delivery: "conversational"`。根据 `conversation_kind` 合并连续到达的消息。分类缺省使用群聊静默窗口。
 - 显式唤醒和按钮等可用 `hint: "wake"`、`delivery: "immediate"`。旧客户端省略 delivery 时继续按原 hint 行为处理。旧客户端把所有普通聊天标为 wake 时，可在核心配置中把 `attention.legacy_message_delivery` 改为 `"conversational"`。
+- 群聊请为同一会话内的用户稳定地上报 `actor`，可用 `actor_name` 提供当前昵称。用 `content.parts` 的 `mention` 段标明提到的发言者，并用 `content.reply_to` 引用同会话内的消息 `external_event_id`。Core 使用这些字段归属发言、提及和回复对象。
 - 能上报撤回、编辑或取消的客户端可用 `message.retract`、`message.edit` 或 `interaction.cancel` 作为 kind，并在 `relates_to` 填原消息 external_event_id。Core 在派发前检查这些结构化事件。同一发言人的明确取消短语也会抑制尚未发出的回复。
 
 ```json

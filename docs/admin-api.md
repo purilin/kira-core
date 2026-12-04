@@ -39,7 +39,8 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 平台与会话选择器使用 `/admin/v1/memory/scopes` 的游标加载更多会话。
 
 记忆列表只返回来源、受众、时间和版本。遗忘、任务重试及身份绑定记录元数据审计。
-用相同 person_id 为已验证的私聊身份建立可撤销关联。绑定只影响 Core 记忆读写语义。
+用相同的 `person_id` 为同一人的私聊账号或群聊发言身份建立可撤销关联。每个身份用平台客户端、机器人账号、会话和发言者 ID 定位，Core 会核对该身份有已收到且仍有效的消息。管理界面可以从消息记录绑定身份，并从身份绑定列表解除。
+群聊回合借此识别熟人，关系图谱将已绑定的身份绘制成同一节点。群里自动读取的画像来自当前群聊。
 接口字段及状态码见 [OpenAPI](admin-openapi.json)。
 
 `GET /admin/v1/events?after=ID` 提供带游标的 SSE。客户端也可用 `Last-Event-ID` 续读。

@@ -22,6 +22,7 @@ pub struct Episode {
     interest: Option<String>,
     fact: Option<Fact>,
     familiar: Option<bool>,
+    group_familiar_source: Option<i64>,
     follow_up_closed: Option<i64>,
     relationship: Option<Relationship>,
     personal_interest: Option<Fact>,
@@ -41,6 +42,37 @@ struct Relationship {
     peer: String,
     relation: String,
     source_seq: i64,
+}
+
+async fn save_edge(
+    conn: &mut SqliteConnection,
+    job: i64,
+    actor: &str,
+    peer: &str,
+    relation: &str,
+    episode: i64,
+    source: i64,
+) -> Result<(), sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO memory_relationship_edges(job_id,actor,peer,relation,episode_id,source_seq,ended_at_seq)
+         VALUES (?1,?2,?3,?4,?5,?6,(SELECT min(source_seq) FROM memory_relationship_edges
+             WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq>?6))
+         ON CONFLICT DO NOTHING",
+    ).bind(job).bind(actor).bind(peer).bind(relation).bind(episode).bind(source)
+        .execute(&mut *conn).await?;
+    if inserted.rows_affected() != 0 {
+        sqlx::query(
+            "UPDATE memory_relationship_edges SET ended_at_seq=?4
+             WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq<?4 AND ended_at_seq IS NULL",
+        )
+        .bind(job)
+        .bind(actor)
+        .bind(peer)
+        .bind(source)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Return the actual excerpt, even when the model changed its typography.
@@ -182,19 +214,16 @@ impl Inbox {
                     && peer.len() <= 64
                     && relation.len() <= 64
                 {
-                    let inserted = sqlx::query("INSERT INTO memory_relationship_edges
-                            (job_id,actor,peer,relation,episode_id,source_seq,ended_at_seq)
-                            VALUES (?1,?2,?3,?4,?5,?6,(SELECT min(source_seq) FROM memory_relationship_edges
-                                WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq>?6))
-                            ON CONFLICT DO NOTHING")
-                            .bind(claim.job_id).bind(&claim.actor).bind(peer).bind(relation).bind(id)
-                            .bind(edge.source_seq).execute(&mut *conn).await?;
-                    if inserted.rows_affected() != 0 {
-                        sqlx::query("UPDATE memory_relationship_edges SET ended_at_seq=?4
-                                WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq<?4 AND ended_at_seq IS NULL")
-                                .bind(claim.job_id).bind(&claim.actor).bind(peer).bind(edge.source_seq)
-                                .execute(&mut *conn).await?;
-                    }
+                    save_edge(
+                        conn,
+                        claim.job_id,
+                        &claim.actor,
+                        peer,
+                        relation,
+                        id,
+                        edge.source_seq,
+                    )
+                    .await?;
                 }
                 if let Some(fact) = &item.fact
                     && let Some(source) = source_text(fact.source_seq)
@@ -219,6 +248,68 @@ impl Inbox {
                     Inbox::complete_follow_up(conn, last, follow_up, now_ms).await?;
                 }
             }
+            if !direct {
+                let group_source = |seq| {
+                    if !sources.contains(&seq) {
+                        return None;
+                    }
+                    let evidence = claim.evidence.iter().find(|entry| entry.seq == seq)?;
+                    Some((evidence.group.as_ref()?, evidence.text.as_str()))
+                };
+                if let Some(seq) = item.group_familiar_source
+                    && let Some((person, _)) = group_source(seq)
+                    && person.mutual_days >= 2
+                {
+                    sqlx::query(
+                        "INSERT INTO group_familiarity(source_seq)
+                         SELECT m.seq FROM group_person_messages m WHERE m.seq=?1
+                         AND NOT EXISTS (SELECT 1 FROM eligible_group_familiarity r
+                             WHERE (r.client_id,r.account,r.conversation,r.actor)
+                                  =(m.client_id,m.account,m.conversation,m.actor))
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(seq)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                if let Some(edge) = &item.relationship
+                    && let Some((person, text)) = group_source(edge.source_seq)
+                    && person.actor != edge.peer
+                    && person.mentions.contains(&edge.peer)
+                    && let Some(relation) = grounded_excerpt(text, &edge.relation)
+                    && relation.len() <= 64
+                {
+                    save_edge(
+                        conn,
+                        claim.job_id,
+                        &person.actor,
+                        &edge.peer,
+                        relation,
+                        id,
+                        edge.source_seq,
+                    )
+                    .await?;
+                }
+                if let Some(fact) = &item.fact
+                    && let Some((_, text)) = group_source(fact.source_seq)
+                    && let Some(value) = grounded_excerpt(text, &fact.value)
+                    && value.len() <= 160
+                {
+                    Inbox::save_scoped_memory_fact(
+                        conn,
+                        fact.source_seq,
+                        &MemoryProposal {
+                            topic: fact.topic.clone(),
+                            value: value.to_owned(),
+                            share_with_linked_dm: false,
+                            ttl_days: None,
+                        },
+                        now_ms,
+                        true,
+                    )
+                    .await?;
+                }
+            }
             let evidence: Vec<_> = claim
                 .evidence
                 .iter()
@@ -234,15 +325,15 @@ impl Inbox {
                     .execute(&mut *conn)
                     .await?;
             }
-            if direct
-                && let Some(interest) = &item.personal_interest
+            if let Some(interest) = &item.personal_interest
                 && sources.contains(&interest.source_seq)
                 && let Some(source) = claim.evidence.iter().find(|e| e.seq == interest.source_seq)
                 && let Some(value) = grounded_excerpt(&source.text, &interest.value)
+                && (direct || value.len() <= 160)
                 && let Some(label) =
                     super::labels::resolve_label(conn, &interest.topic, &[value]).await?
             {
-                Inbox::save_memory_fact(
+                Inbox::save_scoped_memory_fact(
                     conn,
                     interest.source_seq,
                     &MemoryProposal {
@@ -252,6 +343,7 @@ impl Inbox {
                         ttl_days: None,
                     },
                     now_ms,
+                    !direct,
                 )
                 .await?;
             }

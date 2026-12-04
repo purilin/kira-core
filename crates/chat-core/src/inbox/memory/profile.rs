@@ -27,6 +27,8 @@ impl Inbox {
             "SELECT f.fact_id, substr(f.topic_key, 10), f.value FROM memory_facts f
              WHERE f.client_id=?1 AND f.account=?2 AND f.conversation=?3 AND f.actor=?4
                AND {PRIVATE_ACTOR} AND {SOURCE_LIVE}
+               AND NOT EXISTS (SELECT 1 FROM events source WHERE source.seq=f.source_seq
+                   AND source.payload ->> '$.conversation_kind'='group')
                AND f.topic_key IN ('dialogue.address','dialogue.tone','dialogue.length','dialogue.format')
                AND f.audience='conversation' AND f.ended_ms IS NULL
                AND f.valid_from_ms<=?5 AND (f.valid_until_ms IS NULL OR f.valid_until_ms>?5)

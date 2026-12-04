@@ -8,6 +8,7 @@ pub use admin_library::{
 mod dynamic;
 pub use dynamic::{DialogueGuidance, GuidanceError, GuidanceUpdate};
 mod episodes;
+mod group;
 mod interaction;
 mod labels;
 pub use labels::{LabelMerge, MemoryLabel};
@@ -118,6 +119,8 @@ impl SemanticMemoryClaim {
 pub struct SemanticEvidence {
     pub seq: i64,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<group::GroupEvidence>,
 }
 
 impl<'r> FromRow<'r, SqliteRow> for MemoryFact {
@@ -197,6 +200,16 @@ impl Inbox {
         proposal: &MemoryProposal,
         now_ms: i64,
     ) -> Result<bool, sqlx::Error> {
+        Self::save_scoped_memory_fact(conn, source_seq, proposal, now_ms, false).await
+    }
+
+    async fn save_scoped_memory_fact(
+        conn: &mut SqliteConnection,
+        source_seq: i64,
+        proposal: &MemoryProposal,
+        now_ms: i64,
+        group: bool,
+    ) -> Result<bool, sqlx::Error> {
         let topic = proposal.topic.trim();
         let value = proposal.value.trim();
         if topic.is_empty()
@@ -215,6 +228,9 @@ impl Inbox {
             .join(" ")
             .to_lowercase();
         if key.len() > MAX_TOPIC
+            || (group
+                && (proposal.share_with_linked_dm
+                    || (key.starts_with("dialogue.") && key != "dialogue.address")))
             || (key.starts_with("dialogue.")
                 && !profile::valid_profile_value(&key, value, proposal.share_with_linked_dm))
         {
@@ -222,16 +238,23 @@ impl Inbox {
         }
         let Some((client, account, conversation, actor)) = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT e.client_id,e.account,e.payload ->> '$.conversation',e.payload ->> '$.actor' FROM events e
-             WHERE e.seq=?1 AND e.payload ->> '$.conversation_kind'='direct'
+             WHERE e.seq=?1 AND e.payload ->> '$.conversation_kind'=CASE WHEN ?3 THEN 'group' ELSE 'direct' END
                AND e.payload ->> '$.kind' IN ('message','message.edit')
                AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq)
-               AND EXISTS (SELECT 1 FROM eligible_contact_relationships r
+               AND (CASE WHEN ?3 THEN EXISTS (
+                   SELECT 1 FROM eligible_group_familiarity g
+                   WHERE (g.client_id,g.account,g.conversation,g.actor)
+                     =(e.client_id,e.account,e.payload ->> '$.conversation',e.payload ->> '$.actor')
+                   UNION ALL SELECT 1 FROM memory_identities identity JOIN familiar_people known USING(person_id)
+                   WHERE (identity.client_id,identity.account,identity.conversation,identity.actor)
+                     =(e.client_id,e.account,e.payload ->> '$.conversation',e.payload ->> '$.actor')
+               ) ELSE EXISTS (SELECT 1 FROM eligible_contact_relationships r
                    WHERE r.client_id=e.client_id AND r.account=e.account
-                     AND r.conversation=e.payload ->> '$.conversation' AND r.actor=e.payload ->> '$.actor')
+                     AND r.conversation=e.payload ->> '$.conversation' AND r.actor=e.payload ->> '$.actor') END)
                AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.client_id=e.client_id
                    AND s.account=e.account AND s.conversation=e.payload ->> '$.conversation'
                    AND s.actor=e.payload ->> '$.actor' AND s.topic_key=?2 AND s.through_seq>=e.seq)",
-        ).bind(source_seq).bind(&key).fetch_optional(&mut *conn).await? else {
+        ).bind(source_seq).bind(&key).bind(group).fetch_optional(&mut *conn).await? else {
             return Ok(false);
         };
         let current = sqlx::query_as::<_, (i64, i64, i64)>(
@@ -279,7 +302,8 @@ impl Inbox {
             "WITH visible AS (SELECT {FACT_FIELDS},
                 row_number() OVER (PARTITION BY topic_key ORDER BY f.source_seq DESC,f.fact_id DESC) AS position
                 FROM memory_facts f
-             WHERE {PRIVATE_ACTOR} AND f.ended_ms IS NULL AND f.valid_from_ms<=?5
+             WHERE {PRIVATE_ACTOR} AND NOT EXISTS (SELECT 1 FROM events source WHERE source.seq=f.source_seq
+                  AND source.payload ->> '$.conversation_kind'='group') AND f.ended_ms IS NULL AND f.valid_from_ms<=?5
                AND f.topic_key NOT GLOB 'dialogue.*'
                AND (f.valid_until_ms IS NULL OR f.valid_until_ms>?5) AND {SOURCE_LIVE}
                AND ((f.client_id=?1 AND f.account=?2 AND f.conversation=?3 AND f.actor=?4)
@@ -338,7 +362,7 @@ impl Inbox {
             "INSERT INTO memory_identities(client_id,account,conversation,actor,person_id)
              SELECT ?1,?2,?3,?4,?5 WHERE EXISTS (
                SELECT 1 FROM events e WHERE client_id=?1 AND account=?2 AND e.payload ->> '$.conversation'=?3
-                AND e.payload ->> '$.actor'=?4 AND e.payload ->> '$.conversation_kind'='direct'
+                AND e.payload ->> '$.actor'=?4 AND e.payload ->> '$.conversation_kind' IN ('direct','group')
                 AND e.payload ->> '$.kind'='message'
                 AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq))
              ON CONFLICT(client_id,account,conversation,actor) DO UPDATE SET person_id=excluded.person_id",
@@ -428,22 +452,26 @@ impl Inbox {
             return Ok(None);
         }
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
-        let candidate: Option<(i64, i64, i64, String, bool)> = sqlx::query_as(
-            "SELECT j.job_id,j.processed_seq,j.semantic_seq,e.payload ->> '$.actor',e.payload ->> '$.conversation_kind'='direct'
+        type Candidate = (i64, i64, i64, String, bool, String, String, String);
+        let candidate: Option<Candidate> = sqlx::query_as(
+            "SELECT j.job_id,j.processed_seq,j.semantic_seq,e.payload ->> '$.actor',e.payload ->> '$.conversation_kind'='direct',
+                    j.client_id,j.account,j.conversation
              FROM memory_jobs j JOIN events e ON e.seq=j.processed_seq
              WHERE j.processed_seq>j.semantic_seq AND j.attempts<3
                AND j.next_attempt_ms<=?1 AND j.lease_until_ms<=?1 AND j.through_seq=j.processed_seq
-               AND (e.payload ->> '$.conversation_kind'!='direct' OR NOT EXISTS (
+               AND NOT EXISTS (
                    SELECT 1 FROM actions a WHERE a.status IN ('pending','in_flight')
                      AND a.event_seq>j.semantic_seq AND a.event_seq<=j.processed_seq
                      AND a.payload ->> '$.tool' IS NULL AND a.payload ->> '$.client_id'=j.client_id
-                     AND a.payload ->> '$.account'=j.account AND a.payload ->> '$.conversation'=j.conversation))
+                     AND a.payload ->> '$.account'=j.account AND a.payload ->> '$.conversation'=j.conversation)
              ORDER BY j.semantic_seq,j.job_id LIMIT 1",
         )
         .bind(now_ms)
         .fetch_optional(&mut *txn)
         .await?;
-        let Some((id, through, cursor, actor, direct)) = candidate else {
+        let Some((id, through, cursor, actor, direct, client_id, account, conversation)) =
+            candidate
+        else {
             return Ok(None);
         };
         let rows: Vec<(i64, String, i64)> = sqlx::query_as(
@@ -493,15 +521,48 @@ impl Inbox {
                         SemanticEvidence {
                             seq,
                             text: text[..end].into(),
+                            group: None,
                         },
+                        event,
                     )
                 })
             })
             .collect::<Vec<_>>();
-        evidence.sort_by_key(|(score, item)| (std::cmp::Reverse(*score), item.seq));
+        evidence.sort_by_key(|(score, item, _)| (std::cmp::Reverse(*score), item.seq));
+        if !direct {
+            let mut seen = std::collections::HashSet::new();
+            // Reserve room for a few different speakers while retaining the highest-ranked excerpts.
+            let mut distinct = 0;
+            let priority: Vec<_> = evidence
+                .iter()
+                .map(|(_, _, event)| {
+                    if distinct < 4 && seen.insert(event.actor.as_str()) {
+                        distinct += 1;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            let mut prioritised: Vec<_> = priority.into_iter().zip(evidence).collect();
+            prioritised.sort_by_key(|(first, _)| !*first);
+            evidence = prioritised.into_iter().map(|(_, item)| item).collect();
+        }
         evidence.truncate(8);
-        evidence.sort_by_key(|(_, item)| item.seq);
-        let evidence: Vec<_> = evidence.into_iter().map(|(_, item)| item).collect();
+        evidence.sort_by_key(|(_, item, _)| item.seq);
+        let scope = Scope {
+            client_id,
+            account,
+            conversation,
+        };
+        let mut excerpts = Vec::with_capacity(evidence.len());
+        for (_, mut item, event) in evidence {
+            if !direct {
+                group::group_evidence(&mut txn, &scope, &event, &mut item).await?;
+            }
+            excerpts.push(item);
+        }
+        let evidence = excerpts;
         if evidence.is_empty() {
             sqlx::query("UPDATE memory_jobs SET semantic_seq=?1 WHERE job_id=?2")
                 .bind(processed)

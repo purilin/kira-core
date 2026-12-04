@@ -367,6 +367,7 @@ function renderMemoryDetail(detail, item) {
   heading.append(back);
   renderMemoryMetadata(content, item);
   if (item.kind === "recent") renderRecentUses(content, item, detail);
+  if (state.config.can_write) renderIdentityBinding(content, item);
   const sources = el("div", "source-links");
   sources.append(el("span", "", "来源"));
   for (const seq of item.source_seqs) {
@@ -505,6 +506,36 @@ function renderRecentUses(content, item, detail) {
   content.append(section);
 }
 
+function renderIdentityBinding(parent, item) {
+  const identity = { scope: { client_id: item.client_id, account: item.account, conversation: item.conversation },
+    actor: item.actor };
+  if (item.kind === "identity") {
+    const unlink = button("解除身份绑定", "secondary", () => {
+      saveMemoryConsole("/identities/unlink", "POST", identity, "已解除身份绑定。", unlink);
+    });
+    parent.append(unlink);
+    return;
+  }
+  if (item.kind !== "history" || item.metadata.event_kind !== "message" ||
+      !["direct", "group"].includes(item.metadata.conversation_kind)) return;
+  const details = el("details", "new-edge");
+  details.append(el("summary", "", "绑定发言人身份"));
+  const form = el("form", "editor-body");
+  const id = editorInput(item.metadata.person_id || "", { maxLength: 128 });
+  id.required = true;
+  form.append(labeledControl("人物 ID", id), el("p", "editor-time", "为同一个人的不同账号或群身份填入相同的 ID。"));
+  const save = el("button", "button primary", "保存身份绑定");
+  save.type = "submit";
+  form.append(save);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const personId = id.value.trim();
+    if (personId) saveMemoryConsole("/identities/link", "POST", { person_id: personId, identity }, "已保存身份绑定。", save);
+  });
+  details.append(form);
+  parent.append(details);
+}
+
 async function saveMemoryConsole(path, method, body, message, control) {
   if (memoryConsole.saving) return;
   const view = state.view;
@@ -514,6 +545,10 @@ async function saveMemoryConsole(path, method, body, message, control) {
   try {
     const { data } = await request(path, { method, body, token });
     if (token !== state.token || view !== state.view) return;
+    if (path.startsWith("/identities/") && !data.changed) {
+      setNotice("身份绑定没有变更。", "warn");
+      return;
+    }
     memoryConsole.dirty = false;
     if (view === "relationships" && method === "POST") {
       memoryConsole.relationships.selected = data.id;
@@ -531,7 +566,10 @@ async function saveMemoryConsole(path, method, body, message, control) {
 
 function relationNodes(edge) {
   const scope = [edge.client_id, edge.account, edge.conversation];
-  return [JSON.stringify([...scope, "actor", edge.actor]), JSON.stringify([...scope, "peer", edge.peer])];
+  const actor = edge.actor_person ? ["person", edge.actor_person] : [...scope, "actor", edge.actor];
+  const peer = edge.peer_person ? ["person", edge.peer_person]
+    : [...scope, edge.group_room ? "actor" : "peer", edge.peer];
+  return [JSON.stringify(actor), JSON.stringify(peer)];
 }
 
 function renderRelationships(root) {
@@ -592,7 +630,7 @@ function renderRelationships(root) {
       });
       item.className = "library-row";
       item.setAttribute("aria-pressed", String(edge.id === page.selected));
-      item.append(el("strong", "", edge.actor + " → " + edge.peer), el("span", "badge neutral", edge.relation),
+      item.append(el("strong", "", (edge.actor_name || edge.actor) + " → " + (edge.peer_name || edge.peer)), el("span", "badge neutral", edge.relation),
         el("small", "", scopeLabel(edge)));
       list.append(item);
     }
@@ -618,12 +656,12 @@ function renderEdgeEditor(edge, episodeId = null) {
   origin.maxLength = 19;
   origin.required = true;
   if (!edge) form.append(labeledControl("来源情景 ID", origin));
-  const peer = editorInput(edge?.peer ?? "", { maxLength: 64, placeholder: "例如 小岚" });
+  const peer = editorInput(edge?.peer ?? "", { maxLength: edge?.group_room ? 256 : 64, placeholder: edge?.group_room ? "群成员 ID" : "例如 小岚" });
   const relation = editorInput(edge?.relation ?? "", { maxLength: 64, placeholder: "例如 一起维护项目" });
   peer.required = true;
   relation.required = true;
   peer.disabled = relation.disabled = !state.config.can_write;
-  form.append(labeledControl("关系对象", peer), labeledControl("关系", relation));
+  form.append(labeledControl(edge?.group_room ? "关系对象 ID" : "关系对象", peer), labeledControl("关系", relation));
   if (edge) {
     form.append(el("p", "editor-time", "来源情景 #" + edge.episode_id + " · 事件 #" + edge.source_seq));
   }
@@ -674,7 +712,7 @@ function createRelationshipScene(canvas, items, select) {
         const count = byId.size;
         const angle = count * 2.399963;
         const radius = 28 + 15 * Math.sqrt(count);
-        byId.set(id, { id, title: index ? edge.peer : edge.actor, type: index ? "peer" : "actor",
+        byId.set(id, { id, title: index ? (edge.peer_name || edge.peer) : (edge.actor_name || edge.actor), type: index ? "peer" : "actor",
           x: Math.cos(angle) * radius, y: Math.sin(angle) * radius, degree: 0, vx: 0, vy: 0 });
       }
       const node = byId.get(id);

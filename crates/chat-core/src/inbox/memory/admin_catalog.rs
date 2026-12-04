@@ -102,7 +102,12 @@ impl AdminMemoryCategory {
                 format!("SELECT e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
                     e.payload ->> '$.actor',coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
                     {EVENT_TEXT},e.received_ms,json_array(e.seq),0,NULL,{state},{archived},
-                    json_object('event_kind',e.payload ->> '$.kind','expires_ms',
+                    json_object('event_kind',e.payload ->> '$.kind',
+                        'conversation_kind',e.payload ->> '$.conversation_kind',
+                        'person_id',(SELECT i.person_id FROM memory_identities i
+                            WHERE (i.client_id,i.account,i.conversation,i.actor)=(e.client_id,e.account,
+                                e.payload ->> '$.conversation',e.payload ->> '$.actor')),
+                        'expires_ms',
                         CASE WHEN '{table}'='shareable_recent_observations' THEN e.received_ms+7200000 END,
                         'parts',(SELECT json_group_array(json_object(
                             'type',part.value ->> 'type',
@@ -192,7 +197,17 @@ impl AdminMemoryCategory {
                         json_object('person_key',f.person_key,'due_ms',f.due_ms,'expires_ms',f.expires_ms,
                             'ended_ms',f.ended_ms,'claimed_seq',f.claimed_seq)", "direct_follow_ups f","f.source_seq"),
                 };
-                format!("SELECT {fields} FROM {from} JOIN searchable_memory_events e ON e.seq={key}")
+                let mut source = format!("SELECT {fields} FROM {from} JOIN searchable_memory_events e ON e.seq={key}");
+                if matches!(self, Familiar) {
+                    source.push_str(" UNION ALL SELECT -e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
+                        e.payload ->> '$.actor',coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
+                        '群聊中的持续互动',e.received_ms,json_array(e.seq),0,NULL,
+                        CASE WHEN matched.seq IS NULL THEN 'inactive' ELSE 'active' END,
+                        matched.seq IS NULL,json_object('conversation_kind','group')
+                        FROM group_familiarity g JOIN searchable_memory_events e ON e.seq=g.source_seq
+                        LEFT JOIN eligible_group_familiarity matched ON matched.seq=e.seq");
+                }
+                source
             }
             Guidance => "SELECT g.id,g.client_id,g.account,g.conversation,g.actor,'常驻提示',
                     coalesce(g.body,''),g.updated_ms,'[]',g.revision,NULL,
