@@ -135,6 +135,22 @@ impl PlatformSessions {
         })
     }
 
+    pub(crate) async fn admin_prompt_guidance(&self) -> Vec<serde_json::Value> {
+        let sessions = self.sessions.lock().await;
+        let mut entries: Vec<_> = sessions.iter().filter_map(|(id, session)| {
+            let guidance = &session.conversation_guidance;
+            let text = |value: Option<&str>| value.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let common = text(guidance.common.as_deref());
+            let direct = text(guidance.direct.as_deref());
+            let group = text(guidance.group.as_deref());
+            (common.is_some() || direct.is_some() || group.is_some()).then(|| (id, serde_json::json!({
+                "label": session.label, "common": common, "direct": direct, "group": group,
+            })))
+        }).collect();
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        entries.into_iter().map(|(_, value)| value).collect()
+    }
+
     pub(crate) async fn admin_adapters(&self) -> Vec<serde_json::Value> {
         let sessions = self.sessions.lock().await;
         let mut entries: Vec<_> = sessions
@@ -515,6 +531,10 @@ mod guidance_tests {
         platforms
             .register("b".into(), session("B", json!({"common":"B common"})))
             .await;
+        assert_eq!(
+            platforms.admin_prompt_guidance().await[0],
+            json!({"label":"A","common":"A common","direct":"A direct","group":"A group"})
+        );
         let mut scope = Scope {
             client_id: "a".into(),
             account: "bot".into(),

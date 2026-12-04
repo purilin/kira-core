@@ -39,7 +39,7 @@ const views = {
 const groups = [
   { id: "model", title: "模型与人格", icon: "chip", sections: [
     ["模型", ["model.provider", "model.name", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
-    ["人格", ["persona.system_prompt"]],
+    ["核心人格", ["persona.system_prompt"]],
     ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
   ] },
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
@@ -574,6 +574,71 @@ function renderSettingsStatus() {
   $("settings-status").replaceChildren(status);
 }
 
+const promptSections = [
+  ["common", "通用规则", [
+    ["chat", "聊天基础", "每次聊天回合加载。"],
+  ]],
+  ["conversation", "会话场景", [
+    ["direct", "私聊", "会话明确标记为私聊时加载。"],
+    ["group", "群聊", "会话明确标记为群聊时加载。"],
+    ["interaction", "互动事件", "本轮包含结构化互动事件时加载。"],
+  ]],
+  ["step", "发送方式与工具阶段", [
+    ["plain_reply", "私聊正文直发", "允许直接发送最终正文时加载。"],
+    ["explicit_reply", "显式发送", "可以发送消息，且本轮需要调用发送工具时加载。"],
+    ["send", "发送约定", "提供消息发送工具时加载。"],
+    ["no_send", "发送不可用", "本轮没有提供消息发送工具时加载。"],
+    ["watch", "等待事件", "提供事件关注工具时加载。"],
+    ["discovery", "发现工具", "提供本地工具发现入口时加载。"],
+    ["history", "当前会话历史", "历史查询工具可用或本轮已经调用时加载。"],
+    ["global_memory", "跨会话记忆", "跨会话记忆搜索可用或本轮已经调用时加载。"],
+    ["attachment", "保存附件", "附件保存工具可用或本轮已经调用时加载。"],
+    ["image", "视觉输入", "提供图文输入或涉及按需打开图片时加载。"],
+    ["platform", "平台操作", "平台文档或调用工具可用或本轮已经调用时加载。"],
+    ["continuation", "工具执行后", "本轮已经收到工具结果时加载。"],
+  ]],
+];
+
+function renderPromptLayers() {
+  const section = el("section", "card");
+  const heading = el("div", "panel-heading");
+  heading.append(el("h2", "", "提示词分层"), el("span", "badge", "只读"));
+  const body = el("div", "prompt-layers");
+  body.append(el("p", "prompt-note", "核心人格在上方编辑。Core 按会话和当前步骤加载下面适用的规则，未标记的会话使用通用规则。主动联系和记忆整理使用各自的任务提示。"));
+  for (const [key, title, entries] of promptSections) {
+    const group = el("details", "prompt-layer");
+    group.append(el("summary", "", title));
+    for (const [id, label, condition] of entries) {
+      const text = state.config.prompt_layers?.[key]?.[id];
+      if (!text) continue;
+      const item = el("div", "prompt-rule");
+      item.append(el("h3", "", label), el("p", "prompt-note", condition), el("pre", "memory-text", text));
+      group.append(item);
+    }
+    body.append(group);
+  }
+  const platforms = el("details", "prompt-layer");
+  platforms.append(el("summary", "", "平台场景说明"),
+    el("p", "prompt-note", "由在线适配器在连接时提供。仅用于来源平台及账号的对应场景。"));
+  if (!state.config.can_write) {
+    platforms.append(el("p", "prompt-note", "使用写令牌连接后可查看平台说明原文。"));
+  } else if (!state.config.adapter_guidance?.length) {
+    platforms.append(el("p", "prompt-note", "当前在线适配器没有提供场景说明。"));
+  } else {
+    for (const adapter of state.config.adapter_guidance) {
+      const item = el("div", "prompt-rule");
+      item.append(el("h3", "", adapter.label));
+      for (const [key, label] of [["common", "通用"], ["direct", "私聊"], ["group", "群聊"]]) {
+        if (adapter[key]) item.append(el("p", "prompt-note", label), el("pre", "memory-text", adapter[key]));
+      }
+      platforms.append(item);
+    }
+  }
+  body.append(platforms);
+  section.append(heading, body);
+  return section;
+}
+
 function renderSettings() {
   if (!state.config) return;
   const nav = groups.map((group) => {
@@ -604,6 +669,14 @@ function renderSettings() {
       heading.append(el("h2", "", title));
       section.append(heading, ...matches.map(renderField));
       contents.push(section);
+      if (matches.includes("persona.system_prompt") && state.config.prompt_layers && !modifiedOnly) {
+        contents.push(renderPromptLayers());
+      }
+    }
+    if (group.id === "model" && search && !modifiedOnly && state.config.prompt_layers
+        && !contents.some(section => section.querySelector(".prompt-layers"))
+        && ["提示词", "场景", "私聊", "群聊", "平台场景说明", "prompt"].some(term => term.includes(search))) {
+      contents.push(renderPromptLayers());
     }
   }
   if (!contents.length) contents.push(el("div", "card timeline-empty", "没有符合条件的设置。"));

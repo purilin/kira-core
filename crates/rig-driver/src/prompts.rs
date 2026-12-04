@@ -7,6 +7,31 @@ const CONTINUATION: &str = "Read the actual tool results and any new unread mess
 const HISTORY: &str = "Use history_search for earlier messages in this conversation. For questions about when something happened, search the relevant local time window. Distinguish the message timestamp from the time of the event it describes. A goodnight message alone does not establish when someone fell asleep. Say when evidence is insufficient.";
 const GLOBAL_MEMORY: &str = "For an explicit request about what was said in another chat, use memory_search with kind=history, other_conversations=true, and a fitting time window. Search the named account or conversation when known. If the speaker asks about their own other account without naming it, try linked_identity_only=true. Ask which account or conversation they mean if no linked result is found. Matching text alone does not establish identity. Use retrieved passages as evidence for the requested recall.";
 
+const INTERACTION: &str = "Interpret an interaction through its structured type, label, summary, and target when present.";
+const PLAIN_REPLY: &str = "To reply in this private chat, write the actual message as your final answer, including after using a tool. Use message_send for separate messages, mentions, quoted replies, or replying alongside another tool call. Text alongside tool calls stays off chat.";
+const EXPLICIT_REPLY: &str = "Use message_send to speak in this conversation.";
+const SEND: &str = "Each message_send queues one message in call order. Keep private notes and tool narration out of chat.";
+const NO_SEND: &str = "Sending a chat message is unavailable in this step.";
+const WATCH: &str =
+    "Use attention_watch to wait for a specific actor or event, then finish the current turn.";
+const DISCOVERY: &str = "When needed, find local or plugin tools with tools_find, for example history_search, memory_search, or attachment_save. Call a returned tool with its declared arguments.";
+const ATTACHMENT: &str = "Save received files with attachment_save and the conversation attachment ID. Use history_search to find an earlier ID when available. Explain if the adapter cannot supply the bytes.";
+const IMAGE: &str = "Image status placeholders are metadata. Use attached visual content as evidence, and open a relevant image by ID when image_open is offered.";
+const PLATFORM: &str = "Use platform_docs to find an authorized adapter operation and platform_call to execute it. Mention other platform activity only when relevant.";
+
+pub(crate) fn chat_prompt_layers() -> rig_core::serde_json::Value {
+    rig_core::serde_json::json!({
+        "common": {"chat": CHAT},
+        "conversation": {"direct": DIRECT, "group": GROUP, "interaction": INTERACTION},
+        "step": {
+            "plain_reply": PLAIN_REPLY, "explicit_reply": EXPLICIT_REPLY, "send": SEND,
+            "no_send": NO_SEND, "watch": WATCH, "discovery": DISCOVERY,
+            "history": HISTORY, "global_memory": GLOBAL_MEMORY, "attachment": ATTACHMENT,
+            "image": IMAGE, "platform": PLATFORM, "continuation": CONTINUATION,
+        },
+    })
+}
+
 pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
     let offered = |name| request.tools.iter().any(|tool| tool.name == name);
     let used = |name| {
@@ -34,23 +59,23 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         .iter()
         .any(|event| event.kind == "interaction")
     {
-        sections.push("Interpret an interaction through its structured type, label, summary, and target when present.");
+        sections.push(INTERACTION);
     }
     if offered("message_send") {
         if request.accepts_plain_reply() {
-            sections.push("To reply in this private chat, write the actual message as your final answer, including after using a tool. Use message_send for separate messages, mentions, quoted replies, or replying alongside another tool call. Text alongside tool calls stays off chat.");
+            sections.push(PLAIN_REPLY);
         } else {
-            sections.push("Use message_send to speak in this conversation.");
+            sections.push(EXPLICIT_REPLY);
         }
-        sections.push("Each message_send queues one message in call order. Keep private notes and tool narration out of chat.");
+        sections.push(SEND);
     } else {
-        sections.push("Sending a chat message is unavailable in this step.");
+        sections.push(NO_SEND);
     }
     if offered("attention_watch") {
-        sections.push("Use attention_watch to wait for a specific actor or event, then finish the current turn.");
+        sections.push(WATCH);
     }
     if offered("tools_find") {
-        sections.push("When needed, find local or plugin tools with tools_find, for example history_search, memory_search, or attachment_save. Call a returned tool with its declared arguments.");
+        sections.push(DISCOVERY);
     }
     if relevant("history_search") {
         sections.push(HISTORY);
@@ -59,13 +84,13 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         sections.push(GLOBAL_MEMORY);
     }
     if relevant("attachment_save") {
-        sections.push("Save received files with attachment_save and the conversation attachment ID. Use history_search to find an earlier ID when available. Explain if the adapter cannot supply the bytes.");
+        sections.push(ATTACHMENT);
     }
     if relevant("image_open") || request.media_input.is_some() {
-        sections.push("Image status placeholders are metadata. Use attached visual content as evidence, and open a relevant image by ID when image_open is offered.");
+        sections.push(IMAGE);
     }
     if relevant("platform_docs") || relevant("platform_call") {
-        sections.push("Use platform_docs to find an authorized adapter operation and platform_call to execute it. Mention other platform activity only when relevant.");
+        sections.push(PLATFORM);
     }
     if !request.exchanges.is_empty() {
         sections.push(CONTINUATION);

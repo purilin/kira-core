@@ -18,6 +18,11 @@ use rig_core::{
     providers::{openai::OpenAIConfig, registry::ProviderId},
 };
 
+/// Built-in chat instructions for read-only inspection by operators.
+pub fn chat_prompt_layers() -> rig_core::serde_json::Value {
+    prompts::chat_prompt_layers()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum GoogleAuthentication {
     ApiKey(std::sync::Arc<str>),

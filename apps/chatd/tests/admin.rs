@@ -99,6 +99,9 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     assert!(!data.contains(READ) && !data.contains(WRITE));
     let initial: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(initial["can_write"], false);
+    assert!(initial["prompt_layers"]["conversation"]["group"].is_string());
+    assert!(initial["prompt_layers"]["step"]["continuation"].is_string());
+    assert!(initial["adapter_guidance"].is_null());
     assert_eq!(initial["effective"]["attention.group_sleep_minutes"], 15);
     assert!(initial["effective"].get("persona.system_prompt").is_none());
     let catalog: Value = client
@@ -161,6 +164,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         .await
         .unwrap();
     assert_eq!(config_after["can_write"], true);
+    assert_eq!(config_after["adapter_guidance"], json!([]));
     assert_eq!(
         config_after["configured"]["persona.system_prompt"],
         "hidden-test-prompt"

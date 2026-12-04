@@ -371,3 +371,11 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
 .account-login { display: grid; gap: 8px; }
 .account-login:empty { display: none; }
 .account-login .button { justify-self: start; }
+
+.prompt-layers { padding: 14px 19px; }
+.prompt-note { color: var(--muted); font-size: 12px; line-height: 1.6; margin: 4px 0 10px; }
+.prompt-layer { border-top: 1px solid var(--border); padding: 10px 0; }
+.prompt-layer > summary { color: var(--ink); cursor: pointer; font-size: 13px; font-weight: 630; }
+.prompt-rule { margin-top: 12px; }
+.prompt-rule h3 { font-size: 13px; margin: 0; overflow-wrap: anywhere; }
+.prompt-rule pre { background: var(--rail); border-radius: 7px; font-size: 12px; margin: 0 0 8px; padding: 9px 11px; }

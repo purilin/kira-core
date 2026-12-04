@@ -233,6 +233,11 @@ pub(super) async fn view(
     let source = std::fs::read_to_string(&state.config_path).map_err(ApiError::internal)?;
     let revision = crate::digest(&source);
     let parsed = Config::parse(&source).ok();
+    let adapter_guidance = if access.can_write {
+        Some(state.platforms.admin_prompt_guidance().await)
+    } else {
+        None
+    };
     let (active, active_revision) = &*state.active.borrow();
     let mut redacted = vec!["model.base_url", "environment_credentials"];
     if !access.can_write {
@@ -243,6 +248,8 @@ pub(super) async fn view(
             "revision":revision, "active_revision":active_revision,
             "configured":parsed.as_ref().map(|config| values(config, access.can_write)),
             "effective":values(active, access.can_write),
+            "prompt_layers":rig_driver::chat_prompt_layers(),
+            "adapter_guidance":adapter_guidance,
             "configured_paths":configured_paths(&source),
             "can_write":access.can_write,
             "timezone_effective":active.social_contact.timezone,
