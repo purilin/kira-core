@@ -15,7 +15,7 @@ use rig_core::{
 use serde::Deserialize;
 use tokio::process::Command;
 
-const TOOL_INSTRUCTION: &str = "The host will give you the available Kira tools and any previous tool exchanges. Return a single JSON object of the form {\"text\":\"\",\"calls\":[{\"name\":\"tool_name\",\"arguments\":{}}]}. Write the final chat message in text and use an empty calls array for a plain reply. For silence, leave text and calls empty. To request tools, use their exact names and argument schemas. The host executes the requests and supplies their actual results in a subsequent model step. Keep text empty while requesting tools. Use no Markdown around the object.";
+const TOOL_INSTRUCTION: &str = r#"Return a single JSON object of the form {"text":"","calls":[]}. If you decide to send a chat reply and message_send is available, put the actual reply in a message_send call, for example {"text":"","calls":[{"name":"message_send","arguments":{"text":"your reply"}}]}. Use one call per message, even for a single ordinary reply. For silence, leave text and calls empty. Use other offered tools with their exact names and declared arguments. Wait for their real results when they are needed to answer. Leave text empty when requesting tools. Use no Markdown around the object."#;
 const TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(super) struct GoogleAcp {
@@ -138,9 +138,6 @@ impl GoogleAcp {
             "--sandbox",
             "--disable-telemetry",
         ]);
-        if !matches!(self.model.as_str(), "" | "auto" | "flash" | "pro") {
-            command.arg("--model").arg(&self.model);
-        }
         let mut child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
                 "Google ACP could not find agy; install Antigravity CLI or set KIRA_GOOGLE_ACP_BIN"

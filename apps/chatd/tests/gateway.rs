@@ -589,3 +589,114 @@ async fn discovers_platform_plugin_history_and_memory_tools_and_calls_them() {
     assert_eq!(count.load(Ordering::SeqCst), 3);
     provider.abort();
 }
+
+#[cfg(unix)]
+#[test]
+fn google_acp_selects_a_model_and_dispatches_a_chat_reply() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use tungstenite::{Message, client::IntoClientRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let agy = dir.path().join("agy");
+    std::fs::write(
+        &path,
+        "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='state.db'\n[workspace]\ndirectory='workspace'\n\
+         [logging]\ndirectory='logs'\n[model]\nprovider='google_acp'\nname='gemini-fixture'\n",
+    ).unwrap();
+    std::fs::write(&agy, r#"#!/bin/sh
+set -eu
+[ "$*" = 'acp --agent kira-chat --sandbox --disable-telemetry' ]
+grep -q 'put the actual reply in a message_send call' .agents/agents/kira-chat.md
+expect() {
+  IFS= read -r line
+  for token in "$@"; do
+    case "$line" in *"$token"*) ;; *) exit 1 ;; esac
+  done
+}
+expect '"method":"initialize"'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+expect '"method":"session/new"'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"chat","configOptions":[{"type":"select","category":"model","id":"model","currentValue":"default"}]}}'
+expect '"method":"session/set_config_option"' '"value":"gemini-fixture"'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"type":"select","category":"model","id":"model","currentValue":"gemini-fixture"}]}}'
+expect '"method":"session/prompt"' 'available_kira_tools' 'message_send'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"text\":\"\",\"calls\":[{\"name\":\"message_send\",\"arguments\":{\"text\":\"ACP reply\"}}]}"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#).unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_chatd"));
+        command
+            .arg("--config")
+            .arg(&path)
+            .env("KIRA_GOOGLE_ACP_BIN", &agy)
+            .env("GEMINI_API_KEY", "test-key")
+            .env_remove("KIRA_GOOGLE_ACP_HOME");
+        command
+    };
+    let issued = command()
+        .args(["clients", "issue", "test"])
+        .output()
+        .unwrap();
+    assert!(issued.status.success());
+    let token = String::from_utf8(issued.stdout).unwrap();
+    let mut server = Server(
+        command()
+            .arg("serve")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line.trim().strip_prefix("listening=").unwrap();
+    let mut request = format!("ws://{addr}/v1/connect")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", token.trim()).parse().unwrap(),
+    );
+    let (mut socket, _) = tungstenite::connect(request).unwrap();
+    let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() else {
+        panic!("local plaintext websocket");
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let send = |value: Value| Message::Text(value.to_string().into());
+    socket
+        .send(send(
+            json!({"type":"hello","version":1,"accounts":["a"],"tools":["message.send"]}),
+        ))
+        .unwrap();
+    assert!(
+        socket
+            .read()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("hello_ack")
+    );
+    socket.send(send(json!({
+        "type":"event","account":"a","conversation":"room","external_event_id":"1","kind":"message",
+        "actor":"test","hint":"wake","delivery":"conversational","conversation_kind":"group","content":{"text":"hello"}
+    }))).unwrap();
+    assert!(
+        socket
+            .read()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("receipt")
+    );
+    let action: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(action["tool"], "message.send");
+    assert_eq!(action["conversation"], "room");
+    assert_eq!(action["arguments"]["text"], "ACP reply");
+}

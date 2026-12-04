@@ -1,15 +1,11 @@
 #!/bin/sh
 # Test fixture for the ACP JSON-RPC handshake; exits on an unexpected frame.
 set -eu
-case "$*" in
-    'acp --agent kira-chat --sandbox --disable-telemetry')
-        model=flash ;;
-    'acp --agent kira-chat --sandbox --disable-telemetry --model gemini-fixture-low')
-        model=inherit ;;
-    *) exit 1 ;;
-esac
+[ "$*" = 'acp --agent kira-chat --sandbox --disable-telemetry' ]
 [ "$HOME" = "$PWD" ]
-grep -q "^model: $model\$" .agents/agents/kira-chat.md
+model=$(sed -n 's/^model: //p' .agents/agents/kira-chat.md)
+case "$model" in flash|inherit) ;; *) exit 1 ;; esac
+grep -q 'put the actual reply in a message_send call' .agents/agents/kira-chat.md
 grep -q '^tools: \[\]$' .agents/agents/kira-chat.md
 grep -q 'Kira test persona' .agents/agents/kira-chat.md
 

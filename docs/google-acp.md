@@ -11,7 +11,7 @@ name = "auto"
 input_modalities = ["text", "image"]
 ```
 
-`auto` 沿用 Antigravity 的默认模型。可使用 ACP 会话报告的具体模型 ID，旧版 `flash` 和 `pro` 配置仍可使用。查询优先使用 ACP 会话的模型选项，兼容模式运行 `agy models`。只使用文字时设为 `["text"]`。图片仍可使用原有的按需或随消息读取方式，ACP 服务需要在握手时声明图片能力。原有的 `base_url`、采样参数和 `max_output_tokens` 会保存在配置里，切回 OpenAI 兼容后端时继续使用。切回时填入对应的模型 ID。
+`auto` 沿用 Antigravity 的默认模型。具体模型 ID 通过 ACP 会话的模型选项生效。如果 CLI 未暴露这个选项，可用 `auto` 或更新 agy。旧版 `flash` 和 `pro` 配置仍可使用。查询优先使用 ACP 会话的模型选项，兼容模式运行 `agy models`。只使用文字时设为 `["text"]`。图片仍可使用原有的按需或随消息读取方式，ACP 服务需要在握手时声明图片能力。原有的 `base_url`、采样参数和 `max_output_tokens` 会保存在配置里，切回 OpenAI 兼容后端时继续使用。切回时填入对应的模型 ID。
 
 ## 认证
 
@@ -34,4 +34,4 @@ env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME \
 
 每个 Kira 模型步骤开启新的 ACP 会话，只传该步骤原本有权读取的上下文。多轮聊天历史和记忆继续由 Kira 管理。平台连接协议、注意力、外发与后台预算沿用现有逻辑。一个 ACP 步骤计为一次 Kira 模型调用，Google 的计费与额度由你的认证方式和账户决定。
 
-工具定义和上次工具结果随 ACP 提示传入。模型以 JSON 提议调用，Kira 用原有的工具参数、权限和会话范围校验处理。ACP 自带的文件、终端及 MCP 权限请求保持关闭。切换后可以先发一条普通私聊，再试历史查询或看图。启动状态和模型错误可在 chatd 日志中查看。
+工具定义和上次工具结果随 ACP 提示传入。聊天回复通过 JSON 中的 `message_send` 调用进入发送队列。其他工具也使用 JSON 提议调用，Kira 用原有的工具参数、权限和会话范围校验处理。ACP 自带的文件、终端及 MCP 权限请求保持关闭。切换后可以先发一条普通私聊，再试历史查询或看图。启动状态和模型错误可在 chatd 日志中查看。

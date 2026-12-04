@@ -84,32 +84,34 @@ impl Client {
                 prompt.iter().any(|part| part["type"] == "image"),
             )
             .await?;
-        let mut step = ModelStep::default();
         let id = session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or("Google ACP session ID missing")?;
-        if !matches!(model, "" | "auto" | "flash" | "pro")
-            && let Some(option) = model_option(&session)
-            && option["currentValue"].as_str() != Some(model)
-        {
-            let config_id = option["id"]
-                .as_str()
-                .ok_or("Google ACP model option is invalid")?;
-            let config = self
-                .request(
-                    "session/set_config_option",
-                    json!({"sessionId":id,"configId":config_id,"value":model}),
-                    Some(id),
-                    &mut step,
-                )
-                .await?;
-            if model_option(&config).and_then(|option| option["currentValue"].as_str())
-                != Some(model)
-            {
-                return Err("Google ACP did not confirm the selected model".into());
+        if !matches!(model, "" | "auto" | "flash" | "pro") {
+            let option = model_option(&session).ok_or(
+                "Google ACP did not expose a session model option. Choose auto or update agy.",
+            )?;
+            if option["currentValue"].as_str() != Some(model) {
+                let config_id = option["id"]
+                    .as_str()
+                    .ok_or("Google ACP model option is invalid")?;
+                let updated = self
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":id,"configId":config_id,"value":model}),
+                        Some(id),
+                        &mut ModelStep::default(),
+                    )
+                    .await?;
+                if model_option(&updated).and_then(|option| option["currentValue"].as_str())
+                    != Some(model)
+                {
+                    return Err("Google ACP did not confirm the selected model".into());
+                }
             }
         }
+        let mut step = ModelStep::default();
         let result = self
             .request(
                 "session/prompt",
