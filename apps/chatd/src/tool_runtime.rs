@@ -181,9 +181,14 @@ impl ToolRuntime {
             else {
                 return ActionStatus::RejectedWith(json!({"code":"invalid_arguments"}));
             };
+            if let Err(field) = filters.validate() {
+                return ActionStatus::RejectedWith(
+                    json!({"code":"invalid_arguments","field":field}),
+                );
+            }
             return match self
                 .inbox
-                .global_memory_search(action.action_id, &filters)
+                .global_memory_search_in_timezone(action.action_id, &filters, &self.timezone())
                 .await
             {
                 Ok(data) if self.global_memory_enabled() => {
@@ -864,14 +869,17 @@ fn global_memory_spec() -> ToolSpec {
     ToolSpec {
         id: GLOBAL_MEMORY_TOOL.into(), category: "memory".into(),
         description: "Search saved conversations, memories and confirmed replies across accounts and platforms.".into(),
-        usage: "For explicit requests about what was just said elsewhere, use kind=history, other_conversations=true, and recent_minutes (for example 15). In private chat, linked_identity_only refers to the current speaker's explicitly linked accounts. Filter by platform, account, conversation or speaker when known. Omit query unless you know a keyword from the original message. Use results only for the requested recall.".into(),
+        usage: "Separate search terms with spaces. More distinct matched terms rank higher, then newer records. Set since (inclusive) and until (exclusive) as RFC 3339 times with an offset for dates such as last night. Pass next_before_id back as before_id with the same filters. For a recent exchange elsewhere use kind=history, other_conversations=true and a short recent_minutes window. In private chat, linked_identity_only limits results to the current speaker's explicitly linked accounts.".into(),
         effect: EffectKind::Read, min_role: None,
         input_schema: json!({"type":"object","properties":{
             "query":{"type":"string","maxLength":256},"platform":{"type":"string","maxLength":256},
             "account":{"type":"string","maxLength":256},"conversation":{"type":"string","maxLength":256},
             "actor":{"type":"string","maxLength":256},"kind":{"type":"string","enum":["history","memory"]},"limit":{"type":"integer","minimum":1,"maximum":8},
             "other_conversations":{"type":"boolean"},"recent_minutes":{"type":"integer","minimum":1,"maximum":120},
-            "linked_identity_only":{"type":"boolean"}
+            "linked_identity_only":{"type":"boolean"},
+            "since":{"type":"string","maxLength":48,"description":"Inclusive RFC 3339 time with a UTC offset."},
+            "until":{"type":"string","maxLength":48,"description":"Exclusive RFC 3339 time with a UTC offset."},
+            "before_id":{"type":"string","maxLength":96,"description":"Pass next_before_id with the same search filters."}
         },"additionalProperties":false}),
         output_schema: json!({"type":"object"}),
     }
@@ -883,7 +891,7 @@ fn history_spec() -> ToolSpec {
         category: "history".into(),
         description: "Search messages and attachment IDs in the current conversation.".into(),
         usage:
-            "Omit filters for recent messages. Reuse next_before as before to get older results."
+            "Omit filters for recent messages. Use from_ms and to_ms (Unix milliseconds) to read a past time window. Reuse next_before as before to get older results."
                 .into(),
         effect: EffectKind::Read,
         min_role: None,
