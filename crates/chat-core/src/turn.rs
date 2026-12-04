@@ -538,6 +538,21 @@ where
     memory_dependencies.episodes = ids;
     recent.extend(episodes);
     if direct_chat {
+        let profile = inbox
+            .dialogue_profile(&origin, &pending.event.actor, now)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !profile.is_empty() {
+            let mut preferences = serde_json::Map::new();
+            for (id, key, value) in profile {
+                memory_dependencies.facts.push(id);
+                preferences.insert(key, json!(value));
+            }
+            recent.push(HistoryItem {
+                role: "dialogue_profile",
+                content: Value::Object(preferences),
+            });
+        }
         let query = unread
             .iter()
             .map(|event| {

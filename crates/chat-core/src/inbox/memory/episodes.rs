@@ -55,7 +55,7 @@ struct Relationship {
 }
 
 /// Return the actual excerpt, even when the model changed its typography.
-fn grounded_excerpt<'a>(source: &'a str, proposed: &str) -> Option<&'a str> {
+pub(super) fn grounded_excerpt<'a>(source: &'a str, proposed: &str) -> Option<&'a str> {
     let proposed = proposed.trim();
     if !proposed.chars().any(char::is_alphanumeric) {
         return None;

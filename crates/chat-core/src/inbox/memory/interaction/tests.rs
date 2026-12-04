@@ -126,7 +126,7 @@ async fn idle_request_separates_delivered_exchanges_from_user_fact_evidence() {
             let event = serde_json::from_value(serde_json::json!({
                 "account":"bot","conversation":"A","actor":"a","external_event_id":"grounding",
                 "kind":"message","conversation_kind":"direct",
-                "content":{"text":"我常听 Jazz，Fusion。小　雨是我的同事。"}
+                "content":{"text":"以后请用 Markdown，列表。小　雨是我的同事。"}
             }))
             .unwrap();
             db.publish("client", &event).await.unwrap().seq
@@ -176,19 +176,19 @@ async fn idle_request_separates_delivered_exchanges_from_user_fact_evidence() {
     let source = claim
         .evidence
         .iter()
-        .find(|e| e.text.contains("Jazz"))
+        .find(|e| e.text.contains("Markdown"))
         .unwrap()
         .seq;
     let wrong_source = claim.evidence.iter().find(|e| e.seq != source).unwrap().seq;
     let proposal = serde_json::json!({"items":[
         {"topic":"update","summary":"chat","importance":2,"source_seqs":[source],"familiar":true,
          "fact":{"topic":"invented","value":"reply 0 in A","source_seq":source}},
-        {"topic":"music","summary":"shared a music preference","importance":2,"source_seqs":[source],
-         "fact":{"topic":"music","value":"jazz,fusion","source_seq":source},
+        {"topic":"format","summary":"shared a reply preference","importance":2,"source_seqs":[source],
+         "fact":{"topic":"dialogue.format","value":"markdown,列表","source_seq":source},
          "relationship":{"peer":"小雨","relation":"同 事","source_seq":source}},
         {"topic":"wrong citation","summary":"unsupported details","importance":2,
          "source_seqs":[source,wrong_source],
-         "fact":{"topic":"wrong","value":"Jazz，Fusion","source_seq":wrong_source},
+         "fact":{"topic":"wrong","value":"Markdown，列表","source_seq":wrong_source},
          "relationship":{"peer":"小雨","relation":"同事","source_seq":wrong_source}}
     ]});
     db.complete_consolidation(claim, 201, Ok(serde_json::from_value(proposal).unwrap()))
@@ -197,7 +197,12 @@ async fn idle_request_separates_delivered_exchanges_from_user_fact_evidence() {
     assert_eq!(db.relationship_routes().await.unwrap().len(), 1);
     let facts = db.list_memories(10, None).await.unwrap();
     assert_eq!(facts.len(), 1);
-    assert_eq!(facts[0].value, "Jazz，Fusion");
+    assert_eq!(facts[0].value, "Markdown，列表");
+    let profile = db.dialogue_profile(&scope("A"), "a", 202).await.unwrap();
+    assert_eq!(
+        profile,
+        [(facts[0].fact_id, "format".into(), "Markdown，列表".into())]
+    );
     let edges: Vec<(String, String, i64)> =
         sqlx::query_as("SELECT peer,relation,source_seq FROM memory_relationship_edges")
             .fetch_all(&db.0)

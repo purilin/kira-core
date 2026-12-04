@@ -125,7 +125,8 @@ impl Inbox {
             let mut status = effect.status();
             match (effect, contact_person) {
                 (Effect::Memory(proposal), _) => {
-                    if !Self::save_memory_fact(&mut txn, seq, proposal, now_ms).await? {
+                    if !Self::remember_from_turn(&mut txn, pending, batch, proposal, now_ms).await?
+                    {
                         status = "memory_not_saved";
                     }
                 }

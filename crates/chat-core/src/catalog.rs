@@ -341,7 +341,7 @@ pub(crate) fn contact_tools() -> [OfferedTool; 3] {
 pub(crate) fn memory_tool() -> OfferedTool {
     OfferedTool {
         name: "memory_manage".into(),
-        description: "In this private conversation, remember a familiar person's explicitly stated fact or correction using a stable topic, schedule an explicitly requested follow-up, or close an existing follow-up that is resolved or cancelled. Convert times to UTC Unix milliseconds using the supplied current time and timezone. Use linked sharing only with the person's consent.".into(),
+        description: "In this private conversation, remember a familiar person's explicitly stated fact or correction using a stable topic, schedule an explicitly requested follow-up, or close an existing follow-up that is resolved or cancelled. Convert times to UTC Unix milliseconds using the supplied current time and timezone. Use linked sharing only with the person's consent. For durable reply preferences explicitly stated or corrected in the current private messages, use topic dialogue.address (form of address), dialogue.tone, dialogue.length, or dialogue.format (e.g. emoji or lists), with a short contiguous phrase copied from the speaker. Use the same topic to update a preference, and keep it private to this conversation. One-off requests are not durable preferences.".into(),
         schema: serde_json::json!({"type":"object","properties":{
             "operation":{"type":"string","enum":["remember","schedule","close"]},
             "topic":{"type":"string"},"value":{"type":"string"},"share_with_linked_dm":{"type":"boolean"},

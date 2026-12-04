@@ -1,5 +1,6 @@
 mod episodes;
 mod interaction;
+mod profile;
 pub use episodes::Consolidation;
 use interaction::PrivateInteraction;
 mod follow_ups;
@@ -8,6 +9,7 @@ pub use follow_ups::{FollowUp, FollowUpIntent};
 use super::Inbox;
 use crate::{catalog::Scope, config::Budget, event::Event};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{FromRow, Row, SqliteConnection, sqlite::SqliteRow};
 
 const DAY_MS: i64 = 86_400_000;
@@ -152,6 +154,25 @@ const PRIVATE_ACTOR: &str = "
        ORDER BY observed.seq DESC LIMIT 1)";
 const JOB_FIELDS: &str = "job_id,through_seq,processed_seq,semantic_seq,attempts,next_attempt_ms,lease_until_ms,last_error";
 
+fn evidence_text(content: &Value) -> Option<String> {
+    content["text"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            Some(
+                content["parts"]
+                    .as_array()?
+                    .iter()
+                    .take(8)
+                    .filter(|p| p["type"] == "text")
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        })
+}
+
 impl Inbox {
     pub(crate) async fn save_memory_fact(
         conn: &mut SqliteConnection,
@@ -176,7 +197,10 @@ impl Inbox {
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        if key.len() > MAX_TOPIC {
+        if key.len() > MAX_TOPIC
+            || (key.starts_with("dialogue.")
+                && !profile::valid_profile_value(&key, value, proposal.share_with_linked_dm))
+        {
             return Ok(false);
         }
         let Some((client, account, conversation, actor)) = sqlx::query_as::<_, (String, String, String, String)>(
@@ -239,6 +263,7 @@ impl Inbox {
                 row_number() OVER (PARTITION BY topic_key ORDER BY f.source_seq DESC,f.fact_id DESC) AS position
                 FROM memory_facts f
              WHERE {PRIVATE_ACTOR} AND f.ended_ms IS NULL AND f.valid_from_ms<=?5
+               AND f.topic_key NOT GLOB 'dialogue.*'
                AND (f.valid_until_ms IS NULL OR f.valid_until_ms>?5) AND {SOURCE_LIVE}
                AND ((f.client_id=?1 AND f.account=?2 AND f.conversation=?3 AND f.actor=?4)
                  OR (f.audience='linked_private' AND EXISTS (
@@ -443,22 +468,7 @@ impl Inbox {
                 {
                     return None;
                 }
-                let text = event.content["text"]
-                    .as_str()
-                    .filter(|text| !text.trim().is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        Some(
-                            event.content["parts"]
-                                .as_array()?
-                                .iter()
-                                .take(8)
-                                .filter(|p| p["type"] == "text")
-                                .filter_map(|p| p["text"].as_str())
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        )
-                    })?;
+                let text = evidence_text(&event.content)?;
                 let end = text.floor_char_boundary(text.len().min(MAX_TEXT));
                 (!text[..end].trim().is_empty()).then(|| {
                     (
