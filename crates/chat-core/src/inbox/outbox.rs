@@ -50,6 +50,9 @@ impl Inbox {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM actions a
                 WHERE a.action_id = ? AND (a.event_seq IN (SELECT event_seq FROM blocked_contact_claims)
+                    OR EXISTS (SELECT 1 FROM blocked_conversations b
+                       WHERE b.client_id=a.payload ->> '$.client_id' AND b.account=a.payload ->> '$.account'
+                         AND b.conversation=a.payload ->> '$.conversation')
                     OR EXISTS (SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
@@ -73,7 +76,10 @@ impl Inbox {
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM contact_claims c JOIN turns t ON t.event_seq = c.event_seq
                WHERE c.event_seq = ? AND t.outcome = 'contact_claimed'
-               AND c.event_seq NOT IN (SELECT event_seq FROM blocked_contact_claims))",
+               AND c.event_seq NOT IN (SELECT event_seq FROM blocked_contact_claims)
+               AND NOT EXISTS(SELECT 1 FROM blocked_conversations b JOIN events e ON e.seq=c.event_seq
+                   WHERE b.client_id=e.client_id AND b.account=e.account
+                     AND b.conversation=e.payload ->> '$.conversation'))",
         ).bind(trigger.seq).fetch_one(&mut *txn).await?;
         let mut outcome = if step.is_some() {
             "silent"

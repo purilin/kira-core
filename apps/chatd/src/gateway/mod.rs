@@ -20,7 +20,8 @@ use axum::{
 };
 use chat_core::{
     catalog::{Scope, ToolSpec, matches_schema},
-    event::{Delivery, Event},
+    config::Config,
+    event::{Delivery, Event, Hint},
     inbox::Inbox,
     media::{ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN},
     plugin::PluginRegistry,
@@ -42,12 +43,14 @@ struct Gateway {
     platforms: PlatformSessions,
     plugins: Arc<PluginRegistry>,
     downloads: files::Downloads,
+    settings: tokio::sync::watch::Receiver<Config>,
 }
 
 pub(crate) fn router(
     inbox: Inbox,
     platforms: PlatformSessions,
     plugins: Arc<PluginRegistry>,
+    settings: tokio::sync::watch::Receiver<Config>,
 ) -> Router {
     Router::new()
         .route("/v1/connect", get(connect))
@@ -57,6 +60,7 @@ pub(crate) fn router(
             platforms,
             plugins,
             downloads: files::Downloads::default(),
+            settings,
         })
 }
 
@@ -655,7 +659,14 @@ async fn handle_event(
         return event_error("invalid_event", Some(&event.external_event_id));
     }
     let mut adjusted;
-    let event = if let Some(hint) = gateway.plugins.attention_hint(event) {
+    let keyword_wake =
+        event.matches_wake_keyword(&gateway.settings.borrow().attention.wake_keywords);
+    let hint = if keyword_wake {
+        Some(Hint::Wake)
+    } else {
+        gateway.plugins.attention_hint(event)
+    };
+    let event = if let Some(hint) = hint {
         adjusted = event.clone();
         adjusted.hint = hint;
         adjusted

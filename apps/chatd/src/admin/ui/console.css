@@ -379,3 +379,9 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
 .prompt-rule { margin-top: 12px; }
 .prompt-rule h3 { font-size: 13px; margin: 0; overflow-wrap: anywhere; }
 .prompt-rule pre { background: var(--rail); border-radius: 7px; font-size: 12px; margin: 0 0 8px; padding: 9px 11px; }
+
+.block-list { max-height: 24rem; overflow: auto; margin: 8px 0; }
+.block-row { display: flex; align-items: flex-start; gap: 11px; padding: 9px 2px; border-bottom: 1px solid var(--border); cursor: pointer; }
+.block-row input { flex-shrink: 0; margin-top: 3px; accent-color: var(--accent); }
+.block-row span { min-width: 0; overflow-wrap: anywhere; }
+.block-row small { display: block; color: var(--muted); margin-top: 2px; }

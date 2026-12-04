@@ -13,6 +13,7 @@ mod batches;
 mod clients;
 mod contact;
 mod conversation_attention;
+mod conversation_block;
 pub use contact::ContactClaim;
 mod history;
 pub use history::HistoryQuery;
@@ -64,7 +65,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 26 {
+        if version > 27 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -280,6 +281,14 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
         }
+        if version < 27 {
+            sqlx::raw_sql(include_str!("../migrations/0027_blocked_conversations.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 27")
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(Self(pool, Default::default()))
     }
@@ -295,8 +304,9 @@ impl Inbox {
         .fetch_optional(&mut *transaction).await?;
         let seq = match inserted {
             Some(seq) => {
-                sqlx::query("INSERT INTO pending_events(seq) VALUES (?)")
-                    .bind(seq)
+                sqlx::query("INSERT INTO pending_events(seq) SELECT ? WHERE NOT EXISTS(
+                    SELECT 1 FROM blocked_conversations WHERE client_id=? AND account=? AND conversation=?)")
+                    .bind(seq).bind(client_id).bind(&event.account).bind(&event.conversation)
                     .execute(&mut *transaction)
                     .await?;
                 seq

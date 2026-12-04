@@ -193,7 +193,7 @@ mod tests {
         let seq = inbox.publish("client", &event).await.unwrap().seq;
         // Restore the v25 schema while keeping the original unread row.
         sqlx::raw_sql("DROP TRIGGER index_pending_input; DROP TRIGGER sync_action_status;
-            DROP TABLE pending_inputs; DROP VIEW event_scheduling_fields; DROP INDEX in_flight_claims;
+            DROP TABLE blocked_conversations; DROP TABLE pending_inputs; DROP VIEW event_scheduling_fields; DROP INDEX in_flight_claims;
             ALTER TABLE actions DROP COLUMN claimed_ms; PRAGMA user_version=25;")
             .execute(&inbox.0).await.unwrap();
         inbox.close().await;

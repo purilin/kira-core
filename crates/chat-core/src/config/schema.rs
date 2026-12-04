@@ -191,6 +191,7 @@ pub struct Attention {
     pub pace_replies: bool,
     pub group_quiet_ms: u32,
     pub group_sleep_minutes: u32,
+    pub wake_keywords: Vec<String>,
     pub max_batch_wait_ms: u32,
     pub legacy_message_delivery: LegacyDelivery,
 }
@@ -204,6 +205,7 @@ impl Default for Attention {
             pace_replies: true,
             group_quiet_ms: 3000,
             group_sleep_minutes: 15,
+            wake_keywords: Vec::new(),
             max_batch_wait_ms: 6000,
             legacy_message_delivery: LegacyDelivery::AsHint,
         }
@@ -329,6 +331,13 @@ impl Config {
             return Err(
                 "attention.background_check_interval_secs: expected a positive interval".into(),
             );
+        }
+        if config.attention.wake_keywords.len() > 64
+            || config.attention.wake_keywords.iter().any(|word| {
+                word.trim().is_empty() || word.len() > 128 || word.contains(['\n', '\r'])
+            })
+        {
+            return Err("attention.wake_keywords: expected at most 64 non-empty keywords of up to 128 bytes on a single line each".into());
         }
         if config.attention.max_batch_wait_ms == 0
             || config.attention.direct_quiet_ms > config.attention.max_batch_wait_ms

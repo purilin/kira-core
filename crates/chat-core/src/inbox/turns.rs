@@ -53,6 +53,19 @@ impl Inbox {
         let last = batch.last().map_or(seq, |event| event.seq);
         // Serialize the final inbox check with publishing input and enqueuing effects.
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        // Blocking drops both queues. An already-running model step must not
+        // restore work if the operator unblocks before the model responds.
+        let still_queued: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+            SELECT 1 FROM pending_events WHERE seq=?1
+            UNION ALL SELECT 1 FROM turn_continuations WHERE turn_id=?1)",
+        )
+        .bind(seq)
+        .fetch_one(&mut *txn)
+        .await?;
+        if !still_queued {
+            return Ok(StepResult::Stopped);
+        }
         let stale = can_refresh
             && !refreshed
             && !continue_turn

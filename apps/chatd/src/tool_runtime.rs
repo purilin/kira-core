@@ -166,6 +166,12 @@ impl ToolRuntime {
     }
 
     pub(crate) async fn dispatch(&self, mut action: Action) -> ActionStatus {
+        if !matches!(
+            self.inbox.conversation_blocked(&action.target()).await,
+            Ok(false)
+        ) {
+            return ActionStatus::RejectedWith(json!({"code":"conversation_blocked"}));
+        }
         if action.client_id == GLOBAL_MEMORY_TARGET {
             if !self.global_memory_enabled()
                 || action.tool.as_deref() != Some(GLOBAL_MEMORY_TOOL)
@@ -450,6 +456,9 @@ impl CatalogProvider for ToolRuntime {
     }
 
     async fn contact_available(&self, person: &str, scope: &Scope) -> bool {
+        if !matches!(self.inbox.conversation_blocked(scope).await, Ok(false)) {
+            return false;
+        }
         let (configured, automatic) = {
             let config = self.settings.borrow();
             let now_ms =

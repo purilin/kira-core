@@ -117,6 +117,10 @@ pub(crate) fn router(
             post(google_login::complete),
         )
         .route("/admin/v1/adapters", get(adapters))
+        .route(
+            "/admin/v1/conversations/block",
+            axum::routing::put(set_conversation_block),
+        )
         .route("/admin/v1/budget", get(budget))
         .route("/admin/v1/turns", get(turns))
         .route("/admin/v1/turns/{id}", get(turn))
@@ -281,6 +285,27 @@ async fn budget(State(state): State<AdminState>) -> ApiResponse {
             * 1000
     );
     Ok(Json(result))
+}
+
+async fn set_conversation_block(
+    State(state): State<AdminState>,
+    Json(change): Json<ConversationBlock>,
+) -> ApiResponse {
+    if !state
+        .inbox
+        .set_conversation_blocked(&change.scope, change.blocked)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::not_found());
+    }
+    Ok(Json(json!({"blocked":change.blocked})))
+}
+
+#[derive(Deserialize)]
+struct ConversationBlock {
+    scope: chat_core::catalog::Scope,
+    blocked: bool,
 }
 
 async fn adapters(State(state): State<AdminState>) -> Json<Value> {

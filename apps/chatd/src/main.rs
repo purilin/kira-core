@@ -330,7 +330,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         }
     };
     tokio::pin!(admin_server);
-    let router = gateway::router(inbox.clone(), platforms, plugins);
+    let router = gateway::router(inbox.clone(), platforms, plugins, settings.clone());
     let tools_search_enabled = tools.search_enabled();
     let worker = worker::run(inbox, tools, settings, credentials.subscribe());
     tokio::pin!(worker);

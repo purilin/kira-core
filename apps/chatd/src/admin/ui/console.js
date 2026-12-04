@@ -44,7 +44,7 @@ const groups = [
   ] },
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
     ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
-    ["群聊注意力", ["attention.group_sleep_minutes"]],
+    ["群聊注意力", ["attention.group_sleep_minutes", "attention.wake_keywords"]],
     ["回合限制", ["turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
     ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
   ] },
@@ -71,6 +71,7 @@ const descriptions = {
   "attention.pace_replies": ["启用回复节奏", "对合批会话按回复长度安排发送间隔。"],
   "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
+  "attention.wake_keywords": ["群聊唤醒词", "每行一个关键词。群聊正文包含关键词时会唤醒，英文匹配忽略大小写。留空关闭。"],
   "attention.group_sleep_minutes": ["活跃群休眠时长", "分钟。她多次明确选择略过活跃群时暂时休眠。设为 0 可关闭。", 0],
   "attention.max_batch_wait_ms": ["最长合批等待", "毫秒。不能小于任一静默窗口。", 1],
   "attention.background_check_interval_secs": ["后台检查间隔", "秒。后台主动检查的最小间隔。", 1],
@@ -406,8 +407,9 @@ function renderField(path) {
   const [title, detail, min, max] = getDescription(path);
   const googleName = path === "model.name" && usesGoogleAcp();
   const choices = options[path];
+  const keywords = path === "attention.wake_keywords";
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
-  const field = el("div", "field" + (schema.multiline ? " wide" : ""));
+  const field = el("div", "field" + (schema.multiline || keywords ? " wide" : ""));
   field.dataset.path = path;
   const info = el("div");
   const label = el("label", "", title);
@@ -465,7 +467,7 @@ function renderField(path) {
     }
     control.append(input);
   } else {
-    input = el(schema.multiline ? "textarea" : "input", "field-input");
+    input = el(schema.multiline || keywords ? "textarea" : "input", "field-input");
     if (schema.type === "number" || schema.type === "integer") {
       input.type = "number";
       input.classList.add("number");
@@ -474,7 +476,7 @@ function renderField(path) {
       if (max !== undefined) input.max = max;
       if (schema.type === "integer") input.required = true;
     }
-    input.value = value ?? "";
+    input.value = keywords ? (value || []).join("\n") : value ?? "";
     input.placeholder = path === "model.name" ? "例如 deepseek-chat" : "使用默认值";
     control.append(input);
   }
@@ -499,7 +501,7 @@ function renderField(path) {
     input.setAttribute("aria-invalid", String(state.invalid.has(path)));
     error.hidden = !state.invalid.has(path);
     error.textContent = state.invalid.has(path)
-      ? (schema.multiline ? "请输入人格内容，或选择恢复默认。" : "请输入允许范围内的值。") : "";
+      ? (keywords ? "最多 64 个关键词，每个最多 128 字节。" : schema.multiline ? "请输入人格内容，或选择恢复默认。" : "请输入允许范围内的值。") : "";
     const declared = (state.config.configured_paths || []).includes(path);
     origin.textContent = !state.config.configured ? "显示运行值 · 磁盘配置无效"
       : state.draft.has(path) ? (state.draft.get(path) === null ? "恢复默认 · 待保存" : "修改待保存")
@@ -515,6 +517,9 @@ function renderField(path) {
       value = input.value === "" ? null : Number(input.value);
       invalid = input.validity.badInput || !input.validity.valid;
       if (!Number.isFinite(value) && value !== null) invalid = true;
+    } else if (keywords) {
+      value = [...new Set(input.value.split(/\r?\n/).map(word => word.trim()).filter(Boolean))];
+      invalid = value.length > 64 || value.some(word => new TextEncoder().encode(word).length > 128);
     } else {
       value = path === "timezone" && !input.value.trim() ? null : input.value;
       invalid = path === "persona.system_prompt" && !input.value.trim()
@@ -639,6 +644,86 @@ function renderPromptLayers() {
   return section;
 }
 
+function renderConversationBlacklist() {
+  const section = el("section", "card");
+  const heading = el("div", "panel-heading");
+  heading.append(el("h2", "", "会话黑名单"));
+  const body = el("div", "prompt-layers");
+  const note = el("p", "prompt-note", "勾选后立即停止处理该会话的新消息及待处理队列。已有记录仍可查看。取消勾选后从下一条新消息恢复。");
+  const filter = el("input", "field-input");
+  filter.type = "search";
+  filter.placeholder = "筛选已加载的会话";
+  filter.setAttribute("aria-label", filter.placeholder);
+  const list = el("div", "block-list");
+  const status = el("p", "prompt-note");
+  status.setAttribute("role", "status");
+  const rooms = new Map();
+  let cursor = null;
+  let loaded = false;
+  const token = state.token;
+  const more = button("加载已记录的会话", "secondary small", async () => {
+    more.disabled = true;
+    status.textContent = "正在加载会话…";
+    try {
+      const { data } = await request("/memory/scopes" + (cursor == null ? "" : "?cursor=" + cursor), { token });
+      if (state.token !== token || !section.isConnected) return;
+      for (const room of data.items) rooms.set(scopeKey(room), room);
+      cursor = data.next_cursor;
+      loaded = true;
+      more.hidden = cursor == null;
+      more.textContent = "加载更多会话";
+      status.textContent = "";
+      draw();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      more.disabled = false;
+    }
+  });
+
+  function draw() {
+    const query = filter.value.trim().toLowerCase();
+    const rows = [...rooms.values()].filter(room =>
+      [room.platform, room.account, room.title, room.conversation].some(value => value?.toLowerCase().includes(query)));
+    list.replaceChildren();
+    for (const room of rows) {
+      const row = el("label", "block-row");
+      const checkbox = el("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = room.blocked === true;
+      checkbox.disabled = !state.config.can_write;
+      const scope = {client_id: room.client_id, account: room.account, conversation: room.conversation};
+      checkbox.addEventListener("change", async () => {
+        checkbox.disabled = true;
+        const blocked = checkbox.checked;
+        try {
+          const { data } = await request("/conversations/block", {method:"PUT", token, body:{scope, blocked}});
+          room.blocked = data.blocked;
+          status.textContent = room.blocked ? "已加入黑名单。" : "已移出黑名单。";
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          checkbox.checked = room.blocked === true;
+          checkbox.disabled = !state.config?.can_write;
+        }
+      });
+      const details = el("span");
+      details.append(el("strong", "", room.title || room.conversation),
+        el("small", "", [room.platform, room.account, room.conversation].join(" · ")));
+      row.append(checkbox, details);
+      list.append(row);
+    }
+    if (loaded && !rows.length) list.append(el("p", "prompt-note", "没有匹配的已加载会话。"));
+    filter.hidden = !loaded;
+  }
+
+  filter.addEventListener("input", draw);
+  draw();
+  body.append(note, filter, list, more, status);
+  section.append(heading, body);
+  return section;
+}
+
 function renderSettings() {
   if (!state.config) return;
   const nav = groups.map((group) => {
@@ -672,6 +757,10 @@ function renderSettings() {
       if (matches.includes("persona.system_prompt") && state.config.prompt_layers && !modifiedOnly) {
         contents.push(renderPromptLayers());
       }
+    }
+    if (group.id === "attention" && !modifiedOnly
+        && (!search || ["黑名单", "会话", "blacklist"].some(term => term.includes(search)))) {
+      contents.push(renderConversationBlacklist());
     }
     if (group.id === "model" && search && !modifiedOnly && state.config.prompt_layers
         && !contents.some(section => section.querySelector(".prompt-layers"))

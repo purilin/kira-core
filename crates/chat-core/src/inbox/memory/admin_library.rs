@@ -155,9 +155,11 @@ impl Inbox {
         &self,
         cursor: Option<i64>,
     ) -> Result<Value, sqlx::Error> {
-        let entries: Vec<(String, String, String, String, i64, Option<String>)> = sqlx::query_as(
-            "SELECT e.client_id,coalesce(c.label,e.client_id),e.account,e.payload ->> '$.conversation',max(e.seq),e.payload ->> '$.conversation_title'
+        let entries: Vec<(String, String, String, String, i64, Option<String>, bool)> = sqlx::query_as(
+            "SELECT e.client_id,coalesce(c.label,e.client_id),e.account,e.payload ->> '$.conversation',max(e.seq),e.payload ->> '$.conversation_title', b.client_id IS NOT NULL
              FROM events e LEFT JOIN clients c ON c.id=e.client_id
+             LEFT JOIN blocked_conversations b ON b.client_id=e.client_id AND b.account=e.account
+                 AND b.conversation=e.payload ->> '$.conversation'
              WHERE json_type(e.payload,'$.conversation')='text'
              GROUP BY e.client_id,e.account,e.payload ->> '$.conversation'
              HAVING (?1 IS NULL OR max(e.seq)<?1)
@@ -165,8 +167,8 @@ impl Inbox {
         ).bind(cursor).fetch_all(&self.0).await?;
         let next = (entries.len() > 300).then(|| entries[299].4);
         Ok(
-            json!({"items": entries.into_iter().take(300).map(|(client,platform,account,conversation,_,title)|
-            json!({"client_id":client,"platform":platform,"account":account,"conversation":conversation,"title":title})).collect::<Vec<_>>(), "next_cursor":next }),
+            json!({"items": entries.into_iter().take(300).map(|(client,platform,account,conversation,_,title,blocked)|
+            json!({"client_id":client,"platform":platform,"account":account,"conversation":conversation,"title":title,"blocked":blocked})).collect::<Vec<_>>(), "next_cursor":next }),
         )
     }
 
