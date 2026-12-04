@@ -29,6 +29,7 @@ function googleCredentials() {
   status.setAttribute("role", "status");
   const sources = {
     stored_key: "已保存 Gemini API Key",
+    stored_account: "已保存 Antigravity 账号登录",
     environment_key: "当前使用服务环境中的 Gemini API Key",
     account_directory: "已配置 Antigravity 登录目录",
     missing: "尚未配置 Google 认证",
@@ -69,8 +70,77 @@ function googleCredentials() {
   });
   save.disabled = true;
   input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
-  root.append(labeledControl("Gemini API Key", input), save);
+  root.append(googleAccountLogin(token, () => {
+    updating = true;
+    modelCatalog = null;
+    status.textContent = sources.stored_account;
+  }), labeledControl("Gemini API Key", input), save);
   return root;
+}
+
+const agyLoginErrors = {
+  agy_missing: "chatd 找不到 agy。请先安装 Antigravity CLI。",
+  agy_login_in_progress: "已有登录正在进行。请完成授权，或等链接过期后重试。",
+  agy_login_link_missing: "agy 没有提供授权链接。请确认当前版本支持终端授权。",
+  agy_login_link_timeout: "等待授权链接超时。请检查 agy 和 Google 的网络连接。",
+  agy_login_terminal: "chatd 无法为 agy 打开登录终端。",
+  agy_login_storage: "无法保存登录状态。请检查 chatd 对数据目录的权限。",
+  agy_login_expired: "授权链接已过期，请重新生成。",
+  agy_login_rejected: "agy 未接受此授权码，请重新生成链接并复制新的授权码。",
+  agy_login_finish_timeout: "等待 Google 验证超时，请重新登录。",
+  invalid_agy_login_code: "请粘贴 Google 页面显示的授权码。",
+};
+
+function googleAccountLogin(token, updated) {
+  const path = "/models/google-acp/login";
+  const content = el("div", "account-login");
+  const flow = el("div", "account-login");
+  const status = el("p", "operation-status");
+  status.setAttribute("role", "status");
+  const start = button("使用 Google 账号登录", "secondary small", async () => {
+    start.disabled = true;
+    status.textContent = "正在向 agy 请求授权链接…";
+    try {
+      const { data } = await request(path, { method: "POST", body: {}, token });
+      if (state.token !== token || !content.isConnected) return;
+      const link = el("a", "button secondary small", "打开 Google 授权页");
+      link.href = data.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      const input = el("input", "field-input");
+      input.type = "password";
+      input.autocomplete = "off";
+      input.maxLength = 1024;
+      input.spellcheck = false;
+      const finish = button("完成账号登录", "primary small", async () => {
+        const code = input.value.trim();
+        if (!code) return;
+        input.value = "";
+        input.disabled = finish.disabled = true;
+        status.textContent = "正在向 Google 验证授权码…";
+        try {
+          await request(path + "/complete", { method: "POST", body: { id: data.id, code }, token });
+          if (token !== state.token || !content.isConnected) return;
+          updated();
+          status.textContent = "账号登录成功，可以刷新模型列表。";
+        } catch (error) {
+          status.textContent = agyLoginErrors[error.code] || error.message;
+        } finally {
+          flow.replaceChildren();
+          start.disabled = false;
+        }
+      });
+      finish.disabled = true;
+      input.addEventListener("input", () => { finish.disabled = !input.value.trim(); });
+      flow.append(link, labeledControl("Google 一次性授权码", input), finish);
+      status.textContent = "在 Google 页面授权后，把显示的一次性授权码贴回来。链接五分钟内有效。";
+    } catch (error) {
+      status.textContent = agyLoginErrors[error.code] || error.message;
+      start.disabled = false;
+    }
+  });
+  content.append(start, status, flow);
+  return content;
 }
 
 function bindGooglePicker(control, input, disabled) {

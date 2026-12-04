@@ -1,4 +1,4 @@
-use crate::{model_credentials::GoogleKey, tool_runtime::ToolRuntime};
+use crate::{model_credentials::GoogleAuth, tool_runtime::ToolRuntime};
 use chat_core::{
     config::Config,
     inbox::Inbox,
@@ -15,34 +15,34 @@ pub async fn run(
     inbox: Inbox,
     tools: ToolRuntime,
     settings: watch::Receiver<Config>,
-    google_key: watch::Receiver<GoogleKey>,
+    google_auth: watch::Receiver<GoogleAuth>,
 ) {
     tokio::join!(
-        run_turns(&inbox, &tools, settings.clone(), google_key.clone()),
+        run_turns(&inbox, &tools, settings.clone(), google_auth.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
-        maintain(&inbox, settings, google_key),
+        maintain(&inbox, settings, google_auth),
     );
 }
 
 async fn maintain(
     inbox: &Inbox,
     settings: watch::Receiver<Config>,
-    google_key: watch::Receiver<GoogleKey>,
+    google_auth: watch::Receiver<GoogleAuth>,
 ) {
     loop {
         sleep(Duration::from_secs(2)).await;
         let config = settings.borrow().clone();
-        let key = google_key.borrow().clone();
+        let key = google_auth.borrow().clone();
         if let Err(reason) = maintain_once(inbox, &config, key).await {
             tracing::warn!(event = "memory.maintenance_failed", %reason);
         }
     }
 }
 
-async fn maintain_once(inbox: &Inbox, config: &Config, key: GoogleKey) -> Result<(), String> {
+async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Result<(), String> {
     if inbox
         .has_delivery_backlog()
         .await
@@ -63,7 +63,7 @@ async fn maintain_once(inbox: &Inbox, config: &Config, key: GoogleKey) -> Result
     if config.memory.semantic_calls_per_day == 0 || config.model.name.trim().is_empty() {
         return Ok(());
     }
-    let Ok(driver) = RigDriver::from_settings_with_google_key(&config.model, key) else {
+    let Ok(driver) = RigDriver::from_settings_with_google_auth(&config.model, auth) else {
         // The turn worker reports model setup errors. Local maintenance still runs.
         return Ok(());
     };
@@ -115,7 +115,7 @@ async fn run_turns(
     inbox: &Inbox,
     tools: &ToolRuntime,
     mut settings: watch::Receiver<Config>,
-    mut google_key: watch::Receiver<GoogleKey>,
+    mut google_auth: watch::Receiver<GoogleAuth>,
 ) {
     let mut last_proactive = Instant::now();
     let mut last_social_check = last_proactive;
@@ -124,25 +124,30 @@ async fn run_turns(
     let mut retry_delay = 1;
     loop {
         let config = settings.borrow_and_update().clone();
-        let saved_key = google_key.borrow_and_update().clone();
+        let saved_auth = google_auth.borrow_and_update().clone();
         if !config.model.name.trim().is_empty() {
             let persona = &config.persona.system_prompt;
             let timezone = &config.social_contact.timezone;
-            let key = if config.model.provider == "google_acp" {
-                saved_key
+            let auth = if config.model.provider == "google_acp" {
+                saved_auth
             } else {
                 None
             };
-            let inputs = (config.model.clone(), persona.clone(), timezone.clone(), key);
+            let inputs = (
+                config.model.clone(),
+                persona.clone(),
+                timezone.clone(),
+                auth,
+            );
             if cache.as_ref() != Some(&inputs) {
-                driver = match RigDriver::from_settings_with_google_key(&inputs.0, inputs.3.clone())
-                {
-                    Ok(driver) => Some(driver.with_persona(persona).with_timezone(timezone)),
-                    Err(reason) => {
-                        tracing::warn!(event = "model.configuration_failed", %reason);
-                        None
-                    }
-                };
+                driver =
+                    match RigDriver::from_settings_with_google_auth(&inputs.0, inputs.3.clone()) {
+                        Ok(driver) => Some(driver.with_persona(persona).with_timezone(timezone)),
+                        Err(reason) => {
+                            tracing::warn!(event = "model.configuration_failed", %reason);
+                            None
+                        }
+                    };
                 cache = Some(inputs);
                 retry_delay = 1;
             }
@@ -175,7 +180,7 @@ async fn run_turns(
                         tokio::select! {
                             _ = sleep(Duration::from_secs(wait)) => {},
                             _ = settings.changed() => {},
-                            _ = google_key.changed() => {},
+                            _ = google_auth.changed() => {},
                         }
                         retry_delay = if provider_backoff {
                             (retry_delay * 2).min(30)
@@ -194,7 +199,7 @@ async fn run_turns(
         };
         tokio::select! {
             _ = inbox.wait_for_turn() => {},
-            _ = google_key.changed() => {},
+            _ = google_auth.changed() => {},
             _ = settings.changed() => {},
             _ = sleep(reassess) => {},
         }

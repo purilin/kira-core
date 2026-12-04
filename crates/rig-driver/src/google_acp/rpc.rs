@@ -8,7 +8,7 @@ use tokio::{
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const AUTH_REQUIRED: &str =
-    "Google ACP authentication required; sign in with agy acp --login or check GEMINI_API_KEY";
+    "Google ACP authentication required; sign in or update the Gemini API key in the admin console";
 
 pub(super) struct Client {
     input: ChildStdin,

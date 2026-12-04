@@ -345,7 +345,7 @@ function draftValue(path) {
 function getDescription(path) {
   if (usesGoogleAcp()) {
     if (path === "model.provider") {
-      return ["模型供应商", "在 chatd 所在机器安装 agy。可在这里保存 Gemini API Key。"];
+      return ["模型供应商", "在 chatd 所在机器安装 agy。可在这里用 Google 账号授权，或保存 Gemini API Key。"];
     }
     if (path === "model.name") return ["Antigravity 模型", "选择自动、服务账号可用的模型，或直接输入模型标识。"];
     if (path === "model.input_modalities") return ["输入类型", "使用图片需要 Antigravity 在 ACP 握手时声明支持图片。"];

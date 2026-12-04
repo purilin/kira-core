@@ -28,20 +28,19 @@ pub(super) struct GoogleAcp {
 impl GoogleAcp {
     pub(super) fn new(
         name: &str,
-        managed_key: Option<std::sync::Arc<str>>,
+        auth: Option<super::GoogleAuthentication>,
     ) -> Result<Self, String> {
         if !chat_core::config::valid_google_model_id(name) {
             return Err("model.name: invalid Google ACP model identifier".into());
         }
-        let home = if managed_key.is_some() {
-            None
-        } else {
-            env::var_os("KIRA_GOOGLE_ACP_HOME").map(PathBuf::from)
+        let (home, api_key) = match auth {
+            Some(super::GoogleAuthentication::ApiKey(key)) => (None, Some(OsString::from(&*key))),
+            Some(super::GoogleAuthentication::AccountHome(path)) => (Some(path), None),
+            None => (
+                env::var_os("KIRA_GOOGLE_ACP_HOME").map(PathBuf::from),
+                env::var_os("GEMINI_API_KEY").filter(|key| !key.is_empty()),
+            ),
         };
-        let api_key = managed_key
-            .as_deref()
-            .map(OsString::from)
-            .or_else(|| env::var_os("GEMINI_API_KEY").filter(|key| !key.is_empty()));
         if home
             .as_ref()
             .is_some_and(|home| !home.is_absolute() || !home.is_dir())
@@ -71,7 +70,7 @@ impl GoogleAcp {
             .map_err(|_| "Google ACP processing timed out".to_owned())?
     }
 
-    fn command(&self, workspace: &std::path::Path) -> Command {
+    pub(super) fn command(&self, workspace: &std::path::Path) -> Command {
         let home = self.home.as_deref().unwrap_or(workspace);
         let mut command = Command::new(&self.binary);
         command
@@ -331,10 +330,10 @@ mod tests {
 }
 
 pub(super) async fn discover_models(
-    key: Option<std::sync::Arc<str>>,
+    auth: Option<super::GoogleAuthentication>,
 ) -> Result<Vec<Value>, &'static str> {
     use tokio::io::AsyncReadExt;
-    let client = GoogleAcp::new("auto", key).map_err(|_| "agy_setup_required")?;
+    let client = GoogleAcp::new("auto", auth).map_err(|_| "agy_setup_required")?;
     let inventory = tokio::time::timeout(Duration::from_secs(4), async {
         let workspace = tempfile::tempdir().ok()?;
         let cwd = workspace.path().to_str()?;

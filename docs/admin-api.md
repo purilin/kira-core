@@ -80,3 +80,4 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 - GET /admin/v1/models/google-acp 使用 chatd 的服务账号读取 Antigravity 可用模型。接口不会发送聊天提示。
 
 - GET /admin/v1/models/google-acp/credentials 返回认证来源。PUT 接受 `{"api_key":"..."}`，需要管理写权限，保存后即用于后续模型请求。接口只返回来源状态。
+- POST /admin/v1/models/google-acp/login 启动一次 Google 账号授权，返回短期 `id` 和 `url`。POST /admin/v1/models/google-acp/login/complete 接收 `id` 与一次性授权 `code`。两者都需要管理写权限。

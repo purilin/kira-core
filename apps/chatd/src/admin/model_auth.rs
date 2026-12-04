@@ -5,8 +5,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub(super) async fn status(State(state): State<AdminState>) -> ApiResponse {
-    let source = if state.models.key().is_some() {
-        "stored_key"
+    let source = if let Some(auth) = state.models.auth() {
+        match auth {
+            rig_driver::GoogleAuthentication::ApiKey(_) => "stored_key",
+            rig_driver::GoogleAuthentication::AccountHome(_) => "stored_account",
+        }
     } else if std::env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty()) {
         "environment_key"
     } else if std::env::var_os("KIRA_GOOGLE_ACP_HOME").is_some_and(|path| !path.is_empty()) {
