@@ -49,6 +49,7 @@ pub struct Inbox(SqlitePool, std::sync::Arc<Wakeups>);
 struct Wakeups {
     turns: tokio::sync::Notify,
     outbox: tokio::sync::Notify,
+    receipts: std::sync::Mutex<std::collections::HashMap<i64, usize>>,
 }
 
 impl Inbox {
@@ -63,7 +64,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 25 {
+        if version > 26 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -268,6 +269,14 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
             sqlx::query("PRAGMA user_version = 25")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 26 {
+            sqlx::raw_sql(include_str!("../migrations/0026_scheduler.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 26")
                 .execute(&mut *transaction)
                 .await?;
         }

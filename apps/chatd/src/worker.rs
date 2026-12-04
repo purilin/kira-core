@@ -23,8 +23,18 @@ pub async fn run(
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
+        recover_claims(&inbox),
         maintain(&inbox, settings, google_auth),
     );
+}
+
+async fn recover_claims(inbox: &Inbox) {
+    loop {
+        if let Err(reason) = inbox.expire_action_claims().await {
+            tracing::warn!(event = "outbox.recovery_failed", %reason);
+        }
+        sleep(Duration::from_secs(5)).await;
+    }
 }
 
 async fn maintain(

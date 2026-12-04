@@ -184,6 +184,17 @@ impl Inbox {
         Ok(())
     }
 
+    pub(super) async fn sleep_cleanup_needed(
+        conn: &mut SqliteConnection,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM conversation_attention WHERE sleep_until_ms>0
+                AND sleep_until_ms<=unixepoch('subsec')*1000) OR EXISTS({SLEEPING_BACKLOG})"
+        ))
+        .fetch_one(conn)
+        .await
+    }
+
     pub(super) async fn drop_sleeping_backlog(
         conn: &mut SqliteConnection,
     ) -> Result<(), sqlx::Error> {
@@ -203,17 +214,13 @@ impl Inbox {
 }
 
 const SLEEPING_BACKLOG: &str = "SELECT p.seq FROM conversation_attention a
-                JOIN events e ON e.client_id=a.client_id AND e.account=a.account
-                    AND json_extract(e.payload, '$.conversation')=a.conversation
-                JOIN pending_events p ON p.seq=e.seq
+                CROSS JOIN pending_inputs p ON p.client_id=a.client_id AND p.account=a.account AND p.room=a.conversation
+                CROSS JOIN events e ON e.seq=p.seq
                 WHERE a.sleep_until_ms>0 AND e.received_ms<=a.sleep_until_ms
-                    AND e.payload ->> '$.conversation_kind'='group'
-                    AND e.payload ->> '$.kind' IN ('message','interaction')
-                    AND COALESCE(e.payload ->> '$.hint','background')='background'
-                    AND e.payload ->> '$.delivery' IS NOT 'immediate'
+                    AND p.conversation_kind='group' AND p.kind IN ('message','interaction')
+                    AND p.hint='background' AND p.delivery IS NOT 'immediate'
                     AND NOT EXISTS(SELECT 1 FROM watches w
                         WHERE w.client_id=a.client_id AND w.account=a.account
-                            AND w.conversation=a.conversation AND w.actor=e.payload ->> '$.actor'
-                            AND (w.event_kind IS NULL OR w.event_kind=e.payload ->> '$.kind')
-                            AND e.seq>w.after_seq AND w.expires_at>unixepoch())
-";
+                            AND w.conversation=a.conversation AND w.actor=p.actor
+                            AND (w.event_kind IS NULL OR w.event_kind=p.kind)
+                            AND p.seq>w.after_seq AND w.expires_at>unixepoch())";

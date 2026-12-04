@@ -4,6 +4,10 @@ use crate::{
     turn::{Action, ActionStatus},
 };
 use serde_json::Value;
+use std::time::Duration;
+
+// Includes authorization, transfer (up to 120s), dispatch and receipt persistence.
+const ACTION_LEASE_MS: i64 = 300_000;
 
 const OUTBOX_TIMING: &str = "WITH pending AS MATERIALIZED (
                 SELECT a.*, trigger.client_id, trigger.account,
@@ -237,12 +241,11 @@ impl Inbox {
         )
         .execute(&mut *txn)
         .await?;
-        Self::sync_action_results(&mut txn).await?;
         let legacy =
             attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
         let row: Option<(i64, i64, i64, String, Option<String>)> = sqlx::query_as(
             &format!("{OUTBOX_TIMING}
-            UPDATE actions SET status = 'in_flight' WHERE action_id = (
+            UPDATE actions SET status = 'in_flight', claimed_ms=?3 WHERE action_id = (
                 SELECT a.action_id FROM timing a
                 WHERE a.ready_ms <= ?3 AND NOT EXISTS (
                     SELECT 1 FROM actions p WHERE p.event_seq = a.event_seq AND p.step_no = a.step_no
@@ -329,18 +332,79 @@ impl Inbox {
     }
 
     pub async fn record_action(&self, id: i64, status: &ActionStatus) -> Result<(), sqlx::Error> {
-        let mut txn = self.0.begin().await?;
-        sqlx::query("UPDATE actions SET status = ?, result_data = ?, completed_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE action_id = ? AND status = 'in_flight'")
-            .bind(status.as_str())
-            .bind(status.data().map(Value::to_string))
-            .bind(id)
-            .execute(&mut *txn)
-            .await?;
-        Self::sync_action_results(&mut txn).await?;
+        if matches!(status, ActionStatus::Deferred) {
+            return Ok(());
+        }
+        let receipts = &self.1.receipts;
+        *receipts
+            .lock()
+            .expect("receipt registry")
+            .entry(id)
+            .or_default() += 1;
+        let _pending = PendingReceipt { receipts, id };
+        let mut delay = Duration::from_millis(50);
+        let data = status.data().map(Value::to_string);
+        loop {
+            // The status trigger updates the matching tool call in this same statement.
+            let written = sqlx::query("UPDATE actions SET status=?, result_data=?, completed_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
+                WHERE action_id=? AND status='in_flight'")
+                .bind(status.as_str()).bind(&data).bind(id).execute(&self.0).await;
+            match written {
+                Ok(result) => {
+                    if result.rows_affected() > 0 {
+                        self.1.turns.notify_one();
+                        self.1.outbox.notify_one();
+                    } else {
+                        tracing::debug!(event = "outbox.late_receipt", action_id = id);
+                    }
+                    return Ok(());
+                }
+                Err(error) if sqlite_contention(&error) => {
+                    tracing::warn!(event="outbox.receipt_retry", action_id=id, %error);
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Close abandoned claims even if no new actions arrive and maintenance is busy.
+    pub async fn expire_action_claims(&self) -> Result<u64, sqlx::Error> {
+        let cutoff = jiff::Timestamp::now().as_millisecond() - ACTION_LEASE_MS;
+        let due: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM actions WHERE status='in_flight' AND claimed_ms<=?)",
+        )
+        .bind(cutoff)
+        .fetch_one(&self.0)
+        .await?;
+        if !due {
+            return Ok(0);
+        }
+        let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let expired: Vec<i64> = sqlx::query_scalar(
+            "SELECT action_id FROM actions WHERE status='in_flight' AND claimed_ms<=?",
+        )
+        .bind(cutoff)
+        .fetch_all(&mut *txn)
+        .await?;
+        let abandoned = {
+            let receipts = self.1.receipts.lock().expect("receipt registry");
+            expired
+                .into_iter()
+                .filter(|id| !receipts.contains_key(id))
+                .collect::<Vec<_>>()
+        };
+        let count = sqlx::query("UPDATE actions SET status='unknown', completed_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)
+            WHERE action_id IN (SELECT value FROM json_each(?))")
+            .bind(serde_json::json!(abandoned).to_string()).execute(&mut *txn).await?.rows_affected();
         txn.commit().await?;
-        self.1.turns.notify_one();
-        self.1.outbox.notify_one();
-        Ok(())
+        if count > 0 {
+            tracing::warn!(event = "outbox.claims_expired", count);
+            self.1.turns.notify_one();
+            self.1.outbox.notify_one();
+        }
+        Ok(count)
     }
 
     async fn sync_action_results(
@@ -357,9 +421,137 @@ impl Inbox {
     }
 }
 
+// Release the registry entry even if the receipt task is cancelled.
+struct PendingReceipt<'a> {
+    receipts: &'a std::sync::Mutex<std::collections::HashMap<i64, usize>>,
+    id: i64,
+}
+
+impl Drop for PendingReceipt<'_> {
+    fn drop(&mut self) {
+        let mut receipts = self.receipts.lock().expect("receipt registry");
+        let count = receipts.get_mut(&self.id).expect("registered receipt");
+        *count -= 1;
+        if *count == 0 {
+            receipts.remove(&self.id);
+        }
+    }
+}
+
+fn sqlite_contention(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6)) // SQLITE_BUSY / SQLITE_LOCKED, including extended codes
+}
+
 #[cfg(test)]
 mod pacing_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn busy_receipt_survives_and_abandoned_claim_releases_its_turn() {
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.db");
+        let inbox = Inbox::open(&path).await.unwrap();
+        let pool = sqlx::SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .busy_timeout(Duration::from_millis(5)),
+        )
+        .await
+        .unwrap();
+        let inbox = Inbox(pool, inbox.1);
+        let mut ids = Vec::new();
+        for room in ["receipt", "abandoned", "fresh"] {
+            let event = serde_json::from_value(serde_json::json!({
+                "account":"bot","conversation":room,"actor":"person","external_event_id":room,
+                "kind":"message","hint":"interactive","content":{}
+            }))
+            .unwrap();
+            let seq = inbox.publish("client", &event).await.unwrap().seq;
+            sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES (?,'action_recorded')")
+                .bind(seq)
+                .execute(&inbox.0)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO turn_events VALUES (?,?)")
+                .bind(seq)
+                .bind(seq)
+                .execute(&inbox.0)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM pending_events WHERE seq=?")
+                .bind(seq)
+                .execute(&inbox.0)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO turn_continuations(turn_id,next_step,attempts,proactive) VALUES (?,1,1,0)")
+                .bind(seq).execute(&inbox.0).await.unwrap();
+            sqlx::query("INSERT INTO tool_calls(event_seq,step_no,ordinal,call_id,name,status) VALUES (?,0,0,'read','platform_call','pending')")
+                .bind(seq).execute(&inbox.0).await.unwrap();
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO actions(event_seq,step_no,ordinal,payload,status,claimed_ms)
+                VALUES (?,0,0,json_object('client_id','host:test','account','bot','conversation',?,'tool','read','effect','read'),'in_flight',?) RETURNING action_id",
+            )
+            .bind(seq)
+            .bind(room)
+            .bind(if room == "fresh" {
+                jiff::Timestamp::now().as_millisecond()
+            } else {
+                1
+            })
+            .fetch_one(&inbox.0)
+            .await
+            .unwrap();
+            ids.push((seq, id));
+        }
+        let event = serde_json::from_value(serde_json::json!({
+            "account":"bot","conversation":"receipt","actor":"person","external_event_id":"followup",
+            "kind":"message","hint":"interactive","content":{}
+        })).unwrap();
+        inbox.publish("client", &event).await.unwrap();
+        assert!(inbox.continuation(None).await.unwrap().is_none());
+
+        let write_lock = inbox.0.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let writer = inbox.clone();
+        let (turn, action) = ids[0];
+        let reply = tokio::spawn(async move {
+            writer
+                .record_action(
+                    action,
+                    &ActionStatus::SucceededWith(serde_json::json!({"value":42})),
+                )
+                .await
+                .unwrap();
+        });
+        // Longer than busy_timeout, shorter than the first retry. Recovery can run first.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reply.is_finished());
+        assert!(inbox.1.receipts.lock().unwrap().contains_key(&action));
+        write_lock.commit().await.unwrap();
+        assert_eq!(inbox.expire_action_claims().await.unwrap(), 1);
+        reply.await.unwrap();
+
+        let resumed = inbox.continuation(Some(turn)).await.unwrap().unwrap();
+        assert_eq!(resumed.exchanges[0].results[0]["data"]["value"], 42);
+        assert_eq!(resumed.batch[1].event.external_event_id, "followup");
+        let (abandoned_turn, abandoned_action) = ids[1];
+        inbox
+            .record_action(abandoned_action, &ActionStatus::Succeeded)
+            .await
+            .unwrap();
+        let resumed = inbox
+            .continuation(Some(abandoned_turn))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.exchanges[0].results[0]["status"], "unknown");
+        assert!(inbox.continuation(Some(ids[2].0)).await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn first_reply_waits_and_an_immediate_action_can_pass_it() {
