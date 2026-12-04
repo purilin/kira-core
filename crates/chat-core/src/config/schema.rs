@@ -284,14 +284,6 @@ impl Config {
                 if !matches!(config.model.name.as_str(), "" | "auto" | "flash" | "pro") {
                     return Err("model.name: google_acp expects auto, flash, or pro".into());
                 }
-                if config.model.base_url.is_some()
-                    || config.model.temperature.is_some()
-                    || config.model.top_p.is_some()
-                    || config.model.presence_penalty.is_some()
-                    || config.model.frequency_penalty.is_some()
-                {
-                    return Err("model: google_acp uses Antigravity endpoint and sampling settings; remove base_url and sampling overrides".into());
-                }
             }
             _ => return Err("model.provider: expected openai or google_acp".into()),
         }

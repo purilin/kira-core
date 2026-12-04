@@ -95,6 +95,11 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.timezone),
     },
     Field {
+        path: "model.provider",
+        kind: ValueType::Text,
+        get: |c| json!(c.model.provider),
+    },
+    Field {
         path: "model.name",
         kind: ValueType::Text,
         get: |c| json!(c.model.name),
@@ -372,5 +377,28 @@ mod tests {
         );
         let bad = json!({"model.base_url":"http://localhost"});
         assert!(apply(&mut doc, bad.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn provider_patch_preserves_openai_settings_without_exposing_the_endpoint() {
+        let source =
+            "[model]\nname='deepseek-chat'\nbase_url='https://example.org'\ntemperature=0.7\n";
+        let mut doc: DocumentMut = source.parse().unwrap();
+        let switch = json!({"model.provider":"google_acp","model.name":"flash"});
+        apply(&mut doc, switch.as_object().unwrap()).unwrap();
+        let config = Config::parse(&doc.to_string()).unwrap();
+        let visible = values(&config);
+        assert_eq!(visible["model.provider"], "google_acp");
+        assert_eq!(visible["model.name"], "flash");
+        assert!(!visible.contains_key("model.base_url"));
+
+        let switch = json!({"model.provider":"openai","model.name":"deepseek-chat"});
+        apply(&mut doc, switch.as_object().unwrap()).unwrap();
+        let config = Config::parse(&doc.to_string()).unwrap();
+        assert_eq!(
+            config.model.base_url.as_deref(),
+            Some("https://example.org")
+        );
+        assert_eq!(config.model.temperature, Some(0.7));
     }
 }

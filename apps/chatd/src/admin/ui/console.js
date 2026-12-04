@@ -37,7 +37,7 @@ const views = {
 
 const groups = [
   { id: "model", title: "模型与人格", icon: "chip", sections: [
-    ["模型", ["model.name", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
+    ["模型", ["model.provider", "model.name", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
     ["人格", ["persona.system_prompt"]],
     ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
   ] },
@@ -55,6 +55,7 @@ const groups = [
 ];
 
 const descriptions = {
+  "model.provider": ["模型供应商", "使用兼容 OpenAI 的端点或本机的 Google Antigravity CLI。"],
   "model.name": ["模型名称", "填供应商提供的模型 ID。留空时只接收事件。"],
   "model.input_modalities": ["输入类型", "启用图片前，确认端点支持图文与工具调用。"],
   "model.image_read_mode": ["读图方式", "可以按需打开，也可以随当前回合发送图片。"],
@@ -84,10 +85,17 @@ const descriptions = {
 };
 
 const options = {
+  "model.provider": [["openai", "OpenAI 兼容"], ["google_acp", "Google ACP · Antigravity"]],
   "model.input_modalities": [[["text"], "仅文本"], [["text", "image"], "文本和图片"]],
   "model.image_read_mode": [["on_demand", "按需打开"], ["inline", "随回合传入"]],
   "logging.level": [["trace", "Trace"], ["debug", "Debug"], ["info", "Info"], ["warn", "Warn"], ["error", "Error"], ["off", "关闭"]],
 };
+
+const acpTiers = [["auto", "自动"], ["flash", "Flash"], ["pro", "Pro"], ["", "仅接收事件"]];
+const openAiOnly = new Set([
+  "model.max_output_tokens", "model.temperature", "model.top_p",
+  "model.presence_penalty", "model.frequency_penalty",
+]);
 
 const state = {
   token: "", view: "settings", group: "model", schema: new Map(),
@@ -295,7 +303,36 @@ function draftValue(path) {
 }
 
 function getDescription(path) {
+  if (usesGoogleAcp()) {
+    if (path === "model.provider") {
+      return ["模型供应商", "在 chatd 所在机器安装 agy，通过 GEMINI_API_KEY 或 agy acp --login 完成认证。Google 账号登录需要为 chatd 设置 KIRA_GOOGLE_ACP_HOME。"];
+    }
+    if (path === "model.name") return ["Gemini 模型档位", "自动沿用 Antigravity 的模型配置。"];
+    if (path === "model.input_modalities") return ["输入类型", "使用图片需要 Antigravity 在 ACP 握手时声明支持图片。"];
+  }
   return descriptions[path] || [path, ""];
+}
+
+function usesGoogleAcp() {
+  return draftValue("model.provider") === "google_acp";
+}
+
+function settingApplies(path) {
+  return !openAiOnly.has(path) || !usesGoogleAcp();
+}
+
+function changeProvider(value) {
+  const previous = draftValue("model.provider");
+  updateDraft("model.provider", value);
+  const next = draftValue("model.provider");
+  if (previous !== next) {
+    const configured = state.config.configured;
+    const modelName = next === configured?.["model.provider"] ? configured["model.name"]
+      : next === "google_acp" ? "auto" : "";
+    updateDraft("model.name", modelName);
+  }
+  renderSettings();
+  $("model.provider")?.focus();
 }
 
 function updateDraft(path, value, invalid = false) {
@@ -311,12 +348,12 @@ function updateDraft(path, value, invalid = false) {
 }
 
 function updateSaveBar() {
-  const count = state.draft.size;
+  const count = [...state.draft.keys()].filter(settingApplies).length;
   $("save-summary").textContent = state.saving ? "正在保存…"
     : state.stale ? count + " 项修改等待确认"
       : count ? count + " 项待保存" : "没有待保存的更改";
-  $("discard").disabled = !count || state.saving;
-  $("save").disabled = !count || state.invalid.size > 0 || state.stale || !state.config?.can_write
+  $("discard").disabled = !state.draft.size || state.saving;
+  $("save").disabled = !count || [...state.invalid].some(settingApplies) || state.stale || !state.config?.can_write
     || !state.config.configured || !state.etag || state.saving;
   updateConnection();
 }
@@ -324,6 +361,7 @@ function updateSaveBar() {
 function renderField(path) {
   const schema = state.schema.get(path);
   const [title, detail, min, max] = getDescription(path);
+  const choices = path === "model.name" && usesGoogleAcp() ? acpTiers : options[path];
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
   const field = el("div", "field" + (schema.redacted ? " wide" : ""));
   field.dataset.path = path;
@@ -335,7 +373,7 @@ function renderField(path) {
   info.append(label, note, el("code", "field-key", path));
   const effective = state.config.effective?.[path];
   if (!schema.redacted && state.config.configured && !valuesEqual(effective, state.config.configured[path])) {
-    const display = options[path]?.find(([value]) => valuesEqual(value, effective))?.[1]
+    const display = choices?.find(([value]) => valuesEqual(value, effective))?.[1]
       ?? (typeof effective === "boolean" ? (effective ? "开启" : "关闭") : (effective ?? "默认"));
     info.append(el("p", "effective-value", "当前生效 · " + display));
   }
@@ -353,9 +391,9 @@ function renderField(path) {
     input.checked = value === true;
     toggle.append(input, el("span"));
     control.append(toggle);
-  } else if (options[path]) {
+  } else if (choices) {
     input = el("select", "field-input");
-    for (const [optionValue, optionLabel] of options[path]) {
+    for (const [optionValue, optionLabel] of choices) {
       const option = el("option", "", optionLabel);
       option.value = JSON.stringify(optionValue);
       option.selected = valuesEqual(optionValue, value);
@@ -381,6 +419,10 @@ function renderField(path) {
   input.setAttribute("aria-describedby", note.id + " " + error.id);
 
   const reset = button("恢复默认", "reset", () => {
+    if (path === "model.provider") {
+      changeProvider(null);
+      return;
+    }
     updateDraft(path, null);
     renderSettings();
     $(path)?.focus();
@@ -405,13 +447,17 @@ function renderField(path) {
     let value;
     let invalid = false;
     if (schema.type === "boolean") value = input.checked;
-    else if (options[path]) value = JSON.parse(input.value);
+    else if (choices) value = JSON.parse(input.value);
     else if (schema.type === "number" || schema.type === "integer") {
       value = input.value === "" ? null : Number(input.value);
       invalid = input.validity.badInput || !input.validity.valid;
       if (!Number.isFinite(value) && value !== null) invalid = true;
     } else {
       value = ["timezone", "persona.system_prompt"].includes(path) && !input.value.trim() ? null : input.value;
+    }
+    if (path === "model.provider") {
+      changeProvider(value);
+      return;
     }
     updateDraft(path, value, invalid);
     // Keep a temporarily invalid field visible and block saving until it is corrected.
@@ -484,7 +530,7 @@ function renderSettings() {
   for (const group of groups) {
     if (group.id !== state.group && !search && !modifiedOnly) continue;
     for (const [title, paths] of group.sections) {
-      const matches = paths.filter((path) => state.schema.has(path)
+      const matches = paths.filter((path) => state.schema.has(path) && settingApplies(path)
         && (!modifiedOnly || configured.includes(path) || state.draft.has(path))
         && (!search || [path, group.title, title, ...getDescription(path)].join(" ").toLowerCase().includes(search)));
       if (!matches.length) continue;
@@ -540,7 +586,7 @@ async function waitForReload(revision, token) {
 $("save").addEventListener("click", async () => {
   if ($("save").disabled) return;
   state.saving = true;
-  const changes = Object.fromEntries(state.draft);
+  const changes = Object.fromEntries([...state.draft].filter(([path]) => settingApplies(path)));
   const token = state.token;
   updateSaveBar();
   renderSettings();
