@@ -11,7 +11,10 @@ use crate::{
 // Compatibility with drivers that import the model contract from turn.
 pub use crate::model::{ModelDriver, ModelStep, RequestedCall};
 use serde_json::{Value, json};
-use std::{collections::HashMap, future::Future};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+};
 
 pub(crate) struct StepCommit<'a> {
     pub image_sources: &'a [ImageSource],
@@ -1245,7 +1248,9 @@ fn selection_from_exchange(catalog: &Catalog, exchange: &ToolExchange) -> Vec<Ca
         if call.name != "tools_find" {
             continue;
         }
-        for item in result["data"].as_array().into_iter().flatten() {
+        let data = &result["data"];
+        let items = data.as_array().or_else(|| data["matches"].as_array());
+        for item in items.into_iter().flatten() {
             if let Some(tool) = catalog.tools.iter().find(|tool| {
                 item["tool"].as_str().is_some_and(|name| {
                     name == tool.model_name
@@ -1304,15 +1309,37 @@ fn find_tools(
     {
         return Effect::Skip("invalid_arguments");
     }
-    let max_candidates = if limit == 1 { 1 } else { limit - 1 };
-    let mut matches = Vec::new();
-    for tool in catalog.find_local(
+    let query = search.query.as_deref().unwrap_or("").trim();
+    let candidates = catalog.find_local(
         search.platform.as_deref(),
         search.category.as_deref(),
         search.account.as_deref(),
         search.conversation.as_deref(),
-        search.query.as_deref().unwrap_or(""),
-    ) {
+        query,
+    );
+    let total_matches = candidates.len();
+    let new_matches = candidates
+        .iter()
+        .filter(|tool| {
+            !selected
+                .iter()
+                .any(|existing| existing.model_name == tool.model_name)
+        })
+        .count();
+    let capacity = limit.saturating_sub(1);
+    // Reserve a discovery slot when this search would overflow, so the next
+    // step can refine it. With two slots, a broad query returns the summary.
+    let max_candidates = if new_matches > capacity.saturating_sub(selected.len()) {
+        capacity.saturating_sub(1)
+    } else {
+        capacity
+    };
+    let mut categories = BTreeMap::new();
+    let mut matches = Vec::new();
+    for tool in candidates {
+        if query.is_empty() {
+            *categories.entry(&tool.spec.category).or_insert(0usize) += 1;
+        }
         if !selected
             .iter()
             .any(|existing| existing.model_name == tool.model_name)
@@ -1325,7 +1352,19 @@ fn find_tools(
         matches.push(json!({"tool":tool.model_name,"platform":tool.platform,"capability":tool.spec.id,
             "target":{"account":tool.target.account,"conversation":tool.target.conversation},"category":tool.spec.category,"description":tool.spec.description,"usage":tool.spec.usage,"input_schema":tool.spec.input_schema}));
     }
-    Effect::Found(json!(matches))
+    if matches.len() == total_matches {
+        return Effect::Found(json!(matches));
+    }
+    let mut data = json!({
+        "matches":matches,
+        "truncated":true,
+        "total_matches":total_matches,
+        "hint":"More authorized tools matched than this step can show. Use tools_find with a more specific tool name or category to refine the search."
+    });
+    if query.is_empty() {
+        data["categories"] = json!(categories);
+    }
+    Effect::Found(data)
 }
 
 pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
@@ -1562,4 +1601,85 @@ where
         status = result.as_str()
     );
     Ok(true)
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::catalog::ToolSpec;
+
+    #[test]
+    fn truncated_discovery_can_be_refined_and_resumed() {
+        let catalog = Catalog {
+            tools: [
+                ("host:history", "history_search", "history"),
+                ("plugin:notes", "notes_read", "files"),
+                ("plugin:notes", "notes_list", "files"),
+                ("adapter", "remote_read", "remote"),
+            ]
+            .map(|(client, name, category)| CatalogTool {
+                model_name: name.into(),
+                platform: client.into(),
+                target: Scope {
+                    client_id: client.into(),
+                    account: "bot".into(),
+                    conversation: "room".into(),
+                },
+                spec: serde_json::from_value::<ToolSpec>(json!({
+                    "id":name,"category":category,"description":name,
+                    "input_schema":{"type":"object"},"output_schema":{"type":"object"},"effect":"read"
+                }))
+                .unwrap(),
+            })
+            .to_vec(),
+            ..Catalog::default()
+        };
+        let call = |arguments| RequestedCall {
+            id: Some("find".into()),
+            name: "tools_find".into(),
+            arguments: Some(arguments),
+        };
+        let mut selected = Vec::new();
+        let broad = call(json!({"query":"  "}));
+        let Effect::Found(data) = find_tools(&broad, &catalog, 3, &mut selected) else {
+            panic!("expected discovery results");
+        };
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["total_matches"], 3);
+        assert_eq!(data["categories"], json!({"files":2,"history":1}));
+        assert_eq!(data["matches"][0]["tool"], "history_search");
+        let resumed = selection_from_exchange(
+            &catalog,
+            &ToolExchange {
+                calls: vec![broad.clone()],
+                results: vec![json!({"data":data})],
+            },
+        );
+        assert_eq!(resumed.len(), 1);
+        assert!(
+            offer_tools(&resumed, 3, true)
+                .iter()
+                .any(|tool| tool.name == "tools_find")
+        );
+
+        selected.clear();
+        let Effect::Found(data) = find_tools(&broad, &catalog, 2, &mut selected) else {
+            panic!("expected discovery summary");
+        };
+        assert_eq!(data["matches"], json!([]));
+        assert!(selected.is_empty());
+        let narrow = call(json!({"category":"files","query":"notes_read"}));
+        let Effect::Found(data) = find_tools(&narrow, &catalog, 2, &mut selected) else {
+            panic!("expected a single match");
+        };
+        assert_eq!(data[0]["tool"], "notes_read");
+        assert_eq!(selected.len(), 1);
+
+        let filtered = call(json!({"query":"notes","category":"files"}));
+        let Effect::Found(data) = find_tools(&filtered, &catalog, 2, &mut selected) else {
+            panic!("expected a truncated filtered result");
+        };
+        assert_eq!(data["total_matches"], 2);
+        assert!(data.get("categories").is_none());
+    }
 }

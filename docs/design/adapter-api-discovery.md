@@ -70,3 +70,5 @@ Core 从当前会话的授权目录生成分类和明细。站内历史、Web �
 - Cloudflare 的 API MCP 将大量接口收在 `search()` 和 `execute()` 后面，模型按需查 OpenAPI。Kira 借鉴这两个入口的拆分。本项目已有带 schema 的动作队列，一次发一个 JSON 操作就能完成需要的调用，也省去运行模型生成脚本的开销。[Cloudflare Code Mode](https://blog.cloudflare.com/code-mode-mcp/)
 - MCP 的 `tools/list` 支持游标分页，`tools/call` 按名称和参数调用，并可返回结构化结果。这里复用发现、调用和返回结果的习惯，适配器继续使用现有 WebSocket 帧与持久化动作编号。[MCP 工具协议](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
 - Anthropic 的 Tool Search 会在需要时加载命中的工具，也允许高频工具一直可见。Kira 原来的平台工具接近这种方式，优点是模型直接得到某个操作的原生参数 schema。固定 JSON 入口减少动态工具的数量，代价是参数错误更多地依靠 Core 校验。返回明细时附短用例，返回 `invalid_arguments` 时可按该用例和 schema 修正。[Anthropic 工具发现与调用示例](https://www.anthropic.com/research/advanced-tool-use)
+
+`tools_find` 完整返回时使用原有候选数组。候选超过当前回合容量时，返回带 `matches`、`truncated: true`、`total_matches` 和 `hint` 的对象。空查询被截断时还会提供 `categories`，按类别列出当前范围内的命中数。模型可以按工具名称或类别继续搜索。可见工具槽位只有两个且查询命中多项时，模型先收到截断提示，再缩小查询以加载单个工具。
