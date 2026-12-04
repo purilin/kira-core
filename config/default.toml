@@ -3,17 +3,19 @@ config_version = 1
 # timezone = "Asia/Shanghai" # 可选，默认使用系统时区
 
 [model]
-# 兼容 OpenAI Chat Completions 的供应商。密钥从 OPENAI_API_KEY 读取。
+# openai 使用兼容 Chat Completions 的端点，从 OPENAI_API_KEY 读取密钥。
+# google_acp 使用本机的 Antigravity CLI，通过 agy acp 接入 Google 模型。
 provider = "openai"
 # 留空时只收件，填写后启用模型。模型设置从下一轮生效。
+# google_acp 的 name 可填 auto、flash、pro，认证见 docs/google-acp.md。
 name = ""
 # base_url = "https://api.deepseek.com"
 # 实际端点支持图文和工具调用时可添加 "image"。
 input_modalities = ["text"]
 # on_demand 由模型打开附件，inline 随本轮输入传入原图。
 image_read_mode = "on_demand"
-# max_output_tokens = 1024
-# 采样参数可选，未填写时使用供应商默认值。热加载，从下一轮生效。
+# max_output_tokens = 1024 # 适用于 openai
+# openai 的采样参数可选，未填写时使用供应商默认值。热加载，从下一轮生效。
 # temperature = 0.8
 # top_p = 0.9
 # presence_penalty = 0.0

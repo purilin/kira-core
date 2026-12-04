@@ -2,6 +2,8 @@
 
 平台把自己的消息和操作映射为事件、工具和回执。宿主 `chatd` 负责连接与本地插件，`chat-core` 决定何时读、给模型看什么、如何记录动作，`rig-driver` 负责和模型供应商通信。
 
+模型可以使用兼容 OpenAI 的 HTTP 端点，也可以通过 [Antigravity CLI 的 Google ACP 接入](google-acp.md)。
+
 下一阶段的外部字段、协商和降级规则见[平台协议冻结草案](design/platform-contract-v1.md)。内部模块、记忆整理、管理接口和发布顺序见[实施总计划](superpowers/plans/2026-12-03-core-architecture-roadmap.md)。
 
 按需查阅平台文档、通过 JSON 调用已授权操作的接口见[平台 API 发现与调用](design/adapter-api-discovery.md)。

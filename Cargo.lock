@@ -1878,9 +1878,12 @@ name = "rig-driver"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chat-core",
  "rig-core",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

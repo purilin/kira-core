@@ -1,0 +1,193 @@
+use chat_core::model::ModelStep;
+use rig_core::serde_json::{self, Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout},
+};
+
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+const AUTH_REQUIRED: &str =
+    "Google ACP authentication required; sign in with agy acp --login or check GEMINI_API_KEY";
+
+pub(super) struct Client {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    frame: Vec<u8>,
+    next_id: u64,
+}
+
+impl Client {
+    pub(super) fn new(child: &mut Child) -> Result<Self, String> {
+        Ok(Self {
+            input: child.stdin.take().ok_or("Google ACP stdin unavailable")?,
+            output: BufReader::new(child.stdout.take().ok_or("Google ACP stdout unavailable")?),
+            frame: Vec::new(),
+            next_id: 0,
+        })
+    }
+
+    pub(super) async fn prompt(
+        &mut self,
+        cwd: &str,
+        prompt: Vec<Value>,
+        has_api_key: bool,
+    ) -> Result<ModelStep, String> {
+        let mut step = ModelStep::default();
+        let initialized = self
+            .request(
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+                None,
+                &mut step,
+            )
+            .await?;
+        if initialized["protocolVersion"] != 1 {
+            return Err("Google ACP requires protocol version 1".into());
+        }
+        if prompt.iter().any(|part| part["type"] == "image")
+            && initialized["agentCapabilities"]["promptCapabilities"]["image"] != true
+        {
+            return Err("Google ACP agent did not advertise image support".into());
+        }
+        let params = json!({"cwd":cwd,"mcpServers":[]});
+        let mut session = self
+            .request("session/new", params.clone(), None, &mut step)
+            .await;
+        if has_api_key
+            && session
+                .as_ref()
+                .err()
+                .is_some_and(|error| error == AUTH_REQUIRED)
+        {
+            self.request(
+                "authenticate",
+                json!({"methodId":"gemini-api-key"}),
+                None,
+                &mut step,
+            )
+            .await?;
+            session = self.request("session/new", params, None, &mut step).await;
+        }
+        let session = session?;
+        let id = session["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Google ACP session ID missing")?;
+        let result = self
+            .request(
+                "session/prompt",
+                json!({"sessionId":id,"prompt":prompt}),
+                Some(id),
+                &mut step,
+            )
+            .await?;
+        step.incomplete = match result["stopReason"].as_str() {
+            Some("end_turn") => false,
+            Some("max_tokens" | "max_turn_requests" | "refusal" | "cancelled") => true,
+            _ => return Err("Google ACP returned an unknown stop reason".into()),
+        };
+        step.input_tokens = result["usage"]["inputTokens"].as_u64();
+        step.output_tokens = result["usage"]["outputTokens"].as_u64();
+        Ok(step)
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        step: &mut ModelStep,
+    ) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        loop {
+            let message = self.read().await?;
+            if let Some(incoming) = message["method"].as_str() {
+                self.handle_incoming(&message, incoming, session, step)
+                    .await?;
+            } else if message["id"] == id {
+                if let Some(error) = message.get("error") {
+                    let code = error["code"].as_i64().unwrap_or_default();
+                    if code == -32000 {
+                        return Err(AUTH_REQUIRED.into());
+                    }
+                    return Err(format!("Google ACP {method} failed (RPC {code})"));
+                }
+                return message
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| format!("Google ACP {method} response had no result"));
+            }
+        }
+    }
+
+    async fn handle_incoming(
+        &mut self,
+        message: &Value,
+        method: &str,
+        session: Option<&str>,
+        step: &mut ModelStep,
+    ) -> Result<(), String> {
+        if let Some(id) = message.get("id") {
+            let reply = if method == "session/request_permission" {
+                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+            } else {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method unavailable"}})
+            };
+            return self.write(reply).await;
+        }
+        let params = &message["params"];
+        if method != "session/update"
+            || session.is_none()
+            || params["sessionId"].as_str() != session
+        {
+            return Ok(());
+        }
+        let update = &params["update"];
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") if update["content"]["type"] == "text" => {
+                if let Some(text) = update["content"]["text"].as_str() {
+                    if step.text.len() + text.len() > MAX_TEXT_BYTES {
+                        return Err("Google ACP response text exceeded limit".into());
+                    }
+                    step.text.push_str(text);
+                }
+            }
+            Some("tool_call" | "tool_call_update") => {
+                return Err("Google ACP attempted to use an Antigravity tool".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self) -> Result<Value, String> {
+        self.frame.clear();
+        let size = (&mut self.output)
+            .take(MAX_FRAME_BYTES as u64)
+            .read_until(b'\n', &mut self.frame)
+            .await
+            .map_err(|_| "Google ACP stdout read failed")?;
+        if size == 0 {
+            return Err("Google ACP exited before completing its response".into());
+        }
+        if self.frame.last() != Some(&b'\n') {
+            return Err("Google ACP returned an oversized or unterminated frame".into());
+        }
+        serde_json::from_slice(&self.frame)
+            .map_err(|_| "Google ACP returned an invalid JSON frame".into())
+    }
+
+    async fn write(&mut self, message: Value) -> Result<(), String> {
+        let mut frame =
+            serde_json::to_vec(&message).map_err(|_| "Google ACP request encoding failed")?;
+        frame.push(b'\n');
+        self.input
+            .write_all(&frame)
+            .await
+            .map_err(|_| "Google ACP stdin write failed".into())
+    }
+}
