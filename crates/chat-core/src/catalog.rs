@@ -98,6 +98,89 @@ impl Catalog {
                         .any(|value| value.to_lowercase().contains(&query)))
         })
     }
+
+    pub(crate) fn find_local(
+        &self,
+        platform: Option<&str>,
+        category: Option<&str>,
+        account: Option<&str>,
+        conversation: Option<&str>,
+        query: &str,
+    ) -> Vec<&CatalogTool> {
+        use crate::inbox::GLOBAL_MEMORY_TOOL;
+
+        let query = query.trim().to_lowercase();
+        let category = category.map(|category| category.trim().to_lowercase());
+        let category = match category.as_deref() {
+            Some("历史" | "聊天记录") => Some("history"),
+            Some("记忆") => Some("memory"),
+            value => value.filter(|value| !value.is_empty()),
+        };
+        let wants_memory = [
+            "memory",
+            "memories",
+            "other chat",
+            "another chat",
+            "other account",
+            "other platform",
+            "another platform",
+            "across conversation",
+            "cross-conversation",
+            "跨会话",
+            "跨平台",
+            "其他平台",
+            "另一个账号",
+            "别的账号",
+            "其他会话",
+            "别的会话",
+            "别的聊天",
+            "记忆",
+        ]
+        .iter()
+        .any(|word| query.contains(word));
+        let wants_history = [
+            "history",
+            "chat log",
+            "chat record",
+            "previous messages",
+            "历史",
+            "聊天记录",
+            "消息记录",
+            "过去的消息",
+            "上次聊",
+            "之前聊",
+        ]
+        .iter()
+        .any(|word| query.contains(word));
+
+        // A scope-specific query can disambiguate the two related discovery categories.
+        let mut results = Vec::new();
+        for (wanted, name) in [
+            (wants_memory, GLOBAL_MEMORY_TOOL),
+            (wants_history, "history_search"),
+        ] {
+            if wanted
+                && matches!(category, None | Some("history" | "memory"))
+                && let Some(tool) = self
+                    .find(platform, None, account, conversation, name)
+                    .find(|tool| !tool.is_adapter() && tool.model_name == name)
+            {
+                results.push(tool);
+            }
+        }
+        for tool in self
+            .find(platform, category, account, conversation, &query)
+            .filter(|tool| !tool.is_adapter())
+        {
+            if !results
+                .iter()
+                .any(|existing| existing.model_name == tool.model_name)
+            {
+                results.push(tool);
+            }
+        }
+        results
+    }
 }
 
 // These are the JSON Schema keywords supported by the v1 capability manifest.
@@ -274,7 +357,7 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     if discover && limit.saturating_sub(1) > selection.len() {
         tools.push(OfferedTool {
             name: "tools_find".into(),
-            description: "Find local Core or plugin tools, including history and public web search when enabled, by category and search term. The selected tools can be called on the next step.".into(),
+            description: "Find authorized Core and plugin tools by category, tool name or search term. Search for history_search to read this conversation, or memory_search to read other conversations or platforms when global search is enabled. Use the returned input_schema and call the tool on the next step. Platform API operations use platform_docs.".into(),
             schema: json!({"type":"object","properties":{"platform":{"type":"string"},
                 "category":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}),
         });

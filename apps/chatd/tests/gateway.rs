@@ -299,7 +299,7 @@ async fn exercise_three_sends(managed: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
+async fn discovers_platform_plugin_history_and_memory_tools_and_calls_them() {
     use axum::{Json, Router, extract::State, routing::post};
     use serde_json::{Value, json};
     use std::sync::{
@@ -315,7 +315,7 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
         let call = |id: &str, name: &str, args: Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
         let messages = request["messages"].as_array().unwrap();
         let tools = request["tools"].as_array().unwrap();
-        assert!(tools.len() <= 6);
+        assert!(tools.len() <= 7);
         let calls = match step.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 assert!(
@@ -346,6 +346,11 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
                         json!({"platform":"target-platform","category":"poll"}),
                     ),
                     call("find-local", "tools_find", json!({"category":"text"})),
+                    call(
+                        "find-recall",
+                        "tools_find",
+                        json!({"category":"历史","query":"查询本会话和跨平台聊天记录"}),
+                    ),
                 ]
             }
             1 => {
@@ -369,6 +374,35 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
                 let docs: Value = serde_json::from_str(docs["content"].as_str().unwrap()).unwrap();
                 assert_eq!(docs["data"]["id"], "poll.get");
                 assert_eq!(docs["data"]["input_schema"]["required"], json!(["id"]));
+                let recall = messages
+                    .iter()
+                    .find(|message| message["tool_call_id"] == "find-recall")
+                    .unwrap();
+                let recall: Value =
+                    serde_json::from_str(recall["content"].as_str().unwrap()).unwrap();
+                let discovered = recall["data"].as_array().unwrap();
+                assert_eq!(
+                    discovered
+                        .iter()
+                        .map(|tool| tool["tool"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["memory_search", "history_search"]
+                );
+                for tool in discovered {
+                    let definition = tools
+                        .iter()
+                        .find(|item| item["function"]["name"] == tool["tool"])
+                        .unwrap();
+                    assert_eq!(tool["input_schema"], definition["function"]["parameters"]);
+                }
+                assert_eq!(
+                    discovered[0]["input_schema"]["properties"]["kind"]["enum"],
+                    json!(["history", "memory"])
+                );
+                assert_eq!(
+                    discovered[1]["input_schema"]["properties"]["attachments_only"]["type"],
+                    "boolean"
+                );
                 assert!(
                     !tools
                         .iter()
@@ -381,6 +415,16 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
                         json!({"operation":docs["data"]["operation"],"arguments":{"id":"p1"}}),
                     ),
                     call("size", name("Unicode"), json!({"text":"会话"})),
+                    call(
+                        "local-recall",
+                        "history_search",
+                        json!({"query":"other poll","limit":2}),
+                    ),
+                    call(
+                        "global-recall",
+                        "memory_search",
+                        json!({"platform":"target-platform","kind":"history","query":"private platform fixture"}),
+                    ),
                 ]
             }
             2 => {
@@ -398,6 +442,18 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
                 assert_eq!(
                     result("size"),
                     json!({"status":"succeeded","data":{"length":2}})
+                );
+                let local = result("local-recall");
+                assert_eq!(local["status"], "succeeded");
+                assert_eq!(
+                    local["data"]["entries"][0]["text"],
+                    "Check the other poll and the text length"
+                );
+                let global = result("global-recall");
+                assert_eq!(global["status"], "succeeded");
+                assert_eq!(
+                    global["data"]["entries"][0]["text"],
+                    "private platform fixture"
                 );
                 vec![call("say", "message_send", json!({"text":"Friday (2)"}))]
             }
@@ -419,7 +475,7 @@ async fn discovers_platform_and_plugin_tools_and_pairs_both_results() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, format!(
-        "[server]\nlisten='127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{address}/v1'\n[plugins.text]\nenabled=true\n"
+        "[server]\nlisten='127.0.0.1:0'\n[workspace]\ndirectory = 'workspace'\n[storage]\npath='state.sqlite3'\n[logging]\ndirectory='logs'\n[model]\nname='mock-model'\nbase_url='http://{address}/v1'\n[plugins.text]\nenabled=true\n[memory]\ncross_conversation_search=true\n"
     )).unwrap();
     let chatd = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_chatd"));

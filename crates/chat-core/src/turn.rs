@@ -1232,16 +1232,13 @@ fn find_tools(
     }
     let max_candidates = if limit == 1 { 1 } else { limit - 1 };
     let mut matches = Vec::new();
-    for tool in catalog
-        .find(
-            search.platform.as_deref(),
-            search.category.as_deref(),
-            search.account.as_deref(),
-            search.conversation.as_deref(),
-            search.query.as_deref().unwrap_or(""),
-        )
-        .filter(|tool| !tool.is_adapter())
-    {
+    for tool in catalog.find_local(
+        search.platform.as_deref(),
+        search.category.as_deref(),
+        search.account.as_deref(),
+        search.conversation.as_deref(),
+        search.query.as_deref().unwrap_or(""),
+    ) {
         if !selected
             .iter()
             .any(|existing| existing.model_name == tool.model_name)
@@ -1252,7 +1249,7 @@ fn find_tools(
             selected.push(tool.clone());
         }
         matches.push(json!({"tool":tool.model_name,"platform":tool.platform,"capability":tool.spec.id,
-            "target":{"account":tool.target.account,"conversation":tool.target.conversation},"category":tool.spec.category,"description":tool.spec.description,"usage":tool.spec.usage}));
+            "target":{"account":tool.target.account,"conversation":tool.target.conversation},"category":tool.spec.category,"description":tool.spec.description,"usage":tool.spec.usage,"input_schema":tool.spec.input_schema}));
     }
     Effect::Found(json!(matches))
 }
