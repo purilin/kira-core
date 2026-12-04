@@ -120,16 +120,25 @@ type EdgeRow = (
 
 impl Inbox {
     pub async fn admin_memory_scopes(&self) -> Result<Value, sqlx::Error> {
-        let entries: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT e.client_id,coalesce(c.label,e.client_id),e.account,e.payload ->> '$.conversation'
+        self.admin_memory_scopes_page(None).await
+    }
+
+    pub async fn admin_memory_scopes_page(
+        &self,
+        cursor: Option<i64>,
+    ) -> Result<Value, sqlx::Error> {
+        let entries: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT e.client_id,coalesce(c.label,e.client_id),e.account,e.payload ->> '$.conversation',max(e.seq)
              FROM events e LEFT JOIN clients c ON c.id=e.client_id
              WHERE json_type(e.payload,'$.conversation')='text'
              GROUP BY e.client_id,e.account,e.payload ->> '$.conversation'
-             ORDER BY max(e.seq) DESC LIMIT 300"
-        ).fetch_all(&self.0).await?;
+             HAVING (?1 IS NULL OR max(e.seq)<?1)
+             ORDER BY max(e.seq) DESC LIMIT 301"
+        ).bind(cursor).fetch_all(&self.0).await?;
+        let next = (entries.len() > 300).then(|| entries[299].4);
         Ok(
-            json!({"items": entries.into_iter().map(|(client,platform,account,conversation)|
-            json!({"client_id":client,"platform":platform,"account":account,"conversation":conversation})).collect::<Vec<_>>() }),
+            json!({"items": entries.into_iter().take(300).map(|(client,platform,account,conversation,_)|
+            json!({"client_id":client,"platform":platform,"account":account,"conversation":conversation})).collect::<Vec<_>>(), "next_cursor":next }),
         )
     }
 

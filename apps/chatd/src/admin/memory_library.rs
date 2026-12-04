@@ -6,14 +6,19 @@ use axum::{
     routing::{get, patch},
 };
 use chat_core::inbox::{
-    AdminMemoryChange, AdminMemoryError, AdminMemoryFilter, AdminRelationshipChange,
-    AdminRelationshipCreate,
+    AdminCatalogFilter, AdminMemoryChange, AdminMemoryError, AdminMemoryFilter,
+    AdminRelationshipChange, AdminRelationshipCreate,
 };
 use serde_json::json;
 
 pub(super) fn router() -> Router<AdminState> {
     Router::new()
         .route("/admin/v1/memory/scopes", get(scopes))
+        .route("/admin/v1/memory/catalog", get(catalog))
+        .route(
+            "/admin/v1/memory/catalog/recent/{id}/uses",
+            get(recent_uses),
+        )
         .route("/admin/v1/memory/library", get(library))
         .route("/admin/v1/memory/library/{id}", patch(edit_memory))
         .route(
@@ -24,6 +29,40 @@ pub(super) fn router() -> Router<AdminState> {
             "/admin/v1/memory/relationships/{id}",
             patch(edit_relationship),
         )
+}
+
+async fn catalog(
+    State(state): State<AdminState>,
+    Query(filter): Query<AdminCatalogFilter>,
+) -> ApiResponse {
+    if !filter.valid() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter"));
+    }
+    state
+        .inbox
+        .admin_memory_catalog(&filter)
+        .await
+        .map(Json)
+        .map_err(ApiError::internal)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UseCursor {
+    cursor: Option<i64>,
+}
+
+async fn recent_uses(
+    State(state): State<AdminState>,
+    Path(id): Path<i64>,
+    Query(page): Query<UseCursor>,
+) -> ApiResponse {
+    state
+        .inbox
+        .admin_recent_memory_uses(id, page.cursor)
+        .await
+        .map(Json)
+        .map_err(ApiError::internal)
 }
 
 fn edit_error(error: AdminMemoryError) -> ApiError {
@@ -37,10 +76,10 @@ fn edit_error(error: AdminMemoryError) -> ApiError {
     }
 }
 
-async fn scopes(State(state): State<AdminState>) -> ApiResponse {
+async fn scopes(State(state): State<AdminState>, Query(page): Query<UseCursor>) -> ApiResponse {
     state
         .inbox
-        .admin_memory_scopes()
+        .admin_memory_scopes_page(page.cursor)
         .await
         .map(Json)
         .map_err(ApiError::internal)

@@ -41,11 +41,20 @@ impl Credentials {
             Ok(Some(Sha256::digest(value).into()))
         }
 
-        let read = token("CHATD_ADMIN_READ_TOKEN")?.ok_or("CHATD_ADMIN_READ_TOKEN is required")?;
+        if let Some(key) = token("CHATD_ADMIN_TOKEN")? {
+            return Ok(Self {
+                read: key,
+                write: Some(key),
+            });
+        }
+        let read = token("CHATD_ADMIN_READ_TOKEN")?;
         let write = token("CHATD_ADMIN_WRITE_TOKEN")?;
-        if write.is_some_and(|value| bool::from(value.ct_eq(&read))) {
+        if let (Some(read), Some(write)) = (read, write)
+            && bool::from(write.ct_eq(&read))
+        {
             return Err("admin read and write tokens must be distinct");
         }
+        let read = read.or(write).ok_or("CHATD_ADMIN_TOKEN is required")?;
         Ok(Self { read, write })
     }
 }

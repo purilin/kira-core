@@ -99,6 +99,24 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     assert!(!data.contains(READ) && !data.contains(WRITE));
     let initial: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(initial["can_write"], false);
+    assert!(initial["effective"].get("persona.system_prompt").is_none());
+    let catalog: Value = client
+        .get(format!("{admin}/memory/catalog"))
+        .bearer_auth(READ)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        catalog["items"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind":"profile","count":0}))
+    );
     assert!(
         initial["configured_paths"]
             .as_array()
@@ -142,6 +160,14 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         .await
         .unwrap();
     assert_eq!(config_after["can_write"], true);
+    assert_eq!(
+        config_after["configured"]["persona.system_prompt"],
+        "hidden-test-prompt"
+    );
+    assert_eq!(
+        config_after["effective"]["persona.system_prompt"],
+        "hidden-test-prompt"
+    );
     assert_eq!(config_after["configured"]["model.temperature"], 0.7);
     assert_eq!(
         config_after["configured"]["model.input_modalities"],

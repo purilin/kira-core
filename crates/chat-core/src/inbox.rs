@@ -3,11 +3,11 @@ mod admin;
 mod memory;
 pub(crate) use memory::MemoryDependencies;
 pub use memory::{
-    AdminLibraryKind, AdminMemoryChange, AdminMemoryError, AdminMemoryFilter,
-    AdminRelationshipChange, AdminRelationshipCreate, Consolidation, DialogueGuidance, FollowUp,
-    FollowUpIntent, GLOBAL_MEMORY_TARGET, GLOBAL_MEMORY_TOOL, GlobalMemoryQuery, GuidanceError,
-    GuidanceUpdate, LabelMerge, MemoryFact, MemoryIdentity, MemoryJob, MemoryLabel, MemoryProposal,
-    MemorySummary, SemanticEvidence, SemanticMemoryClaim,
+    AdminCatalogFilter, AdminLibraryKind, AdminMemoryCategory, AdminMemoryChange, AdminMemoryError,
+    AdminMemoryFilter, AdminRelationshipChange, AdminRelationshipCreate, Consolidation,
+    DialogueGuidance, FollowUp, FollowUpIntent, GLOBAL_MEMORY_TARGET, GLOBAL_MEMORY_TOOL,
+    GlobalMemoryQuery, GuidanceError, GuidanceUpdate, LabelMerge, MemoryFact, MemoryIdentity,
+    MemoryJob, MemoryLabel, MemoryProposal, MemorySummary, SemanticEvidence, SemanticMemoryClaim,
 };
 mod batches;
 mod clients;

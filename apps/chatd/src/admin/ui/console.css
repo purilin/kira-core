@@ -145,6 +145,10 @@ main { margin: 0 auto; max-width: 1420px; padding: 34px 36px 28px; }
 .field-input::placeholder, input::placeholder { color: var(--subtle); }
 .field.wide { grid-template-columns: 1fr; gap: 10px; }
 textarea.field-input { min-height: 100px; resize: vertical; }
+.field.wide textarea { min-height: 175px; line-height: 1.6; }
+.applied-persona { margin-top: 10px; }
+.applied-persona pre { margin: 9px 0 0; }
+.field .setting-origin { align-self: start; }
 .field.dirty { box-shadow: inset 3px 0 var(--accent); }
 .field.invalid .field-input { border-color: var(--danger); }
 .field .field-error { color: var(--danger); align-self: start; }
@@ -230,7 +234,29 @@ dialog label { display: block; margin: 15px 0 6px; font-weight: 620; }
 .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 .filter-bar select { width: auto; min-width: 134px; max-width: min(270px, 100%); }
 .filter-bar input { width: min(230px, 100%); }
-.library-tabs { margin-bottom: 14px; }
+.memory-explorer { display: grid; grid-template-columns: minmax(155px, 185px) minmax(0, 1fr); gap: 15px; align-items: start; }
+.library-tree { padding: 7px; min-width: 0; }
+.library-tree summary { cursor: pointer; font-size: 13px; font-weight: 640; padding: 8px; }
+.library-tree details + details { border-top: 1px solid var(--border); }
+.library-tree .library-branch { display: flex; width: 100%; justify-content: space-between; text-align: left; padding: 6px 8px 6px 17px; border: 0; background: transparent; font-size: 12px; }
+.library-tree .library-branch:hover, .library-tree [aria-current="page"] { background: var(--accent-tint); }
+.library-branch small { margin-left: 6px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.library-persona { grid-column: 1 / -1; }
+.memory-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.65; }
+.memory-metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; font-size: 12px; overflow-wrap: anywhere; }
+.memory-metadata dt { color: var(--muted); }
+.memory-metadata dd { margin: 0; }
+.memory-parts { padding-left: 18px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.memory-uses summary { cursor: pointer; margin-bottom: 6px; font-size: 13px; }
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open], .library-detail > .editor-body, .library-persona > .editor-body {
+    animation: console-enter .17s ease-out both;
+  }
+  @keyframes console-enter {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
 .library-layout, .graph-layout { display: grid; grid-template-columns: minmax(230px, .8fr) minmax(0, 1.2fr); gap: 15px; align-items: start; }
 .graph-layout { grid-template-columns: minmax(0, 1.55fr) minmax(260px, .75fr); }
 .library-rows { max-height: 630px; overflow: auto; }
@@ -287,4 +313,8 @@ dialog label { display: block; margin: 15px 0 6px; font-weight: 620; }
   .navigation a { white-space: nowrap; }
   .navigation a .icon { width: 14px; height: 14px; }
   .filter-bar select { min-width: 100px; }
+}
+
+@media (max-width: 1000px) {
+  .memory-explorer { grid-template-columns: 1fr; }
 }

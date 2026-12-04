@@ -44,6 +44,7 @@ const groups = [
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
     ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
     ["回合限制", ["turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
+    ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
   ] },
   { id: "memory", title: "记忆与预算", icon: "stack", sections: [
     ["记忆", ["memory.cross_conversation_search", "memory.semantic_calls_per_day", "turn.history_items", "turn.history_bytes"]],
@@ -64,12 +65,15 @@ const descriptions = {
   "model.top_p": ["Top P", "留空时采用供应商默认值。", 0, 1],
   "model.presence_penalty": ["Presence penalty", "调整模型引入新话题的倾向。", -2, 2],
   "model.frequency_penalty": ["Frequency penalty", "调整模型重复已有措辞的倾向。", -2, 2],
-  "persona.system_prompt": ["新的人格提示词", "输入全文以替换当前提示词。原文保存在配置文件中。"],
+  "persona.system_prompt": ["核心人格", "查看和编辑人格原文。保存后从后续回合生效。"],
   "attention.pace_replies": ["启用回复节奏", "对合批会话按回复长度安排发送间隔。"],
   "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.max_batch_wait_ms": ["最长合批等待", "毫秒。不能小于任一静默窗口。", 1],
   "attention.background_check_interval_secs": ["后台检查间隔", "秒。后台主动检查的最小间隔。", 1],
+  "social_contact.relationship_mode": ["主动联系对象", "自动选择沿用配置文件中的旧名单。未设置名单时按熟人关系判断。"],
+  "social_contact.quiet_start_hour": ["安静时段开始", "按生效时区填写 0 到 23 点。", 0, 23],
+  "social_contact.quiet_end_hour": ["安静时段结束", "开始和结束相同时不限制时段。", 0, 23],
   "turn.max_model_calls": ["每轮模型调用上限", "包含最初回复和工具续步。", 1],
   "turn.max_tool_calls": ["每轮工具调用上限", "同一回合可处理的工具调用总数。", 1],
   "turn.max_visible_tools": ["模型可见工具上限", "每次模型请求最多附带的工具数。", 1],
@@ -85,6 +89,7 @@ const descriptions = {
 };
 
 const options = {
+  "social_contact.relationship_mode": [[null, "自动"], [true, "按熟人关系"], [false, "按配置文件名单"]],
   "model.provider": [["openai", "OpenAI 兼容"], ["google_acp", "Google ACP · Antigravity"]],
   "model.input_modalities": [[["text"], "仅文本"], [["text", "image"], "文本和图片"]],
   "model.image_read_mode": [["on_demand", "按需打开"], ["inline", "随回合传入"]],
@@ -102,7 +107,7 @@ const state = {
   config: null, etag: "", baseEtag: "", stale: false,
   draft: new Map(), invalid: new Set(), saving: false, refreshing: false,
   turns: [], nextTurn: null, selectedTurn: null, detailVersion: 0, listVersion: 0,
-  turnFilters: {}, jumpEvent: null,
+  turnFilters: {}, jumpEvent: null, jumpTurn: null,
 };
 
 const errorTexts = {
@@ -183,10 +188,14 @@ function loadView() {
   if (state.view === "overview") showOverview();
   else if (state.view === "turns") {
     const source = state.jumpEvent;
+    const turn = state.jumpTurn;
     state.jumpEvent = null;
+    state.jumpTurn = null;
     if (source) {
       $("event-id").value = String(source);
       loadTurns().then(() => { if (state.view === "turns") inspectIncoming(String(source)); });
+    } else if (turn) {
+      loadTurns().then(() => { if (state.view === "turns") inspectTurn(turn); });
     } else loadTurns();
   }
   else if (state.view === "settings") renderSettings();
@@ -299,7 +308,8 @@ function defaultValue(path) {
 
 function draftValue(path) {
   if (state.draft.has(path)) return state.draft.get(path) ?? defaultValue(path);
-  return state.config.configured?.[path] ?? state.config.effective?.[path] ?? defaultValue(path);
+  if (state.config.configured && Object.hasOwn(state.config.configured, path)) return state.config.configured[path];
+  return state.config.effective?.[path] ?? defaultValue(path);
 }
 
 function getDescription(path) {
@@ -337,7 +347,8 @@ function changeProvider(value) {
 
 function updateDraft(path, value, invalid = false) {
   if (!state.draft.size) state.baseEtag = state.etag;
-  const active = state.config.configured?.[path] ?? defaultValue(path);
+  const configured = state.config.configured ?? {};
+  const active = Object.hasOwn(configured, path) ? configured[path] : defaultValue(path);
   const exists = (state.config.configured_paths || []).includes(path);
   if (value === null ? !exists : valuesEqual(value, active)) state.draft.delete(path);
   else state.draft.set(path, value);
@@ -363,7 +374,7 @@ function renderField(path) {
   const [title, detail, min, max] = getDescription(path);
   const choices = path === "model.name" && usesGoogleAcp() ? acpTiers : options[path];
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
-  const field = el("div", "field" + (schema.redacted ? " wide" : ""));
+  const field = el("div", "field" + (schema.multiline ? " wide" : ""));
   field.dataset.path = path;
   const info = el("div");
   const label = el("label", "", title);
@@ -371,19 +382,37 @@ function renderField(path) {
   const note = el("p", "", detail);
   note.id = path + "-hint";
   info.append(label, note, el("code", "field-key", path));
-  const effective = state.config.effective?.[path];
-  if (!schema.redacted && state.config.configured && !valuesEqual(effective, state.config.configured[path])) {
-    const display = choices?.find(([value]) => valuesEqual(value, effective))?.[1]
-      ?? (typeof effective === "boolean" ? (effective ? "开启" : "关闭") : (effective ?? "默认"));
-    info.append(el("p", "effective-value", "当前生效 · " + display));
+  if (schema.redacted) {
+    info.append(el("p", "", "使用写令牌连接后可查看和编辑人格原文。"));
+    field.append(info);
+    return field;
+  }
+  const effective = path === "timezone" ? state.config.timezone_effective
+    : path === "social_contact.relationship_mode" ? state.config.relationship_mode_effective
+      : state.config.effective?.[path];
+  const display = (value) => choices?.find(([choice]) => valuesEqual(choice, value))?.[1]
+    ?? (typeof value === "boolean" ? (value ? "开启" : "关闭")
+      : Array.isArray(value) ? value.join("、") : (value === "" ? "未填写" : value ?? "默认"));
+  const pending = state.config.configured && !valuesEqual(state.config.effective?.[path], state.config.configured[path]);
+  if (!schema.multiline) {
+    info.append(el("p", pending ? "effective-value" : "", "当前生效 · " + display(effective)));
+    info.append(el("p", "", "默认值 · " + display(defaultValue(path))));
+  } else if (pending) {
+    const applied = el("details", "applied-persona");
+    applied.append(el("summary", "", "查看当前生效的人格原文"), el("pre", "memory-text", effective));
+    info.append(applied);
+  }
+  if (path === "model.provider" && effective === "openai") {
+    info.append(el("p", "", state.config.custom_endpoint_effective ? "当前使用自定义 API 地址" : "当前使用默认 API 地址"));
   }
   const control = el("div", "field-control");
+  const origin = el("p", "setting-origin");
   const error = el("p", "field-error");
   error.id = path + "-error";
   error.hidden = true;
   const value = draftValue(path);
   let input;
-  if (schema.type === "boolean") {
+  if (schema.type === "boolean" && !choices) {
     const toggle = el("div", "switch");
     input = el("input");
     input.type = "checkbox";
@@ -401,7 +430,7 @@ function renderField(path) {
     }
     control.append(input);
   } else {
-    input = el(schema.redacted ? "textarea" : "input", "field-input");
+    input = el(schema.multiline ? "textarea" : "input", "field-input");
     if (schema.type === "number" || schema.type === "integer") {
       input.type = "number";
       input.classList.add("number");
@@ -411,7 +440,7 @@ function renderField(path) {
       if (schema.type === "integer") input.required = true;
     }
     input.value = value ?? "";
-    input.placeholder = schema.redacted ? "输入新提示词…" : (path === "model.name" ? "例如 deepseek-chat" : "使用默认值");
+    input.placeholder = path === "model.name" ? "例如 deepseek-chat" : "使用默认值";
     control.append(input);
   }
   input.id = path;
@@ -432,28 +461,26 @@ function renderField(path) {
     field.classList.toggle("invalid", state.invalid.has(path));
     input.setAttribute("aria-invalid", String(state.invalid.has(path)));
     error.hidden = !state.invalid.has(path);
-    error.textContent = state.invalid.has(path) ? "请输入允许范围内的值。" : "";
+    error.textContent = state.invalid.has(path)
+      ? (schema.multiline ? "请输入人格内容，或选择恢复默认。" : "请输入允许范围内的值。") : "";
     const declared = (state.config.configured_paths || []).includes(path);
+    origin.textContent = !state.config.configured ? "显示运行值 · 磁盘配置无效"
+      : state.draft.has(path) ? (state.draft.get(path) === null ? "恢复默认 · 待保存" : "修改待保存")
+      : pending ? "磁盘值 · 待生效" : declared ? "来自配置文件" : "使用默认值";
     reset.hidden = readOnly || (!declared && !state.draft.has(path)) || (declared && state.draft.has(path) && state.draft.get(path) === null);
   }
   input.addEventListener("input", () => {
-    if (schema.redacted && !input.value.trim()) {
-      state.draft.delete(path);
-      state.invalid.delete(path);
-      updateSaveBar();
-      reflectField();
-      return;
-    }
     let value;
     let invalid = false;
-    if (schema.type === "boolean") value = input.checked;
-    else if (choices) value = JSON.parse(input.value);
+    if (choices) value = JSON.parse(input.value);
+    else if (schema.type === "boolean") value = input.checked;
     else if (schema.type === "number" || schema.type === "integer") {
       value = input.value === "" ? null : Number(input.value);
       invalid = input.validity.badInput || !input.validity.valid;
       if (!Number.isFinite(value) && value !== null) invalid = true;
     } else {
-      value = ["timezone", "persona.system_prompt"].includes(path) && !input.value.trim() ? null : input.value;
+      value = path === "timezone" && !input.value.trim() ? null : input.value;
+      invalid = path === "persona.system_prompt" && !input.value.trim();
     }
     if (path === "model.provider") {
       changeProvider(value);
@@ -466,7 +493,7 @@ function renderField(path) {
     reflectField();
   });
   reflectField();
-  control.append(error, reset);
+  control.append(origin, error, reset);
   field.append(info, control);
   return field;
 }
@@ -849,3 +876,4 @@ document.addEventListener("keydown", (event) => {
 });
 updateConnection();
 loadView();
+openConnect();

@@ -1,3 +1,5 @@
+mod admin_catalog;
+pub use admin_catalog::{AdminCatalogFilter, AdminMemoryCategory};
 mod admin_library;
 pub use admin_library::{
     AdminLibraryKind, AdminMemoryChange, AdminMemoryError, AdminMemoryFilter,

@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 use toml_edit::{DocumentMut, Item, Table};
 
+const PERSONA: &str = "persona.system_prompt";
+
 #[derive(Clone, Copy)]
 enum ValueType {
     Bool,
@@ -125,6 +127,21 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.budget.proactive_cloud_calls_per_day),
     },
     Field {
+        path: "social_contact.quiet_start_hour",
+        kind: ValueType::Integer,
+        get: |c| json!(c.social_contact.quiet_start_hour),
+    },
+    Field {
+        path: "social_contact.quiet_end_hour",
+        kind: ValueType::Integer,
+        get: |c| json!(c.social_contact.quiet_end_hour),
+    },
+    Field {
+        path: "social_contact.relationship_mode",
+        kind: ValueType::Bool,
+        get: |c| json!(c.social_contact.relationship_mode),
+    },
+    Field {
         path: "attention.pace_replies",
         kind: ValueType::Bool,
         get: |c| json!(c.attention.pace_replies),
@@ -171,10 +188,10 @@ const FIELDS: &[Field] = &[
     },
 ];
 
-fn values(config: &Config) -> Map<String, Value> {
+fn values(config: &Config, can_write: bool) -> Map<String, Value> {
     FIELDS
         .iter()
-        .filter(|f| f.path != "persona.system_prompt")
+        .filter(|f| can_write || f.path != PERSONA)
         .map(|field| (field.path.to_owned(), (field.get)(config)))
         .collect()
 }
@@ -212,30 +229,38 @@ pub(super) async fn view(
     let revision = crate::digest(&source);
     let parsed = Config::parse(&source).ok();
     let (active, active_revision) = &*state.active.borrow();
+    let mut redacted = vec!["model.base_url", "environment_credentials"];
+    if !access.can_write {
+        redacted.push(PERSONA);
+    }
     Ok(view_response(
         json!({
             "revision":revision, "active_revision":active_revision,
-            "configured":parsed.as_ref().map(values),"effective":values(active),
+            "configured":parsed.as_ref().map(|config| values(config, access.can_write)),
+            "effective":values(active, access.can_write),
             "configured_paths":configured_paths(&source),
             "can_write":access.can_write,
             "timezone_effective":active.social_contact.timezone,
+            "relationship_mode_effective":active.social_contact.uses_relationships(),
+            "custom_endpoint_configured":parsed.as_ref().map(|c|c.model.base_url.is_some()),
+            "custom_endpoint_effective":active.model.base_url.is_some(),
             "pending_reload":revision != *active_revision,
             "pending_restart":parsed.as_ref().is_some_and(|candidate| crate::requires_restart(active,candidate)),
-            "redacted":["persona.system_prompt","model.base_url","environment_credentials"],
+            "redacted":redacted,
         }),
         &revision,
     ))
 }
 
-pub(super) async fn schema() -> ApiResponse {
+pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResponse {
     let defaults = Config::default();
     let items: Vec<_> = FIELDS.iter().map(|field| {
-        let secret = field.path == "persona.system_prompt";
+        let secret = field.path == PERSONA && !access.can_write;
         json!({
             "path":field.path,
             "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array",ValueType::Text=>"string" },
             "default":if secret { Value::Null } else {(field.get)(&defaults)},
-            "redacted":secret,"reload":"hot"
+            "redacted":secret,"multiline":field.path == PERSONA,"reload":"hot"
         })
     }).collect();
     Ok(Json(json!({"items":items,"next_cursor":null})))
@@ -387,7 +412,7 @@ mod tests {
         let switch = json!({"model.provider":"google_acp","model.name":"flash"});
         apply(&mut doc, switch.as_object().unwrap()).unwrap();
         let config = Config::parse(&doc.to_string()).unwrap();
-        let visible = values(&config);
+        let visible = values(&config, true);
         assert_eq!(visible["model.provider"], "google_acp");
         assert_eq!(visible["model.name"], "flash");
         assert!(!visible.contains_key("model.base_url"));
