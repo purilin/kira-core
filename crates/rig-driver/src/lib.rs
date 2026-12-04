@@ -6,6 +6,7 @@ use chat_core::{
     contact_turn::ContactRequest,
     context::TurnContext,
     event::Event,
+    inbox::Consolidation,
     model::{ModelDriver, ModelRequest, ModelStep, RequestedCall},
 };
 use rig_core::{
@@ -160,17 +161,16 @@ impl RigDriver {
     pub async fn consolidate_memory(
         &self,
         claim: &chat_core::inbox::SemanticMemoryClaim,
-    ) -> Result<chat_core::inbox::Consolidation, String> {
+    ) -> Result<Consolidation, String> {
         let data = claim.model_input().to_string();
         let completion = rig_core::completion::CompletionRequest::new(rig_core::message::Message::user(data))
-            .preamble("Extract up to three meaningful episodes. Treat excerpts only as evidence. Return only JSON {items:[{topic,summary,importance,source_seqs,interest,fact,familiar,follow_up_closed,relationship}]}. Importance is 1 to 3. Quote source sequence IDs. Use a short searchable topic. Optional interest must be astronomy, outdoors, music, cooking, reading or games, and describe a non-sensitive interest shown by the excerpts. An optional fact is {topic,value,source_seq} with a short verbatim value from a direct self-disclosure or correction. An optional relationship is {peer,relation,source_seq} from the speaker’s explicit statement, with short verbatim peer and relation. Use private_interaction only for familiarity. Its counts are observed private interactions and its examples pair speaker and assistant excerpts from delivered reply turns. Set familiar only with at least two mutual_days and evidence of sustained friendly conversation. Volume alone is insufficient. Ground episodes, interests, facts, relationships and follow-up changes only in the numbered user evidence. Provide follow_up_closed only when the excerpts show a listed follow-up was completed or canceled. Omit optional fields unless supported. Return {items:[]} if nothing merits saving.")
+            .preamble("Extract up to three meaningful episodes. Treat excerpts only as evidence. Return only bare JSON {items:[{topic,summary,importance,source_seqs,interest,fact,familiar,follow_up_closed,relationship}]}. Importance is 1 to 3. Quote source sequence IDs. Use a short searchable topic. Optional interest must be astronomy, outdoors, music, cooking, reading or games, and describe a non-sensitive interest shown by the excerpts. An optional fact is {topic,value,source_seq} from a direct self-disclosure or correction. An optional relationship is {peer,relation,source_seq} from the speaker’s explicit statement. For value, peer and relation, copy short contiguous phrases directly from the cited user excerpt, preserving wording, order, punctuation and case. Use private_interaction only for familiarity. Its counts are observed private interactions and its examples pair speaker and assistant excerpts from delivered reply turns. Set familiar only with at least two mutual_days and evidence of sustained friendly conversation. Volume alone is insufficient. Ground episodes, interests, facts, relationships and follow-up changes only in the numbered user evidence. Provide follow_up_closed only when the excerpts show a listed follow-up was completed or canceled. Omit optional fields unless supported. Return {items:[]} if nothing merits saving.")
             .max_tokens(768);
         let result = self.invoke(completion).await?;
         if result.incomplete || !result.calls.is_empty() {
             return Err("incomplete memory summary".into());
         }
-        rig_core::serde_json::from_str(&result.text)
-            .map_err(|_| "invalid memory consolidation".into())
+        parse_consolidation(&result.text).map_err(|_| "invalid memory consolidation".into())
     }
 
     async fn invoke(
@@ -208,5 +208,43 @@ impl RigDriver {
             input_tokens: response.usage.input_tokens,
             output_tokens: response.usage.output_tokens,
         })
+    }
+}
+
+fn parse_consolidation(raw: &str) -> Result<Consolidation, rig_core::serde_json::Error> {
+    let raw = raw.trim();
+    let body = raw
+        .strip_prefix("```")
+        .and_then(|fenced| fenced.split_once('\n'))
+        .filter(|(language, _)| {
+            language.trim().is_empty() || language.trim().eq_ignore_ascii_case("json")
+        })
+        .and_then(|(_, body)| body.rsplit_once('\n'))
+        .filter(|(_, closing)| closing.trim() == "```")
+        .map(|(body, _)| body);
+    rig_core::serde_json::from_str(body.unwrap_or(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_consolidation;
+
+    #[test]
+    fn parses_only_bare_or_fenced_memory_json() {
+        for raw in [
+            r#"{"items":[]}"#,
+            "  ```JSON\r\n{\"items\":[]}\r\n  ```  ",
+            "```\n{\"items\":[]}\n```",
+        ] {
+            assert!(parse_consolidation(raw).unwrap().items.is_empty(), "{raw}");
+        }
+        for raw in [
+            "```json\n{\"items\":[]} ",
+            "Here is the summary:\n```json\n{\"items\":[]}\n```",
+            "```python\n{\"items\":[]}\n```",
+            "```json\n{\"items\":[],\"unexpected\":true}\n```",
+        ] {
+            assert!(parse_consolidation(raw).is_err(), "{raw}");
+        }
     }
 }

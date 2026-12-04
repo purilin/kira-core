@@ -54,6 +54,67 @@ struct Relationship {
     source_seq: i64,
 }
 
+/// Return the actual excerpt, even when the model changed its typography.
+fn grounded_excerpt<'a>(source: &'a str, proposed: &str) -> Option<&'a str> {
+    let proposed = proposed.trim();
+    if !proposed.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    if let Some(start) = source.find(proposed) {
+        return Some(&source[start..start + proposed.len()]);
+    }
+    if proposed.contains(['\r', '\n']) {
+        return None;
+    }
+    let needle: String = typography(proposed).map(|(_, ch)| ch).collect();
+    for line in source.lines() {
+        let (offsets, normalized): (Vec<_>, String) = typography(line).unzip();
+        if let Some(start) = normalized.find(&needle) {
+            let first = normalized[..start].chars().count();
+            let after = first + needle.chars().count();
+            let end = offsets.get(after).copied().unwrap_or(line.len());
+            return Some(line[offsets[first]..end].trim_end());
+        }
+    }
+    None
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
+}
+
+/// Fold presentation differences without removing punctuation or joining Latin words or numbers.
+fn typography(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = text.char_indices().peekable();
+    let mut previous = None;
+    std::iter::from_fn(move || {
+        while let Some((offset, ch)) = chars.next() {
+            let ch = if ch.is_whitespace() {
+                while chars.next_if(|(_, next)| next.is_whitespace()).is_some() {}
+                if previous.is_some_and(is_han)
+                    && chars.peek().is_some_and(|(_, next)| is_han(*next))
+                {
+                    continue;
+                }
+                ' '
+            } else {
+                match ch {
+                    '，' => ',',
+                    '．' => '.',
+                    '：' => ':',
+                    '；' => ';',
+                    '！' => '!',
+                    '？' => '?',
+                    _ => ch.to_ascii_lowercase(),
+                }
+            };
+            previous = Some(ch);
+            return Some((offset, ch));
+        }
+        None
+    })
+}
+
 impl Inbox {
     pub(super) async fn apply_consolidation(
         conn: &mut SqliteConnection,
@@ -98,6 +159,16 @@ impl Inbox {
                 .bind(json!(sources).to_string()).bind(last).fetch_optional(&mut *conn).await?
             else { continue; };
             if direct {
+                let source_text = |seq| {
+                    if !sources.contains(&seq) {
+                        return None;
+                    }
+                    claim
+                        .evidence
+                        .iter()
+                        .find(|e| e.seq == seq)
+                        .map(|e| e.text.as_str())
+                };
                 if item.familiar == Some(true) {
                     let scope: (String, String, String) = sqlx::query_as(
                         "SELECT client_id,account,conversation FROM memory_jobs WHERE job_id=?",
@@ -115,48 +186,37 @@ impl Inbox {
                     Inbox::save_relationship(conn, &key, last, "repeated conversation", false)
                         .await?;
                 }
-                if let Some(edge) = &item.relationship {
-                    let peer = edge.peer.trim();
-                    let relation = edge.relation.trim();
-                    if !peer.is_empty()
-                        && peer.len() <= 64
-                        && !relation.is_empty()
-                        && relation.len() <= 64
-                        && sources.contains(&edge.source_seq)
-                        && claim.evidence.iter().any(|e| {
-                            e.seq == edge.source_seq
-                                && e.text.contains(peer)
-                                && e.text.contains(relation)
-                        })
-                    {
-                        let inserted = sqlx::query("INSERT INTO memory_relationship_edges
+                if let Some(edge) = &item.relationship
+                    && let Some(source) = source_text(edge.source_seq)
+                    && let Some(peer) = grounded_excerpt(source, &edge.peer)
+                    && let Some(relation) = grounded_excerpt(source, &edge.relation)
+                    && peer.len() <= 64
+                    && relation.len() <= 64
+                {
+                    let inserted = sqlx::query("INSERT INTO memory_relationship_edges
                             (job_id,actor,peer,relation,episode_id,source_seq,ended_at_seq)
                             VALUES (?1,?2,?3,?4,?5,?6,(SELECT min(source_seq) FROM memory_relationship_edges
                                 WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq>?6))
                             ON CONFLICT DO NOTHING")
                             .bind(claim.job_id).bind(&claim.actor).bind(peer).bind(relation).bind(id)
                             .bind(edge.source_seq).execute(&mut *conn).await?;
-                        if inserted.rows_affected() != 0 {
-                            sqlx::query("UPDATE memory_relationship_edges SET ended_at_seq=?4
+                    if inserted.rows_affected() != 0 {
+                        sqlx::query("UPDATE memory_relationship_edges SET ended_at_seq=?4
                                 WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq<?4 AND ended_at_seq IS NULL")
                                 .bind(claim.job_id).bind(&claim.actor).bind(peer).bind(edge.source_seq)
                                 .execute(&mut *conn).await?;
-                        }
                     }
                 }
                 if let Some(fact) = &item.fact
-                    && sources.contains(&fact.source_seq)
-                    && !fact.value.trim().is_empty()
-                    && claim.evidence.iter().any(|item| {
-                        item.seq == fact.source_seq && item.text.contains(fact.value.trim())
-                    })
+                    && let Some(source) = source_text(fact.source_seq)
+                    && let Some(value) = grounded_excerpt(source, &fact.value)
                 {
                     Inbox::save_memory_fact(
                         conn,
                         fact.source_seq,
                         &MemoryProposal {
                             topic: fact.topic.clone(),
-                            value: fact.value.clone(),
+                            value: value.to_owned(),
                             share_with_linked_dm: false,
                             ttl_days: None,
                         },
@@ -332,6 +392,34 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typographic_matches_keep_the_exact_excerpt_and_preserve_boundaries() {
+        assert_eq!(
+            grounded_excerpt("我爱小　雨，常听 Jazz", "小雨,常听 jazz"),
+            Some("小　雨，常听 Jazz")
+        );
+        assert_eq!(grounded_excerpt("小雨是朋友", "小 雨"), Some("小雨"));
+        assert_eq!(
+            grounded_excerpt("喜欢   Miles Davis", "miles davis"),
+            Some("Miles Davis")
+        );
+        for (source, proposed) in [
+            ("1 2", "12"),
+            ("1。2", "1.2"),
+            ("AB-12", "AB12"),
+            ("小雨不是我同事", "小雨是我同事"),
+            ("小雨\n是朋友", "小雨是朋友"),
+            ("小雨，朋友", "朋友小雨"),
+            ("。！", "！"),
+        ] {
+            assert_eq!(
+                grounded_excerpt(source, proposed),
+                None,
+                "{source} / {proposed}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn private_experiences_contribute_only_a_relevant_shared_interest() {
