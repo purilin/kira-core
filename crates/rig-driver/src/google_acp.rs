@@ -22,12 +22,14 @@ pub(super) struct GoogleAcp {
     binary: OsString,
     home: Option<PathBuf>,
     model: String,
+    thinking_level: Option<String>,
     api_key: Option<OsString>,
 }
 
 impl GoogleAcp {
     pub(super) fn new(
         name: &str,
+        thinking_level: Option<&str>,
         auth: Option<super::GoogleAuthentication>,
     ) -> Result<Self, String> {
         if !chat_core::config::valid_google_model_id(name) {
@@ -60,6 +62,7 @@ impl GoogleAcp {
             binary,
             home,
             model: name.into(),
+            thinking_level: thinking_level.map(str::to_owned),
             api_key,
         })
     }
@@ -103,14 +106,12 @@ impl GoogleAcp {
         command
     }
 
-    async fn run(&self, request: CompletionRequest) -> Result<ModelStep, String> {
-        let workspace = tempfile::tempdir().map_err(|_| "Google ACP workspace unavailable")?;
-        let EncodedRequest {
-            instructions,
-            prompt,
-            previous_calls,
-        } = encode(&request)?;
-        let agents = workspace.path().join(".agents/agents");
+    async fn spawn_agent(
+        &self,
+        workspace: &std::path::Path,
+        instructions: &str,
+    ) -> Result<tokio::process::Child, &'static str> {
+        let agents = workspace.join(".agents/agents");
         let contents = format!(
             "---\nname: kira-chat\ndescription: Chat with Kira's conversation host\nmainAgent: true\nsubagent: false\ntools: []\nmcpServers: []\ncommandExecutionPolicy: 'off'\nmodel: {}\n---\n{}",
             match self.model.as_str() {
@@ -129,7 +130,7 @@ impl GoogleAcp {
 
         // An API-key-only launch uses a temporary home. A signed-in profile is
         // explicitly supplied by the operator and can persist Google sessions.
-        let mut command = self.command(workspace.path());
+        let mut command = self.command(workspace);
         command.args([
             "acp",
             "--agent",
@@ -137,19 +138,37 @@ impl GoogleAcp {
             "--sandbox",
             "--disable-telemetry",
         ]);
-        let mut child = command.spawn().map_err(|error| match error.kind() {
+        command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
                 "Google ACP could not find agy; install Antigravity CLI or set KIRA_GOOGLE_ACP_BIN"
             }
             _ => "Google ACP could not start agy",
-        })?;
+        })
+    }
+
+    async fn run(&self, request: CompletionRequest) -> Result<ModelStep, String> {
+        let workspace = tempfile::tempdir().map_err(|_| "Google ACP workspace unavailable")?;
+        let EncodedRequest {
+            instructions,
+            prompt,
+            previous_calls,
+        } = encode(&request)?;
+        let mut child = self.spawn_agent(workspace.path(), &instructions).await?;
         let cwd = workspace
             .path()
             .to_str()
             .ok_or("Google ACP workspace path must be UTF-8")?;
         let mut client = rpc::Client::new(&mut child)?;
         let has_api_key = self.api_key.is_some();
-        let reply = client.prompt(cwd, prompt, has_api_key, &self.model).await;
+        let reply = client
+            .prompt(
+                cwd,
+                prompt,
+                has_api_key,
+                &self.model,
+                self.thinking_level.as_deref(),
+            )
+            .await;
         // Reap the subprocess before removing its temporary files.
         let _ = child.kill().await;
         let reply = reply?;
@@ -283,6 +302,7 @@ mod tests {
             binary: binary.into_os_string(),
             home: None,
             model: "flash".into(),
+            thinking_level: None,
             api_key: None,
         };
         let tool = ToolName::new("message_send").unwrap();
@@ -313,8 +333,17 @@ mod tests {
         assert_eq!(reply.calls[1].id.as_deref(), Some("acp-3"));
         assert_eq!(reply.calls[1].name, "message_send");
         assert_eq!(reply.calls[1].arguments.as_ref().unwrap()["text"], "two");
+        // Old agy has no thinking selector for this alias. Explicit preferences must not stop a reply.
+        backend.thinking_level = Some("high".into());
+        assert_eq!(
+            backend.complete(request.clone()).await.unwrap().calls.len(),
+            2
+        );
         backend.model = "gemini-fixture-low".into();
-        let selected = backend.complete(request).await.unwrap();
+        // The selected model only offers its current low level; skip stale and already-active settings.
+        let selected = backend.complete(request.clone()).await.unwrap();
+        backend.thinking_level = Some("low".into());
+        assert_eq!(backend.complete(request).await.unwrap().calls.len(), 2);
         assert!(!selected.incomplete);
         assert_eq!(selected.calls.len(), 2);
     }
@@ -329,11 +358,60 @@ mod tests {
     }
 }
 
+fn option_items(option: &Value, valid_id: fn(&str) -> bool) -> Vec<Value> {
+    rpc::select_entries(option)
+        .filter_map(|item| {
+            let id = item["value"].as_str()?;
+            if id.is_empty() || !valid_id(id) {
+                return None;
+            }
+            let label: String = item["name"]
+                .as_str()
+                .unwrap_or(id)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(140)
+                .collect();
+            Some(json!({"id":id, "label":label}))
+        })
+        .take(200)
+        .collect()
+}
+
+pub async fn google_acp_thinking_levels(
+    model: &str,
+    auth: Option<super::GoogleAuthentication>,
+) -> Result<Value, &'static str> {
+    let agent = GoogleAcp::new(model, None, auth).map_err(|_| "agy_setup_required")?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let workspace = tempfile::tempdir().map_err(|_| "agy_unavailable")?;
+        let cwd = workspace.path().to_str().ok_or("agy_unavailable")?;
+        let mut child = agent
+            .spawn_agent(workspace.path(), "")
+            .await
+            .map_err(|_| "agy_unavailable")?;
+        let mut rpc = rpc::Client::new(&mut child).map_err(|_| "agy_unavailable")?;
+        let result = rpc
+            .model_session(cwd, agent.api_key.is_some(), false, model)
+            .await;
+        let _ = child.kill().await;
+        let (_, session) = result.map_err(|_| "agy_level_probe_failed")?;
+        let option = rpc::thinking_option(&session);
+        let current = option.and_then(|option| option["currentValue"].as_str());
+        let items = option
+            .map(|option| option_items(option, chat_core::config::valid_acp_thinking_level))
+            .unwrap_or_default();
+        Ok(json!({"current": current, "items": items}))
+    })
+    .await
+    .map_err(|_| "agy_timeout")?
+}
+
 pub(super) async fn discover_models(
     auth: Option<super::GoogleAuthentication>,
 ) -> Result<Vec<Value>, &'static str> {
     use tokio::io::AsyncReadExt;
-    let client = GoogleAcp::new("auto", auth).map_err(|_| "agy_setup_required")?;
+    let client = GoogleAcp::new("auto", None, auth).map_err(|_| "agy_setup_required")?;
     let inventory = tokio::time::timeout(Duration::from_secs(4), async {
         let workspace = tempfile::tempdir().ok()?;
         let cwd = workspace.path().to_str()?;
@@ -347,33 +425,10 @@ pub(super) async fn discover_models(
         let session = rpc.session(cwd, has_key, false).await;
         let _ = child.kill().await;
         let session = session.ok()?;
-        let options = rpc::model_option(&session)?["options"].as_array()?;
-        let mut entries = Vec::new();
-        for option in options {
-            if let Some(group) = option["options"].as_array() {
-                entries.extend(group);
-            } else {
-                entries.push(option);
-            }
-        }
-        let models: Vec<_> = entries
-            .into_iter()
-            .filter_map(|option| {
-                let id = option["value"].as_str()?;
-                if id.is_empty() || !chat_core::config::valid_google_model_id(id) {
-                    return None;
-                }
-                let label: String = option["name"]
-                    .as_str()
-                    .unwrap_or(id)
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(140)
-                    .collect();
-                Some(json!({"id": id, "label": label}))
-            })
-            .take(200)
-            .collect();
+        let models = option_items(
+            rpc::model_option(&session)?,
+            chat_core::config::valid_google_model_id,
+        );
         (!models.is_empty()).then_some(models)
     })
     .await;

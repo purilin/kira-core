@@ -393,6 +393,7 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         "revision": &digest(source)[..12],
         "database": paths.database, "logs": paths.logs, "workspace": paths.workspace,
         "model": config.model.name, "provider": config.model.provider,
+        "acp_thinking_level": config.model.acp_thinking_level,
         "image_input": config.model.images_enabled(), "image_mode": format!("{:?}", config.model.image_read_mode),
         "custom_persona": config.persona.system_prompt != chat_core::config::DEFAULT_PERSONA,
         "max_output_tokens":config.model.max_output_tokens,

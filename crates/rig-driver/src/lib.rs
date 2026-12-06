@@ -1,4 +1,5 @@
 mod google_acp;
+pub use google_acp::google_acp_thinking_levels;
 mod prompts;
 mod request;
 
@@ -91,7 +92,11 @@ impl RigDriver {
         }
         let backend = match settings.provider.as_str() {
             "openai" => Backend::Rig(Self::openai_model(settings)?),
-            "google_acp" => Backend::GoogleAcp(google_acp::GoogleAcp::new(&settings.name, auth)?),
+            "google_acp" => Backend::GoogleAcp(google_acp::GoogleAcp::new(
+                &settings.name,
+                settings.acp_thinking_level.as_deref(),
+                auth,
+            )?),
             _ => return Err("model.provider: expected openai or google_acp".into()),
         };
         let mut driver = Self::with_backend(backend);
@@ -314,6 +319,7 @@ pub fn google_acp_login_command(
 ) -> Result<tokio::process::Command, String> {
     let agent = google_acp::GoogleAcp::new(
         "auto",
+        None,
         Some(GoogleAuthentication::AccountHome(home.to_owned())),
     )?;
     let mut command = agent.command(workspace);

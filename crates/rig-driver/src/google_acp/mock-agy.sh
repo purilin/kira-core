@@ -26,7 +26,7 @@ expect '"id":2' '"method":"session/new"' '"mcpServers":[]'
 if [ "$model" = inherit ]; then
     printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test-session","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"auto"}]}}'
     expect '"id":3' '"method":"session/set_config_option"' '"value":"gemini-fixture-low"'
-    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"gemini-fixture-low"}]}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"gemini-fixture-low"},{"id":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"}]}]}}'
     prompt_id=4
 else
     printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test-session"}}'

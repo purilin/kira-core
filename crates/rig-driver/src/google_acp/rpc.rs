@@ -70,45 +70,83 @@ impl Client {
         session
     }
 
+    pub(super) async fn model_session(
+        &mut self,
+        cwd: &str,
+        has_api_key: bool,
+        wants_image: bool,
+        model: &str,
+    ) -> Result<(String, Value), String> {
+        let mut session = self.session(cwd, has_api_key, wants_image).await?;
+        let id = session["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Google ACP session ID missing")?
+            .to_owned();
+        if !matches!(model, "" | "auto" | "flash" | "pro") {
+            let option = model_option(&session).ok_or(
+                "Google ACP did not expose a session model option. Choose auto or update agy.",
+            )?;
+            if option["currentValue"].as_str() != Some(model) {
+                session = self.set_option(&id, option, model).await?;
+            }
+        }
+        Ok((id, session))
+    }
+
+    async fn set_option(&mut self, id: &str, option: &Value, value: &str) -> Result<Value, String> {
+        let config_id = option["id"]
+            .as_str()
+            .ok_or("Google ACP option ID missing")?;
+        let updated = self
+            .request(
+                "session/set_config_option",
+                json!({"sessionId":id,"configId":config_id,"value":value}),
+                Some(id),
+                &mut ModelStep::default(),
+            )
+            .await?;
+        let confirmed = updated["configOptions"].as_array().is_some_and(|options| {
+            options
+                .iter()
+                .any(|item| item["id"] == config_id && item["currentValue"] == value)
+        });
+        if !confirmed {
+            return Err(format!(
+                "Google ACP did not confirm the selected value for {config_id}"
+            ));
+        }
+        Ok(updated)
+    }
+
     pub(super) async fn prompt(
         &mut self,
         cwd: &str,
         prompt: Vec<Value>,
         has_api_key: bool,
         model: &str,
+        thinking_level: Option<&str>,
     ) -> Result<ModelStep, String> {
-        let session = self
-            .session(
+        let (id, session) = self
+            .model_session(
                 cwd,
                 has_api_key,
                 prompt.iter().any(|part| part["type"] == "image"),
+                model,
             )
             .await?;
-        let id = session["sessionId"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or("Google ACP session ID missing")?;
-        if !matches!(model, "" | "auto" | "flash" | "pro") {
-            let option = model_option(&session).ok_or(
-                "Google ACP did not expose a session model option. Choose auto or update agy.",
-            )?;
-            if option["currentValue"].as_str() != Some(model) {
-                let config_id = option["id"]
-                    .as_str()
-                    .ok_or("Google ACP model option is invalid")?;
-                let updated = self
-                    .request(
-                        "session/set_config_option",
-                        json!({"sessionId":id,"configId":config_id,"value":model}),
-                        Some(id),
-                        &mut ModelStep::default(),
-                    )
-                    .await?;
-                if model_option(&updated).and_then(|option| option["currentValue"].as_str())
-                    != Some(model)
-                {
-                    return Err("Google ACP did not confirm the selected model".into());
+        if let Some(level) = thinking_level {
+            match thinking_option(&session) {
+                Some(option) if option["currentValue"] == level => {}
+                Some(option) if select_entries(option).any(|item| item["value"] == level) => {
+                    self.set_option(&id, option, level).await?;
                 }
+                _ => tracing::warn!(
+                    event = "model.acp_thinking_level_unavailable",
+                    model,
+                    requested = level,
+                    "using the current ACP thinking level"
+                ),
             }
         }
         let mut step = ModelStep::default();
@@ -116,7 +154,7 @@ impl Client {
             .request(
                 "session/prompt",
                 json!({"sessionId":id,"prompt":prompt}),
-                Some(id),
+                Some(&id),
                 &mut step,
             )
             .await?;
@@ -234,4 +272,33 @@ pub(super) fn model_option(session: &Value) -> Option<&Value> {
     session["configOptions"].as_array()?.iter().find(|option| {
         option["type"] == "select" && (option["category"] == "model" || option["id"] == "model")
     })
+}
+
+pub(super) fn thinking_option(session: &Value) -> Option<&Value> {
+    let options = session["configOptions"].as_array()?;
+    let mut selects = options.iter().filter(|option| option["type"] == "select");
+    selects
+        .clone()
+        .find(|option| option["category"] == "thought_level")
+        .or_else(|| {
+            selects.find(|option| {
+                matches!(
+                    option["id"].as_str(),
+                    Some("thought_level" | "thinking_level" | "reasoning_effort" | "effort")
+                )
+            })
+        })
+}
+
+pub(super) fn select_entries(option: &Value) -> impl Iterator<Item = &Value> {
+    option["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| {
+            entry["options"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(entry))
+        })
 }

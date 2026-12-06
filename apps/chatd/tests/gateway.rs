@@ -613,7 +613,7 @@ fn google_acp_selects_a_model_and_dispatches_a_chat_reply() {
     std::fs::write(
         &path,
         "[server]\nlisten='127.0.0.1:0'\n[storage]\npath='state.db'\n[workspace]\ndirectory='workspace'\n\
-         [logging]\ndirectory='logs'\n[model]\nprovider='google_acp'\nname='gemini-fixture'\n",
+         [logging]\ndirectory='logs'\n[model]\nprovider='google_acp'\nname='gemini-fixture'\nacp_thinking_level='vendor-high'\n",
     ).unwrap();
     std::fs::write(&agy, r#"#!/bin/sh
 set -eu
@@ -630,10 +630,12 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 expect '"method":"session/new"'
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"chat","configOptions":[{"type":"select","category":"model","id":"model","currentValue":"default"}]}}'
 expect '"method":"session/set_config_option"' '"value":"gemini-fixture"'
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"type":"select","category":"model","id":"model","currentValue":"gemini-fixture"}]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"type":"select","category":"model","id":"model","currentValue":"gemini-fixture"},{"type":"select","category":"thought_level","id":"vendor:depth","currentValue":"low","options":[{"group":"tiers","name":"Tiers","options":[{"value":"vendor-high","name":"High"}]}]}]}}'
+expect '"method":"session/set_config_option"' '"sessionId":"chat"' '"configId":"vendor:depth"' '"value":"vendor-high"'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"type":"select","id":"vendor:depth","currentValue":"vendor-high"}]}}'
 expect '"method":"session/prompt"' 'available_kira_tools' 'message_send'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"text\":\"\",\"calls\":[{\"name\":\"message_send\",\"arguments\":{\"text\":\"ACP reply\"}}]}"}}}}'
-printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
 "#).unwrap();
     std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
     let command = || {

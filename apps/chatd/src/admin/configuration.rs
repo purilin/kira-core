@@ -107,6 +107,11 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.model.name),
     },
     Field {
+        path: "model.acp_thinking_level",
+        kind: ValueType::Text,
+        get: |c| json!(c.model.acp_thinking_level),
+    },
+    Field {
         path: "model.max_output_tokens",
         kind: ValueType::Integer,
         get: |c| json!(c.model.max_output_tokens),

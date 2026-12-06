@@ -71,6 +71,28 @@ pub(super) async fn models(State(state): State<AdminState>) -> ApiResponse {
 }
 
 #[derive(Deserialize)]
+pub(super) struct AcpModel {
+    model: String,
+}
+
+pub(super) async fn thinking_levels(
+    State(state): State<AdminState>,
+    Query(q): Query<AcpModel>,
+) -> ApiResponse {
+    if q.model.is_empty() || !chat_core::config::valid_google_model_id(&q.model) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_acp_model"));
+    }
+    let _permit = state
+        .model_probe
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "agy_busy"))?;
+    rig_driver::google_acp_thinking_levels(&q.model, state.models.auth())
+        .await
+        .map(Json)
+        .map_err(|code| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code))
+}
+
+#[derive(Deserialize)]
 pub(super) struct LogFilter {
     cursor: Option<String>,
     client_id: Option<String>,

@@ -5,8 +5,10 @@ const labels = {
   agy_setup_required: "请先保存 Gemini API Key，或检查服务账号的 Antigravity 登录。",
   agy_models_failed: "agy 无法列出模型。请检查服务账号登录和 CLI 版本。",
   agy_models_empty: "agy 没有返回可识别的模型。",
-  agy_timeout: "读取模型列表超时。",
-  agy_busy: "正在读取模型列表，请稍后再试。",
+  agy_timeout: "查询 Antigravity 超时。",
+  agy_unavailable: "chatd 无法启动 agy。请检查安装路径。",
+  agy_level_probe_failed: "无法读取这个模型的档位，请检查模型 ID 和 agy 登录状态。",
+  agy_busy: "正在查询 Antigravity，请稍后再试。",
 };
 let modelCatalog, scopeRequest, activityQuery, overviewVersion, logsVersion, logTimer, logQuery;
 
@@ -187,6 +189,52 @@ function bindGooglePicker(control, input, disabled) {
   receiveOnly.disabled = disabled;
   fill();
   control.append(list, refresh, receiveOnly, status);
+}
+
+function bindThinkingLevels(control, input) {
+  const path = "model.acp_thinking_level";
+  const status = el("small", "operation-status");
+  status.setAttribute("role", "status");
+  let version = 0;
+  function fill(items, queried) {
+    const value = draftValue(path);
+    input.replaceChildren();
+    appendOption(input, "null", "沿用模型默认值");
+    for (const item of items) appendOption(input, JSON.stringify(item.id), item.label);
+    if (value && !items.some(item => item.id === value)) {
+      appendOption(input, JSON.stringify(value), value + (queried ? "（当前模型未提供）" : ""));
+    }
+    input.value = JSON.stringify(value);
+  }
+  const refresh = button("查询可用档位", "secondary small", async () => {
+    const query = ++version, token = state.token;
+    const model = draftValue("model.name");
+    refresh.disabled = true;
+    status.textContent = "正在查询 " + model + "…";
+    const current = () => query === version && input.isConnected && token === state.token;
+    try {
+      const { data } = await request("/models/google-acp/thinking-levels?model=" + encodeURIComponent(model));
+      if (!current()) return;
+      fill(data.items, true);
+      const currentLabel = data.items.find(item => item.id === data.current)?.label || data.current;
+      status.textContent = data.items.length ? (currentLabel ? "模型默认档位 · " + currentLabel : "")
+        : "这个模型或 agy 版本未提供可调档位。";
+    } catch (error) {
+      if (current()) status.textContent = labels[error.code] || error.message;
+    } finally {
+      if (current()) refresh.disabled = false;
+    }
+  });
+  function reset() {
+    version++;
+    fill([], false);
+    const model = draftValue("model.name");
+    refresh.disabled = !model || state.invalid.has("model.name");
+    status.textContent = refresh.disabled ? "请先选择有效的 Antigravity 模型。" : "";
+  }
+  input.addEventListener("modelchange", reset);
+  reset();
+  control.append(refresh, status);
 }
 
 function selectControl(title, options, value, change) {
@@ -428,6 +476,7 @@ async function showOverview() {
 }
 
 const logNames = {
+  "model.acp_thinking_level_unavailable": "所选思考强度不可用，已沿用模型当前档位",
   "adapter.connected": "适配器已连接", "action.dispatched": "已向平台派发动作", "turn.finished": "回合结束",
   "turn.failed": "回合处理失败", "model.configuration_failed": "模型配置无法使用", "config.effective": "配置已生效",
   "config.rejected": "配置加载失败", "config.reloaded": "配置已重载", "admin.config.patch": "管理台保存了配置",

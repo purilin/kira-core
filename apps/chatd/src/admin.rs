@@ -105,6 +105,10 @@ pub(crate) fn router(
         .route("/admin/v1/logs", get(observability::logs))
         .route("/admin/v1/models/google-acp", get(observability::models))
         .route(
+            "/admin/v1/models/google-acp/thinking-levels",
+            get(observability::thinking_levels),
+        )
+        .route(
             "/admin/v1/models/google-acp/credentials",
             get(model_auth::status).put(model_auth::update),
         )

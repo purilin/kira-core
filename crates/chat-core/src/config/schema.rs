@@ -68,6 +68,7 @@ pub struct Model {
     pub provider: String,
     pub name: String,
     pub base_url: Option<String>,
+    pub acp_thinking_level: Option<String>,
     pub input_modalities: Vec<String>,
     pub image_read_mode: ImageReadMode,
     pub max_output_tokens: u64,
@@ -97,6 +98,7 @@ impl Default for Model {
             provider: "openai".into(),
             name: String::new(),
             base_url: None,
+            acp_thinking_level: None,
             input_modalities: vec!["text".into()],
             image_read_mode: ImageReadMode::default(),
             max_output_tokens: 1024,
@@ -291,6 +293,16 @@ impl Config {
             }
             _ => return Err("model.provider: expected openai or google_acp".into()),
         }
+        if config
+            .model
+            .acp_thinking_level
+            .as_deref()
+            .is_some_and(|level| !valid_acp_thinking_level(level))
+        {
+            return Err(
+                "model.acp_thinking_level: expected an ACP option value of 1 to 128 bytes".into(),
+            );
+        }
         if !(1..=65536).contains(&config.model.max_output_tokens) {
             return Err("model.max_output_tokens: expected 1..=65536".into());
         }
@@ -370,6 +382,23 @@ impl Config {
     }
 }
 
+pub fn valid_acp_thinking_level(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.trim() == value
+        && !value.contains(char::is_control)
+}
+
+/// Allows CLI model slugs while keeping configuration safe to pass as one argument.
+pub fn valid_google_model_id(name: &str) -> bool {
+    name.is_empty()
+        || (name.len() <= 128
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name.bytes().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/')
+            }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::Config;
@@ -387,14 +416,4 @@ mod tests {
             assert!(error.starts_with("model.input_modalities:"), "{error}");
         }
     }
-}
-
-/// Allows CLI model slugs while keeping configuration safe to pass as one argument.
-pub fn valid_google_model_id(name: &str) -> bool {
-    name.is_empty()
-        || (name.len() <= 128
-            && name.as_bytes()[0].is_ascii_alphanumeric()
-            && name.bytes().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/')
-            }))
 }

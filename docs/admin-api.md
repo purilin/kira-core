@@ -80,5 +80,6 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 - GET /admin/v1/logs 接受 level、module、query、since、until、client_id、account、conversation 和 cursor。时间使用 RFC 3339，next_cursor 供翻页。只返回结构化的事件名、级别、时间、模块和可关联的记录。会话过滤仅匹配带关联记录的日志。
 - GET /admin/v1/models/google-acp 使用 chatd 的服务账号读取 Antigravity 可用模型。接口不会发送聊天提示。
 
+- GET /admin/v1/models/google-acp/thinking-levels?model=模型标识 查询指定模型会话的思考强度。返回默认档位 ID `current` 和可选档位 `items`（每项含 `id`、`label`），未提供此选项时返回 null 和空数组。查询不发送提示。
 - GET /admin/v1/models/google-acp/credentials 返回认证来源。PUT 接受 `{"api_key":"..."}`，需要管理写权限，保存后即用于后续模型请求。接口只返回来源状态。
 - POST /admin/v1/models/google-acp/login 启动一次 Google 账号授权，返回短期 `id` 和 `url`。POST /admin/v1/models/google-acp/login/complete 接收 `id` 与一次性授权 `code`。两者都需要管理写权限。

@@ -13,6 +13,12 @@ input_modalities = ["text", "image"]
 
 `auto` 沿用 Antigravity 的默认模型。具体模型 ID 通过 ACP 会话的模型选项生效。如果 CLI 未暴露这个选项，可用 `auto` 或更新 agy。旧版 `flash` 和 `pro` 配置仍可使用。查询优先使用 ACP 会话的模型选项，兼容模式运行 `agy models`。只使用文字时设为 `["text"]`。图片仍可使用原有的按需或随消息读取方式，ACP 服务需要在握手时声明图片能力。原有的 `base_url`、采样参数和 `max_output_tokens` 会保存在配置里，切回 OpenAI 兼容后端时继续使用。切回时填入对应的模型 ID。
 
+## 思考强度
+
+在「配置 → 模型与人格」选好模型，点「思考强度 → 查询可用档位」。网页会显示当前账号下这个模型的默认档位和可选项。选择后保存，从下一轮生效。选「沿用模型默认值」可取消覆盖。查询只打开 ACP 会话，不发送聊天请求。
+
+也可在 `[model]` 中填写 `acp_thinking_level = "high"`，值使用该模型实际提供的档位 ID。Core 先选择模型，再按会话返回的选项设置强度。如果升级 agy 或切换模型后原档位不可用，Core 会沿用当前档位继续回复，并记录 `model.acp_thinking_level_unavailable`。设置通过 ACP 会话生效。[Google 关于模型和思考强度的说明](https://antigravity.google/docs/ide/extensions/acp/#models-and-thinking-level)
+
 ## 认证
 
 在模型设置点「使用 Google 账号登录」，打开网页给出的 Google 授权链接。登录后，把 Google 页面显示的一次性授权码粘贴到管理台，再点「完成账号登录」。授权链接五分钟内有效。成功后可直接刷新模型列表。登录状态由 agy 保存在数据库旁的 `<数据库文件名>.agy` 私有目录里，重启后继续使用。网页最近一次成功保存的认证方式优先。

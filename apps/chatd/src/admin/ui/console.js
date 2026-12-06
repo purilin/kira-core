@@ -38,7 +38,7 @@ const views = {
 
 const groups = [
   { id: "model", title: "模型与人格", icon: "chip", sections: [
-    ["模型", ["model.provider", "model.name", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
+    ["模型", ["model.provider", "model.name", "model.acp_thinking_level", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
     ["核心人格", ["persona.system_prompt"]],
     ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
   ] },
@@ -60,6 +60,7 @@ const groups = [
 const descriptions = {
   "model.provider": ["模型供应商", "使用兼容 OpenAI 的端点或本机的 Google Antigravity CLI。"],
   "model.name": ["模型名称", "填供应商提供的模型 ID。留空时只接收事件。"],
+  "model.acp_thinking_level": ["思考强度", "按当前模型查询可用档位，保存后从下一轮生效。"],
   "model.input_modalities": ["输入类型", "启用图片前，确认端点支持图文与工具调用。"],
   "model.image_read_mode": ["读图方式", "可以按需打开，也可以随当前回合发送图片。"],
   "model.max_output_tokens": ["最大输出 token", "单次模型请求的输出上限。", 1, 65536],
@@ -361,6 +362,7 @@ function usesGoogleAcp() {
 }
 
 function settingApplies(path) {
+  if (path === "model.acp_thinking_level") return usesGoogleAcp();
   return !openAiOnly.has(path) || !usesGoogleAcp();
 }
 
@@ -406,7 +408,8 @@ function renderField(path) {
   const schema = state.schema.get(path);
   const [title, detail, min, max] = getDescription(path);
   const googleName = path === "model.name" && usesGoogleAcp();
-  const choices = options[path];
+  const thinkingLevel = path === "model.acp_thinking_level";
+  const choices = thinkingLevel ? [[null, "沿用模型默认值"]] : options[path];
   const keywords = path === "attention.wake_keywords";
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
   const field = el("div", "field" + (schema.multiline || keywords ? " wide" : ""));
@@ -481,6 +484,7 @@ function renderField(path) {
     control.append(input);
   }
   if (googleName) bindGooglePicker(control, input, readOnly);
+  if (thinkingLevel) bindThinkingLevels(control, input);
   if (path === "model.provider" && usesGoogleAcp()) control.append(googleCredentials());
   input.id = path;
   input.disabled = readOnly;
@@ -530,6 +534,7 @@ function renderField(path) {
       return;
     }
     updateDraft(path, value, invalid);
+    if (googleName) $("model.acp_thinking_level")?.dispatchEvent(new Event("modelchange"));
     // Keep a temporarily invalid field visible and block saving until it is corrected.
     if (invalid && !state.draft.has(path)) state.draft.set(path, value);
     updateSaveBar();
