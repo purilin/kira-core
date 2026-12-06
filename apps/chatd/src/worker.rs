@@ -67,6 +67,10 @@ async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Resu
     let now = time::OffsetDateTime::now_utc();
     let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
     inbox
+        .prune_self_activity(now_ms)
+        .await
+        .map_err(|e| e.to_string())?;
+    inbox
         .run_local_maintenance(now_ms)
         .await
         .map_err(|e| e.to_string())?;

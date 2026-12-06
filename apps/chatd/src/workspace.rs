@@ -72,6 +72,7 @@ impl Workspace {
 
     pub(crate) fn save_attachment_spec() -> ToolSpec {
         ToolSpec {
+            activity_kind: None,
             id: Self::SAVE_ATTACHMENT.into(), category: "files".into(), effect: EffectKind::Write,
             min_role: None,
             description: "Save the original incoming image or attachment to a file in the shared workspace.".into(),
@@ -86,6 +87,7 @@ impl Workspace {
 
     pub(crate) fn upload_spec() -> ToolSpec {
         ToolSpec {
+            activity_kind: None,
             id: Self::UPLOAD.into(), category: "files".into(), effect: EffectKind::Write,
             min_role: None,
             description: "Upload a file from the shared workspace to the current conversation.".into(),
@@ -116,6 +118,7 @@ impl Workspace {
         let path = json!({"type":"string","maxLength":1024});
         let encoding = json!({"type":"string","enum":["utf8","base64"]});
         let spec = |id: &str, description: &str, effect, properties, required| ToolSpec {
+            activity_kind: None,
             id: id.into(),
             category: "files".into(),
             description: description.into(),

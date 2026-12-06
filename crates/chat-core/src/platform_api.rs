@@ -242,6 +242,7 @@ mod tests {
                     ..origin.clone()
                 },
                 spec: ToolSpec {
+                    activity_kind: None,
                     id: "poll.get".into(),
                     category: "poll".into(),
                     description: "Read poll result".into(),

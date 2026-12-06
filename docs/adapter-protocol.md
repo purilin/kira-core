@@ -59,6 +59,8 @@ Core 只在来源适配器及其已声明账号的对话中提供该说明。私
 
 账号的工具描述通过可选的 `capabilities` 提供。重连可更换清单。模型从同一清单按分类查阅文档，取回操作引用后提交 JSON 参数。详见[平台 API 发现与调用](design/adapter-api-discovery.md)。
 
+写工具可在 `capabilities` 中声明可选的 `activity_kind`。取值为 `published`（发布）、`commented`（评论）或 `reacted`（回应）。Core 收到成功回执后，按操作目标记录客观足迹。普通 `message.send` 由 Core 根据成功回执自动记录。
+
 ```json
 {"type":"hello","version":1,"accounts":["bot-b"],"capabilities":[{"id":"poll.get","category":"poll","description":"按编号读取投票结果","usage":"id 为本群投票编号","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"output_schema":{"type":"object","properties":{"winner":{"type":"string"}},"required":["winner"]},"effect":"read"}]}
 ```

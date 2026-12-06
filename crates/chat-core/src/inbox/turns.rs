@@ -208,6 +208,7 @@ impl Inbox {
                         "client_id": tool.target.client_id, "account": tool.target.account,
                         "conversation": tool.target.conversation, "tool": tool.spec.id,
                         "arguments": arguments, "effect": tool.spec.effect,
+                        "activity_kind": tool.is_adapter().then_some(tool.spec.activity_kind).flatten(),
                         "operation_ref": (decision.request.name == crate::platform_api::CALL)
                             .then(|| decision.request.arguments.as_ref().and_then(|args| args["operation"].as_str())).flatten(),
                         "origin": Scope {
@@ -322,6 +323,16 @@ impl Inbox {
                 .bind(seq)
                 .execute(&mut *txn)
                 .await?;
+        }
+        if !continue_turn
+            && !stale
+            && !memory_invalid
+            && !provider_failed
+            && !step.incomplete
+            && pending.event.conversation_options.conversation_kind
+                == Some(crate::event::ConversationKind::Group)
+        {
+            Self::record_viewed_activity(&mut txn, pending, now_ms).await?;
         }
         txn.commit().await?;
         if stale {

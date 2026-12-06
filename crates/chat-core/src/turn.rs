@@ -701,8 +701,59 @@ where
             .flat_map(|step| &step.calls)
             .any(|call| matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL));
     let has_local = catalog.tools.iter().any(|tool| !tool.is_adapter());
-    if exchanges.is_empty() && config.turn.max_visible_tools >= 5 {
-        let text = pending.event.content.to_string().to_lowercase();
+    if exchanges.is_empty() && config.turn.max_visible_tools >= 2 {
+        let text = unread
+            .iter()
+            .map(|event| event.content.to_string().to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let asks_activity = [
+            "你今天干嘛",
+            "你今天在干嘛",
+            "你今天都干",
+            "你今天都做",
+            "你今天有做",
+            "你今天做",
+            "你今天忙",
+            "你昨天干嘛",
+            "你昨天都干",
+            "你昨天都做",
+            "你昨天做",
+            "你昨天忙",
+            "你昨晚做",
+            "你昨晚都干",
+            "你刚刚在干嘛",
+            "你刚才在干嘛",
+            "你最近在忙",
+            "你后来回",
+            "你后来有回",
+            "你回他了吗",
+            "你回她了吗",
+            "你有没有回",
+            "你都看了哪些群",
+            "你看了哪些群",
+            "你发了什么",
+            "你的活动足迹",
+            "what did you do",
+            "what have you been up to",
+        ]
+        .iter()
+        .any(|cue| text.contains(cue));
+        let mut activity_offered = false;
+        if asks_activity
+            && let Some(tool) = catalog
+                .tools
+                .iter()
+                .find(|tool| tool.model_name == crate::inbox::GLOBAL_MEMORY_TOOL)
+        {
+            if !selection
+                .iter()
+                .any(|selected| selected.model_name == tool.model_name)
+            {
+                selection.insert(0, tool.clone());
+            }
+            activity_offered = true;
+        }
         let desired = [
             (
                 crate::inbox::GLOBAL_MEMORY_TOOL,
@@ -755,7 +806,9 @@ where
             ),
         ];
         for (name, cues) in desired {
-            if cues.iter().any(|cue| text.contains(cue))
+            if config.turn.max_visible_tools >= 5
+                && !(activity_offered && name == "history_search")
+                && cues.iter().any(|cue| text.contains(cue))
                 && !selection.iter().any(|selected| selected.model_name == name)
                 && let Some(tool) = catalog.tools.iter().find(|tool| tool.model_name == name)
             {

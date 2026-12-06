@@ -884,14 +884,15 @@ impl CatalogProvider for ToolRuntime {
 
 fn global_memory_spec() -> ToolSpec {
     ToolSpec {
+        activity_kind: None,
         id: GLOBAL_MEMORY_TOOL.into(), category: "memory".into(),
-        description: "Search saved conversations, memories and confirmed replies across accounts and platforms.".into(),
-        usage: "Separate search terms with spaces. More distinct matched terms rank higher, then newer records. Set since (inclusive) and until (exclusive) as RFC 3339 times with an offset for dates such as last night. Pass next_before_id back as before_id with the same filters. For a recent exchange elsewhere use kind=history, other_conversations=true and a short recent_minutes window. In private chat, linked_identity_only limits results to the current speaker's explicitly linked accounts.".into(),
+        description: "Search Kira’s own activity, saved conversations, or memories across accounts and platforms.".into(),
+        usage: "For what Kira herself viewed, sent or did, set kind=self_activity and leave actor and query empty unless searching for a named conversation. For today or yesterday, pass local date bounds with an offset. Separate search terms with spaces. More distinct matched terms rank higher, then newer records. Set since (inclusive) and until (exclusive) as RFC 3339 times with an offset for dates such as last night. Pass next_before_id back as before_id with the same filters. For a recent exchange elsewhere use kind=history, other_conversations=true and a short recent_minutes window. In private chat, linked_identity_only limits results to the current speaker's explicitly linked accounts.".into(),
         effect: EffectKind::Read, min_role: None,
         input_schema: json!({"type":"object","properties":{
             "query":{"type":"string","maxLength":256},"platform":{"type":"string","maxLength":256},
             "account":{"type":"string","maxLength":256},"conversation":{"type":"string","maxLength":256},
-            "actor":{"type":"string","maxLength":256},"kind":{"type":"string","enum":["history","memory"]},"limit":{"type":"integer","minimum":1,"maximum":8},
+            "actor":{"type":"string","maxLength":256},"kind":{"type":"string","enum":["history","memory","self_activity"]},"limit":{"type":"integer","minimum":1,"maximum":8},
             "other_conversations":{"type":"boolean"},"recent_minutes":{"type":"integer","minimum":1,"maximum":120},
             "linked_identity_only":{"type":"boolean"},
             "since":{"type":"string","maxLength":48,"description":"Inclusive RFC 3339 time with a UTC offset."},
@@ -904,6 +905,7 @@ fn global_memory_spec() -> ToolSpec {
 
 fn history_spec() -> ToolSpec {
     ToolSpec {
+        activity_kind: None,
         id: "history_search".into(),
         category: "history".into(),
         description: "Search messages and attachment IDs in the current conversation.".into(),
@@ -937,6 +939,7 @@ fn tool_name(namespace: &str, scope: &Scope, id: &str) -> String {
 
 fn search_spec() -> ToolSpec {
     ToolSpec {
+        activity_kind: None,
         id: "web_search".into(),
         category: "search".into(),
         description: "Search public web pages for current or source-dependent facts.".into(),

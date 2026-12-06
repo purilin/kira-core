@@ -406,7 +406,7 @@ async fn discovers_platform_plugin_history_and_memory_tools_and_calls_them() {
                 }
                 assert_eq!(
                     discovered[0]["input_schema"]["properties"]["kind"]["enum"],
-                    json!(["history", "memory"])
+                    json!(["history", "memory", "self_activity"])
                 );
                 assert_eq!(
                     discovered[1]["input_schema"]["properties"]["attachments_only"]["type"],

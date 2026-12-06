@@ -14,6 +14,7 @@ impl Plugin for Text {
 
     fn tools(&self) -> Vec<ToolSpec> {
         vec![ToolSpec {
+            activity_kind: None,
             id: "text.length".into(),
             category: "text".into(),
             description: "Count the Unicode code points in text.".into(),

@@ -15,6 +15,14 @@ pub enum EffectKind {
     Write,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    Published,
+    Commented,
+    Reacted,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub id: String,
@@ -23,6 +31,8 @@ pub struct ToolSpec {
     pub input_schema: Value,
     pub output_schema: Value,
     pub effect: EffectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_kind: Option<ActivityKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_role: Option<crate::permissions::Role>,
     #[serde(default)]
@@ -42,6 +52,7 @@ impl ToolSpec {
             && !self.description.is_empty()
             && self.description.len() <= 512
             && self.usage.len() <= 1024
+            && (self.activity_kind.is_none() || self.effect == EffectKind::Write)
             && self.input_schema["type"] == "object"
             && valid_schema(&self.input_schema, 0)
             && valid_schema(&self.output_schema, 0)
@@ -119,6 +130,9 @@ impl Catalog {
         let wants_memory = [
             "memory",
             "memories",
+            "self_activity",
+            "活动足迹",
+            "本人活动",
             "other chat",
             "another chat",
             "other account",

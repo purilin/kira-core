@@ -16,6 +16,7 @@ fn tool_discovery_leaves_room_for_the_send_tool_and_the_requested_tool() {
             conversation: "room".into(),
         },
         spec: ToolSpec {
+            activity_kind: None,
             id: "lookup".into(),
             category: "info".into(),
             description: "Lookup".into(),
@@ -788,6 +789,7 @@ async fn a_history_question_exposes_search_without_a_discovery_round() {
                         ..origin.clone()
                     },
                     spec: ToolSpec {
+                        activity_kind: None,
                         id: "history_search".into(),
                         category: "history".into(),
                         description: "search".into(),

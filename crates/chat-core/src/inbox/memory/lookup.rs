@@ -1,6 +1,8 @@
 //! Explicit global search, offered by the host only while the operator enables it.
 
 use super::Inbox;
+
+mod self_activity;
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +34,7 @@ pub struct GlobalMemoryQuery {
 pub enum MemoryLookupKind {
     History,
     Memory,
+    SelfActivity,
 }
 
 type LookupRow = (
@@ -71,7 +74,7 @@ impl Position {
         ] = std::array::from_fn(|_| values.next())
             && values.next().is_none()
             && (0..=32).contains(&matches)
-            && (1..=4).contains(&record_type)
+            && (1..=5).contains(&record_type)
             && record_id > 0
             && Timestamp::from_millisecond(time).is_ok()
             && Timestamp::from_millisecond(as_of).is_ok()
@@ -137,7 +140,17 @@ impl GlobalMemoryQuery {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        self.bounds()?;
+        let bounds = self.bounds()?;
+        let activity = matches!(self.kind, Some(MemoryLookupKind::SelfActivity));
+        if bounds
+            .before
+            .is_some_and(|position| (position.record_type == 5) != activity)
+        {
+            return Err("before_id");
+        }
+        if activity && self.actor.is_some() {
+            return Err("actor");
+        }
         if self.terms().len() > 32 {
             return Err("query");
         }
@@ -161,13 +174,13 @@ impl Inbox {
         filters: &GlobalMemoryQuery,
         timezone: &str,
     ) -> Result<Value, sqlx::Error> {
+        filters
+            .validate()
+            .map_err(|field| sqlx::Error::Protocol(format!("invalid memory search {field}")))?;
         let bounds = filters
             .bounds()
             .map_err(|field| sqlx::Error::Protocol(format!("invalid memory search {field}")))?;
         let terms = filters.terms();
-        if terms.len() > 32 {
-            return Err(sqlx::Error::Protocol("invalid memory search query".into()));
-        }
         let as_of = bounds.before.map_or_else(
             || Timestamp::now().as_millisecond(),
             |position| position.as_of,
@@ -184,6 +197,12 @@ impl Inbox {
         .bind(action_id)
         .fetch_one(&mut *tx)
         .await?;
+        if matches!(filters.kind, Some(MemoryLookupKind::SelfActivity)) {
+            let result =
+                Self::search_self_activity(&mut tx, turn, filters, bounds, timezone).await?;
+            tx.commit().await?;
+            return Ok(result);
+        }
         let history = !matches!(filters.kind, Some(MemoryLookupKind::Memory));
         let memory = !matches!(filters.kind, Some(MemoryLookupKind::History));
         let rows: Vec<LookupRow> = sqlx::query_as(
@@ -332,7 +351,9 @@ impl Inbox {
     pub async fn action_uses_global_memory(&self, action_id: i64) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM actions a JOIN turn_global_memory_sources d
-            ON d.turn_id=a.event_seq WHERE a.action_id=?)",
+            ON d.turn_id=a.event_seq WHERE a.action_id=?1
+            UNION ALL SELECT 1 FROM actions a JOIN turn_self_activity_sources d
+            ON d.turn_id=a.event_seq WHERE a.action_id=?1)",
         )
         .bind(action_id)
         .fetch_one(&self.0)

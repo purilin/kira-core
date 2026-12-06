@@ -275,6 +275,7 @@ async fn restores_a_continuation_and_never_dispatches_the_read_twice() {
                 conversation: "target".into(),
             },
             spec: ToolSpec {
+                activity_kind: None,
                 id: "poll.get".into(),
                 category: "poll".into(),
                 description: "Poll results".into(),
