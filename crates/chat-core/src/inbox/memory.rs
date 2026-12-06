@@ -96,6 +96,7 @@ pub struct SemanticMemoryClaim {
     job_id: i64,
     through_seq: i64,
     cursor: i64,
+    previous_cursor: i64,
     direct: bool,
     actor: String,
     token: String,
@@ -103,11 +104,18 @@ pub struct SemanticMemoryClaim {
     pub evidence: Vec<SemanticEvidence>,
     pub follow_ups: Vec<(i64, String)>,
     labels: Vec<(String, String, String)>,
+    group_people: Vec<group::RelationshipPerson>,
 }
 
 impl SemanticMemoryClaim {
     pub fn model_input(&self) -> serde_json::Value {
         let mut input = serde_json::json!({"evidence": self.evidence, "open_follow_ups": self.follow_ups, "label_candidates": self.labels.iter().map(|(id,name,description)| serde_json::json!({"id":id,"name":name,"description":description})).collect::<Vec<_>>()});
+        if !self.group_people.is_empty() {
+            input["group_people"] = serde_json::json!(self.group_people);
+        }
+        if !self.direct {
+            input["new_evidence_after"] = serde_json::json!(self.previous_cursor);
+        }
         if let Some(interaction) = &self.interaction {
             input["private_interaction"] = serde_json::json!(interaction);
         }
@@ -459,6 +467,8 @@ impl Inbox {
              FROM memory_jobs j JOIN events e ON e.seq=j.processed_seq
              WHERE j.processed_seq>j.semantic_seq AND j.attempts<3
                AND j.next_attempt_ms<=?1 AND j.lease_until_ms<=?1 AND j.through_seq=j.processed_seq
+               AND NOT EXISTS (SELECT 1 FROM blocked_conversations b
+                   WHERE (b.client_id,b.account,b.conversation)=(j.client_id,j.account,j.conversation))
                AND NOT EXISTS (
                    SELECT 1 FROM actions a WHERE a.status IN ('pending','in_flight')
                      AND a.event_seq>j.semantic_seq AND a.event_seq<=j.processed_seq
@@ -485,13 +495,15 @@ impl Inbox {
              FROM events e JOIN memory_jobs j ON j.job_id=?1
              WHERE e.client_id=j.client_id AND e.account=j.account AND e.payload ->> '$.conversation'=j.conversation
                AND e.seq>?2 AND e.seq<=?3
-               AND EXISTS (SELECT 1 FROM turn_events t WHERE t.event_seq=e.seq)
+               AND (EXISTS (SELECT 1 FROM turn_events t WHERE t.event_seq=e.seq)
+                    OR (NOT ?4 AND e.payload ->> '$.conversation_kind'='group'
+                        AND e.payload ->> '$.kind' IN ('message','message.edit')))
                AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq)
                AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.client_id=e.client_id
                    AND s.account=e.account AND s.conversation=j.conversation
                    AND s.actor=e.payload ->> '$.actor' AND s.through_seq>=e.seq)
              ORDER BY e.seq LIMIT 32",
-        ).bind(id).bind(cursor).bind(through).fetch_all(&mut *txn).await?;
+         ).bind(id).bind(cursor).bind(through).bind(direct).fetch_all(&mut *txn).await?;
         let processed = if rows.len() == 32 {
             rows.last().map_or(through, |row| row.0)
         } else {
@@ -549,12 +561,23 @@ impl Inbox {
             evidence = prioritised.into_iter().map(|(_, item)| item).collect();
         }
         evidence.truncate(8);
-        evidence.sort_by_key(|(_, item, _)| item.seq);
         let scope = Scope {
             client_id,
             account,
             conversation,
         };
+        if !direct && !evidence.is_empty() && evidence.len() < 8 {
+            let supporting = group::prior_relationship_evidence(
+                &mut txn,
+                &scope,
+                cursor,
+                now_ms,
+                (8 - evidence.len()).min(3),
+            )
+            .await?;
+            evidence.extend(supporting.into_iter().map(|(item, event)| (0, item, event)));
+        }
+        evidence.sort_by_key(|(_, item, _)| item.seq);
         let mut excerpts = Vec::with_capacity(evidence.len());
         for (_, mut item, event) in evidence {
             if !direct {
@@ -563,6 +586,11 @@ impl Inbox {
             excerpts.push(item);
         }
         let evidence = excerpts;
+        let group_people = if direct || evidence.is_empty() {
+            Vec::new()
+        } else {
+            group::relationship_people(&mut txn, &scope, processed).await?
+        };
         if evidence.is_empty() {
             sqlx::query("UPDATE memory_jobs SET semantic_seq=?1 WHERE job_id=?2")
                 .bind(processed)
@@ -634,6 +662,7 @@ impl Inbox {
             job_id: id,
             through_seq: through,
             cursor: processed,
+            previous_cursor: cursor,
             direct,
             actor,
             token,
@@ -641,6 +670,7 @@ impl Inbox {
             interaction,
             follow_ups,
             labels,
+            group_people,
         }))
     }
 
@@ -681,7 +711,9 @@ impl Inbox {
     ) -> Result<(), sqlx::Error> {
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let fresh: Option<bool> = sqlx::query_scalar(
-            "SELECT through_seq=?1 FROM memory_jobs WHERE job_id=?2 AND lease_token=?3",
+            "SELECT j.through_seq=?1 AND NOT EXISTS (SELECT 1 FROM blocked_conversations b
+                WHERE (b.client_id,b.account,b.conversation)=(j.client_id,j.account,j.conversation))
+             FROM memory_jobs j WHERE j.job_id=?2 AND j.lease_token=?3",
         )
         .bind(claim.through_seq)
         .bind(claim.job_id)

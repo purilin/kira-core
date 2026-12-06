@@ -115,6 +115,7 @@ struct EdgeRow {
     actor: String,
     peer: String,
     relation: String,
+    confidence: String,
     client_id: String,
     revision: i64,
     group_room: bool,
@@ -135,6 +136,7 @@ impl sqlx::FromRow<'_, SqliteRow> for EdgeRow {
             actor: row.try_get("actor")?,
             peer: row.try_get("peer")?,
             relation: row.try_get("relation")?,
+            confidence: row.try_get("confidence")?,
             client_id: row.try_get("client_id")?,
             revision: row.try_get("revision")?,
             group_room: row.try_get("group_room")?,
@@ -372,7 +374,7 @@ impl Inbox {
     ) -> Result<Value, sqlx::Error> {
         let rows: Vec<EdgeRow> = sqlx::query_as(
             "SELECT r.id,r.episode_id,r.source_seq,coalesce(c.label,j.client_id) AS platform,j.account,j.conversation,
-                    r.actor,r.peer,r.relation,j.client_id,r.operator_revision AS revision,
+                    r.actor,r.peer,r.relation,r.confidence,j.client_id,r.operator_revision AS revision,
                     coalesce(source.payload ->> '$.conversation_kind'='group',false) AS group_room,
                     source.payload ->> '$.actor_name' AS actor_name,
                     (SELECT message.payload ->> '$.actor_name' FROM group_person_messages m
@@ -432,10 +434,11 @@ impl Inbox {
         change: &AdminRelationshipChange,
     ) -> Result<i64, AdminMemoryError> {
         let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
-        let Some((episode, revision, peer, relation, group_room)): Option<(i64, i64, String, String, bool)> =
+        type EditableEdge = (i64, i64, String, String, bool, i64, String);
+        let Some((episode, revision, original_peer, relation, group_room, job, actor)): Option<EditableEdge> =
             sqlx::query_as(
                 "SELECT r.episode_id,r.operator_revision,r.peer,r.relation,
-                    coalesce(source.payload ->> '$.conversation_kind'='group',false)
+                    coalesce(source.payload ->> '$.conversation_kind'='group',false),r.job_id,r.actor
              FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
              JOIN events source ON source.seq=r.source_seq WHERE r.id=? AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin",
             )
@@ -449,13 +452,14 @@ impl Inbox {
             return Err(AdminMemoryError::Conflict);
         }
         let (peer, relation) = relationship_fields(
-            change.peer.as_deref().unwrap_or(&peer),
+            change.peer.as_deref().unwrap_or(&original_peer),
             change.relation.as_deref().unwrap_or(&relation),
             group_room,
         )?;
         let result = sqlx::query(
             "UPDATE OR IGNORE memory_relationship_edges AS source SET peer=?1,relation=?2,
-                retired_by_admin=?3,operator_revision=operator_revision+1 WHERE source.id=?4
+                retired_by_admin=?3,operator_revision=operator_revision+1,
+                confidence=CASE WHEN ?3 THEN confidence ELSE 'confirmed' END WHERE source.id=?4
              AND (?3 OR NOT EXISTS (SELECT 1 FROM memory_relationship_edges r
                 WHERE r.id<>source.id AND r.job_id=source.job_id AND r.actor=source.actor
                   AND r.peer=?1 AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin))",
@@ -469,6 +473,16 @@ impl Inbox {
         if result.rows_affected() == 0 {
             return Err(AdminMemoryError::Conflict);
         }
+        sqlx::query(
+            "INSERT OR IGNORE INTO memory_relationship_overrides(job_id,actor,peer)
+             VALUES (?1,?2,?3),(?1,?2,?4)",
+        )
+        .bind(job)
+        .bind(actor)
+        .bind(&original_peer)
+        .bind(peer)
+        .execute(&mut *tx)
+        .await?;
         record_edit(&mut tx, "episode", episode).await?;
         tx.commit().await?;
         Ok(revision + 1)

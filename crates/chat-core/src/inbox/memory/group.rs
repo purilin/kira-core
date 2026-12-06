@@ -51,12 +51,90 @@ async fn quoted_speaker(
 #[derive(Debug, Serialize)]
 pub(super) struct GroupEvidence {
     pub(super) actor: String,
-    name: Option<String>,
+    pub(super) name: Option<String>,
     pub(super) mentions: Vec<String>,
-    quoted_actor: Option<String>,
+    pub(super) quoted_actor: Option<String>,
     pub(super) mutual_days: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivered_reply: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct RelationshipPerson {
+    pub actor: String,
+    pub name: String,
+    #[serde(skip)]
+    pub seq: i64,
+}
+
+pub(super) async fn relationship_people(
+    conn: &mut SqliteConnection,
+    scope: &Scope,
+    through: i64,
+) -> Result<Vec<RelationshipPerson>, sqlx::Error> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "WITH recent AS (
+            SELECT e.seq FROM events e
+            WHERE e.client_id=?1 AND e.account=?2 AND json_extract(e.payload,'$.conversation')=?3
+              AND e.seq<=?4 ORDER BY e.seq DESC LIMIT 128
+         ), names AS (
+            SELECT m.actor,substr(trim(e.payload ->> '$.actor_name'),1,96) AS name,m.seq,
+                   row_number() OVER (PARTITION BY m.actor ORDER BY m.seq DESC) AS position
+            FROM recent JOIN group_person_messages m USING(seq) JOIN events e USING(seq)
+            WHERE length(trim(e.payload ->> '$.actor_name'))>=2 AND m.actor<>?2
+         )
+         SELECT actor,name,seq FROM names WHERE position=1 ORDER BY seq DESC LIMIT 24",
+    )
+    .bind(&scope.client_id)
+    .bind(&scope.account)
+    .bind(&scope.conversation)
+    .bind(through)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(actor, name, seq)| RelationshipPerson { actor, name, seq })
+        .collect())
+}
+
+pub(super) async fn prior_relationship_evidence(
+    conn: &mut SqliteConnection,
+    scope: &Scope,
+    cursor: i64,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<(SemanticEvidence, Event)>, sqlx::Error> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT m.seq,e.payload FROM group_person_messages m JOIN events e USING(seq)
+         WHERE m.client_id=?1 AND m.account=?2 AND m.conversation=?3 AND m.seq<=?4
+           AND e.received_ms>=?5 ORDER BY m.seq DESC LIMIT ?6",
+    )
+    .bind(&scope.client_id)
+    .bind(&scope.account)
+    .bind(&scope.conversation)
+    .bind(cursor)
+    .bind(now_ms - 7 * super::DAY_MS)
+    .bind(limit as i64)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(seq, payload)| {
+            let event: Event = serde_json::from_str(&payload).ok()?;
+            let text = super::evidence_text(&event.content)?;
+            let text = &text[..text.floor_char_boundary(text.len().min(super::MAX_TEXT))];
+            (!text.trim().is_empty()).then(|| {
+                (
+                    SemanticEvidence {
+                        seq,
+                        text: text.into(),
+                        group: None,
+                    },
+                    event,
+                )
+            })
+        })
+        .collect())
 }
 
 pub(super) async fn group_evidence(
@@ -87,7 +165,11 @@ pub(super) async fn group_evidence(
     .await?;
     entry.group = Some(GroupEvidence {
         actor: event.actor.clone(),
-        name: event.conversation_options.actor_name.clone(),
+        name: event
+            .conversation_options
+            .actor_name
+            .as_deref()
+            .map(|name| name.chars().take(96).collect()),
         mentions: mentions(event),
         quoted_actor: quoted_speaker(conn, scope, event, entry.seq)
             .await?
@@ -224,25 +306,25 @@ impl Inbox {
             participants.push(json!({"actor":actor,"name":name.as_ref().and_then(|name| bounded_description(name,96)),
                 "person_id":person,"spoke":participant.spoke,"familiar":familiar,"notes":notes}));
         }
-        let edges: Vec<(i64, String, String, String)> = sqlx::query_as(
-            "SELECT r.episode_id,r.actor,r.peer,r.relation FROM memory_relationship_edges r
+        let edges: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+            "SELECT r.episode_id,r.actor,r.peer,r.relation,r.confidence FROM memory_relationship_edges r
              JOIN live_memory_episodes e ON e.id=r.episode_id JOIN memory_jobs j ON j.job_id=r.job_id
              JOIN group_person_messages source ON source.seq=r.source_seq
              WHERE j.client_id=?1 AND j.account=?2 AND j.conversation=?3
                AND r.actor IN (SELECT value FROM json_each(?4)) AND r.peer IN (SELECT value FROM json_each(?5))
                AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin
-             ORDER BY r.source_seq DESC LIMIT 2",
+             ORDER BY (r.confidence='confirmed') DESC,r.source_seq DESC LIMIT 2",
         ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
             .bind(&speakers).bind(&actors).fetch_all(&mut *conn).await?;
         let reported: Vec<_> = edges
             .into_iter()
-            .map(|(episode, actor, peer, relation)| {
+            .map(|(episode, actor, peer, relation, confidence)| {
                 deps.episodes.push(episode);
-                json!({"reported_by":actor,"about":peer,"relation":relation})
+                json!({"reported_by":actor,"about":peer,"relation":relation,"confidence":confidence})
             })
             .collect();
         let content: Value = json!({"participants":participants,"quotes":quotes,"reported_relationships":reported,
-            "usage":"Use current actor IDs to attribute each message. Familiarity and notes can guide tone. Reported relationships are a person's claims. Bring up personal details only when useful in this room. If replying to a specific message and the reference helps, include its event ID as reply_to on message_send."});
+            "usage":"Use current actor IDs to attribute each message. Familiarity and notes can guide tone. Confirmed means a person stated it or an operator verified it. Inferred means a tentative impression. Use it only as context and avoid stating it as fact. Bring up personal details only when useful in this room. If replying to a specific message and the reference helps, include its event ID as reply_to on message_send."});
         Ok(vec![HistoryItem {
             role: "group_participants",
             content,

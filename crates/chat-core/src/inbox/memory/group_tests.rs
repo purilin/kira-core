@@ -173,7 +173,7 @@ async fn group_evidence_distinguishes_same_names_and_reuses_bound_identity() {
     assert_eq!(
         context[0].content["reported_relationships"],
         json!([{
-            "reported_by":"friend","about":"stranger","relation":"我的室友"
+            "reported_by":"friend","about":"stranger","relation":"我的室友","confidence":"confirmed"
         }])
     );
     let edges = db
@@ -290,4 +290,135 @@ async fn room_familiarity_requires_successful_targeted_replies_on_multiple_days(
         .unwrap();
     assert_eq!(person(&context[0].content, "a")["familiar"], true);
     assert_eq!(person(&context[0].content, "b")["familiar"], false);
+}
+
+#[tokio::test]
+async fn historical_group_cards_can_create_edges_and_explicit_or_manual_confirmation_wins() {
+    use crate::inbox::{AdminMemoryFilter, AdminRelationshipChange};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let legacy = crate::inbox::migration_tests::legacy_pool(&path, 30).await;
+    let room = crate::inbox::memory::tests::scope("room");
+    let now = jiff::Timestamp::now().as_millisecond();
+    let raw_message = |actor: &str, name: &str, id: &str, text: &str| {
+        json!({
+            "account":room.account,"conversation":room.conversation,"actor":actor,"actor_name":name,
+            "external_event_id":id,"kind":"message","conversation_kind":"group","content":{"text":text}
+        })
+    };
+    let old = [
+        raw_message("developer", "临雀", "dev", "大家好"),
+        raw_message("bot-moon", "BOT 月白（临雀开发）", "moon", "早上好"),
+    ];
+    let mut seqs = Vec::new();
+    for event in old {
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO events(client_id,account,external_id,payload,received_ms)
+             VALUES (?1,?2,?3,?4,?5) RETURNING seq",
+        )
+        .bind(&room.client_id)
+        .bind(&room.account)
+        .bind(event["external_event_id"].as_str())
+        .bind(event.to_string())
+        .bind(now)
+        .fetch_one(&legacy)
+        .await
+        .unwrap();
+        seqs.push(seq);
+    }
+    legacy.close().await;
+    let db = Inbox::open(&path).await.unwrap();
+    assert!(db.run_local_maintenance(now).await.unwrap());
+
+    let consolidate = |seq: i64, peer: &str, relation: &str, confidence: &str| {
+        serde_json::from_value(json!({"items":[{
+            "topic":"月白的关系","summary":"机器人与开发者的关系","importance":2,"source_seqs":[seq],
+            "relationship":{"peer":peer,"relation":relation,"source_seq":seq,"confidence":confidence}
+        }]})).unwrap()
+    };
+    let filter = AdminMemoryFilter::default();
+    let claim = db
+        .claim_semantic_memory(now, "test", &Budget::default(), 8)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        claim.model_input()["group_people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["actor"] == "developer" && p["name"] == "临雀")
+    );
+    db.complete_consolidation(
+        claim,
+        now,
+        Ok(consolidate(seqs[1], "developer", "开发者", "inferred")),
+    )
+    .await
+    .unwrap();
+    let graph = db.admin_relationships(&filter).await.unwrap();
+    assert_eq!(graph["items"][0]["confidence"], "inferred");
+    assert_eq!(graph["items"][0]["peer_name"], "临雀");
+    let source_episode = graph["items"][0]["episode_id"].as_i64().unwrap();
+    let source: String = sqlx::query_scalar(
+        "SELECT source_seqs FROM memory_episodes WHERE id=? AND relationship_only AND NOT shareable",
+    ).bind(source_episode).fetch_one(&db.0).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&source).unwrap(), json!(seqs));
+
+    let consolidate_new = |id, text, relation, confidence| {
+        let room = &room;
+        let db = &db;
+        async move {
+            let msg = publish(
+                db,
+                room,
+                "bot-moon",
+                id,
+                "message",
+                json!({
+                    "parts":[{"type":"mention","actor":"developer"},{"type":"text","text":text}]
+                }),
+            )
+            .await;
+            attended(db, &msg, now / 86_400_000, None).await;
+            assert!(db.run_local_maintenance(now).await.unwrap());
+            let claim = db
+                .claim_semantic_memory(now, "test", &Budget::default(), 8)
+                .await
+                .unwrap()
+                .unwrap();
+            db.complete_consolidation(
+                claim,
+                now,
+                Ok(consolidate(msg.seq, "developer", relation, confidence)),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    consolidate_new("explicit", "这是我的维护者", "维护者", "confirmed").await;
+    let graph = db.admin_relationships(&filter).await.unwrap();
+    assert_eq!(graph["items"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["items"][0]["confidence"], "confirmed");
+    assert_eq!(graph["items"][0]["relation"], "维护者");
+
+    let edge = graph["items"][0]["id"].as_i64().unwrap();
+    db.edit_admin_relationship(
+        edge,
+        &AdminRelationshipChange {
+            expected_revision: 0,
+            peer: None,
+            relation: Some("项目维护者".into()),
+            retire: false,
+        },
+    )
+    .await
+    .unwrap();
+    consolidate_new("later", "这是我的同事", "同事", "confirmed").await;
+    let graph = db.admin_relationships(&filter).await.unwrap();
+    assert_eq!(graph["items"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["items"][0]["id"], edge);
+    assert_eq!(graph["items"][0]["relation"], "项目维护者");
+    assert_eq!(graph["items"][0]["revision"], 1);
 }

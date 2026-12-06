@@ -235,7 +235,7 @@ impl Inbox {
                 UNION ALL
                 SELECT 'episode',e.id,j.client_id,j.account,j.conversation,e.actor,NULL,
                     e.topic || ' — ' || e.summary,e.created_ms,e.actor,'memory_recorded',3,e.id
-                FROM live_memory_episodes e JOIN memory_jobs j USING(job_id) WHERE ?2
+                FROM live_memory_episodes e JOIN memory_jobs j USING(job_id) WHERE ?2 AND NOT e.relationship_only
                 UNION ALL
                 SELECT 'fact',f.fact_id,f.client_id,f.account,f.conversation,f.actor,NULL,
                     f.topic || ' — ' || f.value,f.valid_from_ms,f.actor,'memory_recorded',4,f.fact_id

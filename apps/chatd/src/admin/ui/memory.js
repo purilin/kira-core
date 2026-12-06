@@ -589,13 +589,18 @@ function renderRelationships(root) {
   const canvas = el("canvas", "relation-canvas", "会话关系。可在右侧列表选择并编辑关系。");
   canvas.setAttribute("aria-label", "关系图谱，拖动平移，滚轮缩放，点选节点查看关联");
   stage.append(canvas);
-  if (!page.items.length) stage.append(el("p", "graph-empty", "当前筛选下还没有关系。"));
+  if (!page.items.length) {
+    const enabled = Number(state.config.effective?.["memory.semantic_calls_per_day"]);
+    stage.append(el("p", "graph-empty", enabled === 0
+      ? "当前没有关系。配置中的「每日空闲整理额度」大于 0 后，Kira 才会整理群聊关系。"
+      : "当前筛选下还没有关系。Kira 会在空闲整理时提取有来源的关系。"));
+  }
   const legend = el("div", "graph-legend");
   const actor = el("span", "", "会话发言人");
   actor.prepend(el("i", "node-dot actor"));
   const peer = el("span", "", "关系对象");
   peer.prepend(el("i", "node-dot peer"));
-  legend.append(actor, peer, el("span", "", page.items.length + " 条关系" + (page.truncated ? " · 可进一步缩小筛选范围" : "")));
+  legend.append(actor, peer, el("span", "", "虚线 · 推测"), el("span", "", page.items.length + " 条关系" + (page.truncated ? " · 可进一步缩小筛选范围" : "")));
   graph.append(header, stage, legend);
   const panel = el("section", "card graph-panel");
   layout.append(graph, panel);
@@ -631,7 +636,8 @@ function renderRelationships(root) {
       item.className = "library-row";
       item.setAttribute("aria-pressed", String(edge.id === page.selected));
       item.append(el("strong", "", (edge.actor_name || edge.actor) + " → " + (edge.peer_name || edge.peer)), el("span", "badge neutral", edge.relation),
-        el("small", "", scopeLabel(edge)));
+        el("span", edge.confidence === "inferred" ? "badge warn" : "badge good",
+          edge.confidence === "inferred" ? "推测" : "已确认"), el("small", "", scopeLabel(edge)));
       list.append(item);
     }
     if (!links.length) list.append(el("p", "timeline-empty", "这里会显示选中节点的关联。"));
@@ -671,6 +677,11 @@ function renderEdgeEditor(edge, episodeId = null) {
     save.type = "submit";
     save.disabled = Boolean(edge);
     actions.append(save);
+    const confirm = edge?.confidence === "inferred" ? button("确认关系", "secondary", (event) => {
+      saveMemoryConsole("/memory/relationships/" + edge.id, "PATCH", { expected_revision: edge.revision },
+        "关系已确认。", event.currentTarget);
+    }) : null;
+    if (confirm) actions.append(confirm);
     if (edge) actions.append(button("停用关系", "secondary", (event) => {
       if (window.confirm("停用后，这条关系将从图谱和记忆召回中移除。继续？")) {
         saveMemoryConsole("/memory/relationships/" + edge.id, "PATCH", { expected_revision: edge.revision, retire: true },
@@ -682,6 +693,7 @@ function renderEdgeEditor(edge, episodeId = null) {
       memoryConsole.dirty = edge ? peer.value !== edge.peer || relation.value !== edge.relation
         : Boolean(peer.value || relation.value);
       save.disabled = !memoryConsole.dirty || memoryConsole.saving;
+      if (confirm) confirm.disabled = memoryConsole.dirty || memoryConsole.saving;
     });
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -719,7 +731,7 @@ function createRelationshipScene(canvas, items, select) {
       node.degree++;
       return node;
     });
-    return nodes;
+    return [...nodes, edge.confidence === "inferred"];
   });
   const nodes = [...byId.values()];
   arrange(nodes, links);
@@ -734,7 +746,7 @@ function createRelationshipScene(canvas, items, select) {
     const colors = getComputedStyle(canvas);
     const active = hover || focus;
     const related = new Set(active ? [active] : []);
-    for (const [from, to] of links) {
+    for (const [from, to, inferred] of links) {
       const highlight = from.id === active || to.id === active;
       if (highlight) {
         related.add(from.id);
@@ -744,11 +756,13 @@ function createRelationshipScene(canvas, items, select) {
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.lineTo(b.x, b.y);
+      ctx.setLineDash(inferred ? [5, 4] : []);
       ctx.lineWidth = highlight ? 2 : 1.25;
       ctx.strokeStyle = colors.getPropertyValue(highlight ? "--graph-active" : "--graph-line");
       ctx.globalAlpha = active && !highlight ? .38 : 1;
       ctx.stroke();
     }
+    ctx.setLineDash([]);
     for (const node of nodes) {
       const point = screen(node);
       const size = radius(node) * Math.max(.7, Math.min(scale, 1.5));

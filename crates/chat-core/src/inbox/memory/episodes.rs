@@ -42,35 +42,225 @@ struct Relationship {
     peer: String,
     relation: String,
     source_seq: i64,
+    #[serde(default)]
+    confidence: Confidence,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Confidence {
+    Inferred,
+    #[default]
+    Confirmed,
+}
+
+impl Confidence {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inferred => "inferred",
+            Self::Confirmed => "confirmed",
+        }
+    }
+}
+
+const RELATION_CUES: &[&str] = &[
+    "开发",
+    "维护",
+    "主人",
+    "朋友",
+    "熟人",
+    "同学",
+    "同事",
+    "室友",
+    "邻居",
+    "老师",
+    "学生",
+    "家人",
+    "兄弟",
+    "姐妹",
+    "小号",
+    "搭档",
+    "队友",
+    "同伴",
+    "developer",
+    "maintainer",
+    "owner",
+    "friend",
+    "colleague",
+    "classmate",
+    "roommate",
+    "partner",
+    "teammate",
+    "alternate account",
+];
+
+struct GroupEdge<'a> {
+    actor: &'a str,
+    peer: &'a str,
+    relation: &'a str,
+    supporting_name_seq: Option<i64>,
+}
+
+fn group_edge<'a>(
+    claim: &'a SemanticMemoryClaim,
+    edge: &'a Relationship,
+    sources: &[i64],
+) -> Option<GroupEdge<'a>> {
+    if edge.peer.is_empty() || edge.peer.len() > 256 || edge.peer.chars().any(char::is_control) {
+        return None;
+    }
+    let source = claim
+        .evidence
+        .iter()
+        .find(|e| e.seq == edge.source_seq && sources.contains(&e.seq))?;
+    let person = source.group.as_ref()?;
+    if person.actor == edge.peer {
+        return None;
+    }
+    let relation = edge.relation.trim();
+    if relation.is_empty() || relation.len() > 64 || relation.chars().any(char::is_control) {
+        return None;
+    }
+    let peer = claim.group_people.iter().find(|p| p.actor == edge.peer);
+    let identifiable_name = peer.filter(|candidate| {
+        claim
+            .group_people
+            .iter()
+            .filter(|p| p.name == candidate.name)
+            .count()
+            == 1
+    });
+    let references_peer = |entry: &super::SemanticEvidence| {
+        entry.group.as_ref().is_some_and(|group| {
+            group.mentions.contains(&edge.peer)
+                || group.quoted_actor.as_deref() == Some(edge.peer.as_str())
+                || identifiable_name
+                    .is_some_and(|p| grounded_excerpt(&entry.text, &p.name).is_some())
+        })
+    };
+    let (relation, supporting_name_seq) = if edge.confidence == Confidence::Confirmed {
+        if !references_peer(source) {
+            return None;
+        }
+        let explicitly_mentioned = person.mentions.contains(&edge.peer);
+        let via_name =
+            !explicitly_mentioned && person.quoted_actor.as_deref() != Some(edge.peer.as_str());
+        let relation = grounded_excerpt(&source.text, relation)?;
+        let proposed = relation.to_lowercase();
+        let text = source.text.to_lowercase();
+        if !explicitly_mentioned
+            && !RELATION_CUES.iter().any(|cue| proposed.contains(cue))
+            && !["是我的", "是我以前的", "是我们", "is my ", "are my "]
+                .iter()
+                .any(|cue| text.contains(cue))
+        {
+            return None;
+        }
+        (
+            relation,
+            identifiable_name.filter(|_| via_name).map(|p| p.seq),
+        )
+    } else {
+        let related: Vec<_> = claim
+            .evidence
+            .iter()
+            .filter(|e| sources.contains(&e.seq))
+            .collect();
+        let peer_spoke = related
+            .iter()
+            .any(|e| e.group.as_ref().is_some_and(|g| g.actor == edge.peer));
+        let linked_messages = related
+            .iter()
+            .filter(|e| {
+                e.group.as_ref().is_some_and(|g| {
+                    (g.actor == person.actor && references_peer(e))
+                        || (g.actor == edge.peer
+                            && (g.mentions.contains(&person.actor)
+                                || g.quoted_actor.as_deref() == Some(person.actor.as_str())))
+                })
+            })
+            .count();
+        let card = identifiable_name.filter(|p| {
+            person.name.as_ref().is_some_and(|name| {
+                let lowered = name.to_lowercase();
+                let proposed = relation.to_lowercase();
+                name != &p.name
+                    && grounded_excerpt(name, &p.name).is_some()
+                    && RELATION_CUES
+                        .iter()
+                        .any(|cue| lowered.contains(cue) && proposed.contains(cue))
+            })
+        });
+        let corroborated =
+            related.len() >= 2 && (linked_messages >= 2 || (linked_messages >= 1 && peer_spoke));
+        if !corroborated && card.is_none() {
+            return None;
+        }
+        (relation, card.or(identifiable_name).map(|p| p.seq))
+    };
+    Some(GroupEdge {
+        actor: &person.actor,
+        peer: &edge.peer,
+        relation,
+        supporting_name_seq,
+    })
 }
 
 async fn save_edge(
     conn: &mut SqliteConnection,
     job: i64,
-    actor: &str,
-    peer: &str,
-    relation: &str,
+    edge: GroupEdge<'_>,
     episode: i64,
     source: i64,
+    confidence: Confidence,
 ) -> Result<(), sqlx::Error> {
+    let previous: Vec<i64> = sqlx::query_scalar(
+        "SELECT episode_id FROM memory_relationship_edges
+         WHERE job_id=? AND actor=? AND peer=? AND ended_at_seq IS NULL AND NOT retired_by_admin",
+    )
+    .bind(job)
+    .bind(edge.actor)
+    .bind(edge.peer)
+    .fetch_all(&mut *conn)
+    .await?;
     let inserted = sqlx::query(
-        "INSERT INTO memory_relationship_edges(job_id,actor,peer,relation,episode_id,source_seq,ended_at_seq)
-         VALUES (?1,?2,?3,?4,?5,?6,(SELECT min(source_seq) FROM memory_relationship_edges
-             WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq>?6))
-         ON CONFLICT DO NOTHING",
-    ).bind(job).bind(actor).bind(peer).bind(relation).bind(episode).bind(source)
+        "INSERT INTO memory_relationship_edges(job_id,actor,peer,relation,episode_id,source_seq,confidence)
+         SELECT ?1,?2,?3,?4,?5,?6,?7
+         WHERE NOT EXISTS (SELECT 1 FROM memory_relationship_overrides o
+                           WHERE (o.job_id,o.actor,o.peer)=(?1,?2,?3))
+           AND NOT EXISTS (
+               SELECT 1 FROM memory_relationship_edges r
+               LEFT JOIN live_memory_episodes e ON e.id=r.episode_id
+               WHERE (r.job_id,r.actor,r.peer)=(?1,?2,?3)
+                 AND (r.operator_revision>0 OR
+                     (r.ended_at_seq IS NULL AND NOT r.retired_by_admin AND e.id IS NOT NULL
+                      AND ((r.confidence='confirmed' AND ?7='inferred')
+                           OR (r.confidence=?7 AND (r.source_seq>=?6 OR r.relation=?4)))))
+           )
+         ON CONFLICT(job_id,actor,peer,source_seq) DO UPDATE SET
+             confidence=excluded.confidence,relation=excluded.relation,episode_id=excluded.episode_id,
+             ended_at_seq=NULL
+         WHERE memory_relationship_edges.confidence='inferred' AND excluded.confidence='confirmed'
+           AND memory_relationship_edges.operator_revision=0 AND NOT memory_relationship_edges.retired_by_admin",
+    ).bind(job).bind(edge.actor).bind(edge.peer).bind(edge.relation).bind(episode).bind(source).bind(confidence.as_str())
         .execute(&mut *conn).await?;
     if inserted.rows_affected() != 0 {
         sqlx::query(
             "UPDATE memory_relationship_edges SET ended_at_seq=?4
-             WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq<?4 AND ended_at_seq IS NULL",
+             WHERE job_id=?1 AND actor=?2 AND peer=?3 AND source_seq<>?4 AND ended_at_seq IS NULL",
         )
         .bind(job)
-        .bind(actor)
-        .bind(peer)
+        .bind(edge.actor)
+        .bind(edge.peer)
         .bind(source)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
+        for replaced in previous {
+            sqlx::query("INSERT INTO memory_admin_edits(kind,source_id) VALUES ('episode',?)")
+                .bind(replaced)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     Ok(())
 }
@@ -162,23 +352,88 @@ impl Inbox {
             {
                 continue;
             }
-            let Some(last) = sources.last().copied() else {
+            let Some(last) = sources
+                .last()
+                .copied()
+                .filter(|last| direct || *last > claim.previous_cursor)
+            else {
                 continue;
+            };
+            let group_relationship = item
+                .relationship
+                .as_ref()
+                .filter(|_| !direct)
+                .and_then(|edge| group_edge(claim, edge, &sources));
+            let inferred = item
+                .relationship
+                .as_ref()
+                .is_some_and(|edge| edge.confidence == Confidence::Inferred);
+            if inferred && group_relationship.is_none() {
+                continue;
+            }
+            if let Some(seq) = group_relationship
+                .as_ref()
+                .and_then(|edge| edge.supporting_name_seq)
+            {
+                if !sources.contains(&seq) {
+                    let valid: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM group_person_messages WHERE seq=?)",
+                    )
+                    .bind(seq)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    if !valid {
+                        continue;
+                    }
+                    sources.push(seq);
+                    sources.sort_unstable();
+                }
+            }
+            let (topic, summary) = if inferred {
+                let edge = group_relationship
+                    .as_ref()
+                    .expect("validated inferred relationship");
+                let key = json!([edge.actor, edge.peer, sources]).to_string();
+                (
+                    format!("relationship:{:x}", Sha256::digest(key)),
+                    "Group relationship impression (unconfirmed)",
+                )
+            } else {
+                (topic, summary)
             };
             let source_ms: i64 = sqlx::query_scalar("SELECT received_ms FROM events WHERE seq=?")
                 .bind(last)
                 .fetch_one(&mut *conn)
                 .await?;
             let Some(id) = sqlx::query_scalar::<_, i64>(
-                "INSERT INTO memory_episodes(job_id,actor,topic,summary,importance,created_ms,source_seqs,source_seq,shareable)
-                 VALUES (?,?,?,?,?,?,?7,?8,NOT EXISTS (
+                "INSERT INTO memory_episodes(job_id,actor,topic,summary,importance,created_ms,source_seqs,source_seq,shareable,relationship_only)
+                 VALUES (?,?,?,?,?,?,?7,?8,NOT ?9 AND NOT EXISTS (
                     SELECT 1 FROM json_each(?7) s JOIN events e ON e.seq=s.value
                     WHERE COALESCE(e.payload ->> '$.share_memory', 0) <> 1
-                 )) ON CONFLICT DO NOTHING RETURNING id")
+                 ),?9) ON CONFLICT(job_id,actor,topic,source_seq) DO UPDATE SET id=memory_episodes.id
+                     WHERE ?10 AND NOT EXISTS (
+                        SELECT 1 FROM json_each(?7) proposed
+                        WHERE NOT EXISTS (SELECT 1 FROM json_each(memory_episodes.source_seqs) existing
+                                          WHERE existing.value=proposed.value)
+                     ) RETURNING id")
                 .bind(claim.job_id).bind(&claim.actor).bind(topic).bind(summary)
                 .bind(item.importance).bind(if source_ms > 0 { source_ms } else { now_ms })
-                .bind(json!(sources).to_string()).bind(last).fetch_optional(&mut *conn).await?
+                .bind(json!(sources).to_string()).bind(last).bind(inferred).bind(item.relationship.is_some()).fetch_optional(&mut *conn).await?
             else { continue; };
+            if let (Some(edge), Some(relationship)) = (group_relationship, &item.relationship) {
+                save_edge(
+                    conn,
+                    claim.job_id,
+                    edge,
+                    id,
+                    relationship.source_seq,
+                    relationship.confidence,
+                )
+                .await?;
+            }
+            if inferred {
+                continue;
+            }
             if direct {
                 let source_text = |seq| {
                     if !sources.contains(&seq) {
@@ -217,11 +472,15 @@ impl Inbox {
                     save_edge(
                         conn,
                         claim.job_id,
-                        &claim.actor,
-                        peer,
-                        relation,
+                        GroupEdge {
+                            actor: &claim.actor,
+                            peer,
+                            relation,
+                            supporting_name_seq: None,
+                        },
                         id,
                         edge.source_seq,
+                        Confidence::Confirmed,
                     )
                     .await?;
                 }
@@ -250,7 +509,7 @@ impl Inbox {
             }
             if !direct {
                 let group_source = |seq| {
-                    if !sources.contains(&seq) {
+                    if seq <= claim.previous_cursor || !sources.contains(&seq) {
                         return None;
                     }
                     let evidence = claim.evidence.iter().find(|entry| entry.seq == seq)?;
@@ -270,24 +529,6 @@ impl Inbox {
                     )
                     .bind(seq)
                     .execute(&mut *conn)
-                    .await?;
-                }
-                if let Some(edge) = &item.relationship
-                    && let Some((person, text)) = group_source(edge.source_seq)
-                    && person.actor != edge.peer
-                    && person.mentions.contains(&edge.peer)
-                    && let Some(relation) = grounded_excerpt(text, &edge.relation)
-                    && relation.len() <= 64
-                {
-                    save_edge(
-                        conn,
-                        claim.job_id,
-                        &person.actor,
-                        &edge.peer,
-                        relation,
-                        id,
-                        edge.source_seq,
-                    )
                     .await?;
                 }
                 if let Some(fact) = &item.fact
@@ -397,7 +638,7 @@ impl Inbox {
                         SELECT 1 FROM memory_labels l JOIN memory_label_aliases a ON a.label_id=l.id
                         WHERE l.id=i.label AND l.enabled AND instr(?7,a.alias)>0)))
                     FROM live_memory_episodes e JOIN memory_jobs j USING(job_id)
-                 WHERE j.client_id=?1 AND j.account=?2 AND j.conversation=?3 AND e.actor=?4
+                 WHERE j.client_id=?1 AND j.account=?2 AND j.conversation=?3 AND e.actor=?4 AND NOT e.relationship_only
                  AND (e.created_ms>=?5 - (CASE WHEN e.importance=3 THEN 7776000000 ELSE 2592000000 END)
                       OR (?6 AND (e.importance=3 OR e.created_ms>=?5 - 15552000000)))
                  ORDER BY (instr(?7,e.topic)>0) DESC,5 DESC,e.importance DESC,e.created_ms DESC LIMIT 100")
@@ -416,17 +657,17 @@ impl Inbox {
         }
 
         if direct && context.len() < 2 && events.iter().all(|e| e.actor == event.actor) {
-            let rows: Vec<(i64, String, String)> = sqlx::query_as(
-                "SELECT e.id,r.peer,r.relation FROM memory_relationship_edges r
+            let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+                "SELECT e.id,r.peer,r.relation,r.confidence FROM memory_relationship_edges r
                  JOIN live_memory_episodes e ON r.episode_id=e.id JOIN memory_jobs j ON j.job_id=r.job_id
                  WHERE j.client_id=? AND j.account=? AND j.conversation=? AND r.actor=? AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin
                  AND instr(?,lower(r.peer))>0 ORDER BY r.source_seq DESC LIMIT 1")
                 .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
                 .bind(actor).bind(&input).fetch_all(&self.0).await?;
-            for (id, peer, relation) in rows {
+            for (id, peer, relation, confidence) in rows {
                 if !deps.contains(&id) {
                     context.push(HistoryItem { role: "remembered_relationship",
-                        content: json!({"person":peer,"relationship":relation,"usage":"A relationship reported by the current user."}) });
+                        content: json!({"person":peer,"relationship":relation,"confidence":confidence,"usage":"A relationship reported by the current user."}) });
                     deps.push(id);
                 }
             }

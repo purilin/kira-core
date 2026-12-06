@@ -223,7 +223,7 @@ impl AdminMemoryCategory {
                     src.received_ms,json_array(r.source_seq),r.operator_revision,NULL,
                     CASE WHEN r.retired_by_admin OR r.ended_at_seq IS NOT NULL THEN 'inactive' ELSE 'active' END,
                     (r.retired_by_admin OR r.ended_at_seq IS NOT NULL),
-                    json_object('episode_id',r.episode_id,'ended_seq',r.ended_at_seq)
+                    json_object('episode_id',r.episode_id,'ended_seq',r.ended_at_seq,'confidence',r.confidence)
                     FROM memory_relationship_edges r JOIN memory_jobs j USING(job_id)
                     JOIN live_memory_episodes e ON e.id=r.episode_id
                     JOIN searchable_memory_events src ON src.seq=r.source_seq".into(),
