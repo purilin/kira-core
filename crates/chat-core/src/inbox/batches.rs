@@ -185,18 +185,25 @@ mod tests {
     async fn upgraded_pending_group_can_be_selected_while_another_connection_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.db");
-        let inbox = Inbox::open(&path).await.unwrap();
-        let event = serde_json::from_value(serde_json::json!({
+        let legacy = crate::inbox::migration_tests::legacy_pool(&path, 25).await;
+        let payload = serde_json::json!({
             "account":"bot","conversation":"room","actor":"person","external_event_id":"group",
             "kind":"message","hint":"interactive","conversation_kind":"group","content":{"text":"hello"}
-        })).unwrap();
-        let seq = inbox.publish("client", &event).await.unwrap().seq;
-        // Restore the v25 schema while keeping the original unread row.
-        sqlx::raw_sql("DROP TRIGGER index_pending_input; DROP TRIGGER sync_action_status;
-            DROP TABLE blocked_conversations; DROP TABLE pending_inputs; DROP VIEW event_scheduling_fields; DROP INDEX in_flight_claims;
-            ALTER TABLE actions DROP COLUMN claimed_ms; PRAGMA user_version=25;")
-            .execute(&inbox.0).await.unwrap();
-        inbox.close().await;
+        });
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO events(client_id,account,external_id,payload)
+            VALUES ('client','bot','group',?) RETURNING seq",
+        )
+        .bind(payload.to_string())
+        .fetch_one(&legacy)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO pending_events(seq) VALUES (?)")
+            .bind(seq)
+            .execute(&legacy)
+            .await
+            .unwrap();
+        legacy.close().await;
 
         let inbox = Inbox::open(&path).await.unwrap();
         let lock = inbox.0.begin_with("BEGIN IMMEDIATE").await.unwrap();
