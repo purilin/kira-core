@@ -160,11 +160,17 @@ impl Inbox {
         let tools: Vec<_> = tools.into_iter().map(|(step, ordinal, name, status)| {
             json!({"step":step,"ordinal":ordinal,"name":name,"status":status})
         }).collect();
+        let attempts: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT attempt,step_no,ended_ms,result FROM turn_attempts WHERE turn_id=? ORDER BY attempt",
+        ).bind(event_seq).fetch_all(&self.0).await?;
+        let attempts: Vec<_> = attempts.into_iter().map(|(attempt, step, ended_ms, result)| {
+            json!({"attempt":attempt,"step":step,"ended_ms":ended_ms,"result":result})
+        }).collect();
         Ok(Some(json!({
             "id": event_seq, "trigger_received_ms": received_ms, "outcome": outcome,
             "input_tokens": input, "output_tokens": output, "event_seqs": events,
             "platform":platform,"account":account,"conversation":conversation,"title":title,
-            "action_ids": actions, "tools": tools,
+            "action_ids": actions, "tools": tools, "model_attempts": attempts,
         })))
     }
 

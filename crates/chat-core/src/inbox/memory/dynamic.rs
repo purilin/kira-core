@@ -246,7 +246,7 @@ mod tests {
             .execute(&db.0)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO turn_events VALUES (?,?)")
+        sqlx::query("INSERT INTO turn_events(turn_id,event_seq) VALUES (?,?)")
             .bind(seq)
             .bind(seq)
             .execute(&db.0)

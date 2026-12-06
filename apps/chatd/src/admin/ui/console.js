@@ -317,6 +317,8 @@ function formatTime(ms) {
 const outcomes = {
   action_recorded: "已生成动作", silent: "未回复", waiting: "等待事件", succeeded: "成功",
   rejected: "已拒绝", unknown: "结果未知", pending: "待处理", in_flight: "等待平台确认",
+  completed: "模型已返回", timeout: "模型请求超时", rate_limited: "模型请求限流",
+  authentication: "模型认证或权限失败", provider_unavailable: "模型服务暂不可用", request_failed: "模型请求失败",
   superseded: "已被替代", recorded: "已收件", provider_failed: "模型请求失败", incomplete: "模型输出不完整",
   memory_source_invalid: "记忆来源已失效", waiting_for_actions: "等待动作",
   contact_claimed: "主动联系待处理", stopped: "已停止",
@@ -952,15 +954,24 @@ async function inspectTurn(id) {
     scope.append(el("strong", "", "会话"), el("small", "", [data.platform, data.account, data.conversation].filter(Boolean).join(" / ") || "—"));
     const sends = actions.filter(action => action.tool === "message.send");
     const sent = sends.filter(action => action.status === "succeeded").length;
+    const lastAttempt = data.model_attempts?.at(-1);
     const summary = el("p", "turn-summary", [
       data.event_seqs.length > 1 ? "合批处理 " + data.event_seqs.length + " 条事件" : "",
+      lastAttempt && lastAttempt.result !== "completed" ? outcomes[lastAttempt.result] || lastAttempt.result : "",
       sends.length ? "平台确认发出 " + sent + " / " + sends.length + " 条" : "这轮没有生成回复动作",
       sends.some(action => action.status === "in_flight") ? "仍在等待平台确认" : "",
+      sends.some(action => action.status === "unknown") ? "有消息的送达状态未知" : "",
       sends.some(action => action.status === "superseded") ? "待发回复已被后续消息替代" : "",
     ].filter(Boolean).join(" · "));
     detail.replaceChildren(header, scope, summary);
     const technical = el("details", "technical-details");
     technical.append(el("summary", "", "技术详情"), events);
+    for (const attempt of data.model_attempts || []) {
+      const row = el("div", "timeline-row");
+      row.append(el("strong", "", "模型请求 " + attempt.attempt), statusBadge(attempt.result),
+        el("small", "", "步骤 " + (attempt.step + 1) + " · " + formatTime(attempt.ended_ms)));
+      technical.append(row);
+    }
     const rows = new Map(actions.map((action) => [action.step + "/" + action.ordinal, action]));
     for (const tool of data.tools) {
       const action = rows.get(tool.step + "/" + tool.ordinal);

@@ -28,7 +28,7 @@ pub(crate) struct StepCommit<'a> {
     pub proactive: bool,
     pub keep_focus: bool,
     pub continue_turn: bool,
-    pub provider_failed: bool,
+    pub provider_failure: Option<&'static str>,
     pub contact_person: Option<&'a str>,
     pub presented_thought: Option<i64>,
 }
@@ -510,7 +510,7 @@ where
     }
     let timezone = catalog_for.timezone();
     let mut recent = inbox
-        .recent_context(&pending, &timezone, config.turn)
+        .recent_context(&pending, &timezone, config.turn, !proactive)
         .await
         .map_err(|e| e.to_string())?;
     let unread: Vec<_> = batch.iter().map(|entry| entry.event.clone()).collect();
@@ -552,6 +552,29 @@ where
                     Some(crate::event::ConversationKind::Direct)
                 )
         });
+    if direct_chat
+        && !proactive
+        && unread.iter().any(asks_conversation_status)
+        && let Some(status) = inbox
+            .conversation_status(&pending, &timezone)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        recent.push(HistoryItem {
+            role: "conversation_status",
+            content: status,
+        });
+    }
+    if direct_chat
+        && recent
+            .iter()
+            .any(|item| item.content["recovery_candidate"] == true)
+    {
+        recent.push(HistoryItem {
+            role: "turn_guidance",
+            content: json!("Messages marked recovery_candidate were left unanswered when a recent request failed. Read them with the current messages in order. If still relevant, address them together in one reply. Prefer the latest request and avoid separate catch-up replies."),
+        });
+    }
     let mut memory_dependencies = MemoryDependencies {
         admin_revision: inbox
             .admin_memory_revision()
@@ -1022,6 +1045,7 @@ where
         let step = match response {
             Ok(step) => step,
             Err(error) => {
+                let reason = model_failure_reason(&error);
                 if step_no == 0 {
                     inbox
                         .finish_turn(
@@ -1039,13 +1063,18 @@ where
                                 proactive,
                                 keep_focus: false,
                                 continue_turn: false,
-                                provider_failed: true,
+                                provider_failure: Some(reason),
                                 contact_person: None,
                                 presented_thought: None,
                                 image_sources: &[],
                                 memory_dependencies: &MemoryDependencies::default(),
                             },
                         )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    inbox
+                        .record_continuation_failure(pending.seq, attempts, step_no as i64, reason)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -1213,7 +1242,7 @@ where
                             || pending.event.conversation_options.conversation_kind
                                 == Some(crate::event::ConversationKind::Direct)),
                     continue_turn,
-                    provider_failed: false,
+                    provider_failure: None,
                     contact_person: contact_person.as_deref(),
                     presented_thought: thought
                         .as_ref()
@@ -1282,6 +1311,51 @@ where
         batch_size = batch.len());
     catalog_for.finished(&origin, pending.seq, &outcome);
     Ok(Some(outcome))
+}
+
+fn model_failure_reason(error: &str) -> &'static str {
+    if error.contains("timed out") || error.contains("HTTP 408") {
+        "timeout"
+    } else if error.contains("HTTP 429") {
+        "rate_limited"
+    } else if error.contains("HTTP 401") || error.contains("HTTP 403") {
+        "authentication"
+    } else if error.contains("HTTP 5") {
+        "provider_unavailable"
+    } else {
+        "request_failed"
+    }
+}
+
+fn asks_conversation_status(event: &crate::event::Event) -> bool {
+    if event.kind != "message" {
+        return false;
+    }
+    let text = crate::media::history_content(&event.content)
+        .unwrap_or_else(|| event.content.clone())
+        .to_string()
+        .to_lowercase();
+    [
+        "没回我",
+        "为什么没回",
+        "怎么没回",
+        "怎么不回",
+        "刚才没回",
+        "不回我",
+        "没回复",
+        "没回应",
+        "没收到你的",
+        "发出去了吗",
+        "发成功了吗",
+        "刚才卡",
+        "刚刚卡",
+        "恢复了吗",
+        "why didn't you reply",
+        "did you send",
+        "are you back",
+    ]
+    .iter()
+    .any(|cue| text.contains(cue))
 }
 
 fn resume_selection(catalog: &Catalog, exchanges: &[ToolExchange]) -> Vec<CatalogTool> {

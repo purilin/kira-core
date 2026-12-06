@@ -8,15 +8,31 @@ impl Inbox {
         current: &PendingEvent,
         timezone: &str,
         settings: &crate::config::Turn,
+        recover: bool,
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "WITH scoped_events AS (
-                SELECT te.rowid AS position, te.turn_id, json_set(e.projected_payload, '$.source_seq', e.seq, '$.received_ms', e.received_ms) AS payload
+                SELECT te.rowid AS position, te.turn_id,
+                    json_set(e.projected_payload, '$.source_seq', e.seq, '$.received_ms', e.received_ms) AS payload,
+                    e.seq, e.received_ms
                 FROM events_model_projection e JOIN turn_events te ON te.event_seq = e.seq
                 WHERE e.client_id = ?1 AND e.account = ?2 AND json_extract(e.payload, '$.conversation') = ?3
                   AND te.turn_id != ?4
              ), timeline AS (
-                 SELECT position, 0 AS outgoing, 0 AS step_no, 0 AS ordinal, payload FROM scoped_events
+                 SELECT position, 0 AS outgoing, 0 AS step_no, 0 AS ordinal,
+                    CASE WHEN ?6 AND received_ms>=?7 AND seq<?4
+                        AND payload ->> '$.conversation_kind'='direct' AND payload ->> '$.actor'=?8
+                        AND payload ->> '$.kind' IN ('message','message.edit')
+                        AND EXISTS (SELECT 1 FROM turns t WHERE t.event_seq=turn_id AND t.outcome='provider_failed')
+                        AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=scoped_events.seq)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM events newer JOIN turn_events seen ON seen.event_seq=newer.seq
+                            WHERE newer.client_id=?1 AND newer.account=?2
+                              AND json_extract(newer.payload,'$.conversation')=?3
+                              AND newer.seq>scoped_events.seq AND newer.seq<?4 AND seen.model_seen=1
+                        )
+                    THEN json_set(payload,'$.recovery_candidate',json('true')) ELSE payload END AS payload
+                 FROM scoped_events
                  WHERE turn_id NOT IN (SELECT event_seq FROM contact_claims)
                  UNION ALL
                  SELECT s.position, 1, a.step_no, a.ordinal, json_set(a.payload, '$.completed_ms', a.completed_ms, '$.status', a.status, '$.sent', json(a.result_data))
@@ -48,6 +64,11 @@ impl Inbox {
              )
              SELECT outgoing, payload FROM timeline ORDER BY position DESC, step_no DESC, ordinal DESC, outgoing DESC LIMIT ?5",
         ).bind(&current.client_id).bind(&current.event.account).bind(&current.event.conversation).bind(current.seq).bind(settings.history_items)
+            .bind(recover && current.event.conversation_options.conversation_kind == Some(crate::event::ConversationKind::Direct)
+                && !matches!(current.event.conversation_options.delivery, Some(crate::event::Delivery::Immediate))
+                && current.event.kind == "message")
+            .bind(jiff::Timestamp::now().as_millisecond() - 120_000)
+            .bind(&current.event.actor)
             .fetch_all(&self.0).await?;
         let mut remaining = settings.history_bytes;
         let mut history = Vec::new();

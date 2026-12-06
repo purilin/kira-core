@@ -43,12 +43,13 @@ impl Inbox {
             proactive,
             keep_focus,
             continue_turn,
-            provider_failed,
+            provider_failure,
             image_sources,
             memory_dependencies,
             contact_person,
             presented_thought,
         } = commit;
+        let provider_failed = provider_failure.is_some();
         let seq = pending.seq;
         let last = batch.last().map_or(seq, |event| event.seq);
         // Serialize the final inbox check with publishing input and enqueuing effects.
@@ -82,7 +83,8 @@ impl Inbox {
             .any(|decision| matches!(decision.effect, Effect::Watch(_)));
         sqlx::query("INSERT INTO turns VALUES (?, ?, ?, ?)
             ON CONFLICT(event_seq) DO UPDATE SET
-            outcome = CASE WHEN excluded.outcome = 'silent' THEN turns.outcome ELSE excluded.outcome END,
+            outcome = CASE WHEN excluded.outcome = 'silent' AND turns.outcome <> 'superseded'
+                           THEN turns.outcome ELSE excluded.outcome END,
             input_tokens = COALESCE(turns.input_tokens + excluded.input_tokens, turns.input_tokens, excluded.input_tokens),
             output_tokens = COALESCE(turns.output_tokens + excluded.output_tokens, turns.output_tokens, excluded.output_tokens)")
             .bind(seq)
@@ -224,15 +226,24 @@ impl Inbox {
                     .bind(seq).bind(step_no).bind(ordinal as i64).bind(payload.to_string()).bind(now_ms).execute(&mut *txn).await?;
             }
         }
+        let model_seen = !provider_failed && !step.incomplete && !stale && !memory_invalid;
+        let attempt_result = provider_failure.unwrap_or(if step.incomplete {
+            "incomplete"
+        } else {
+            "completed"
+        });
+        Self::record_model_attempt(&mut txn, seq, attempts, step_no, now_ms, attempt_result)
+            .await?;
         // Only consume input that was actually presented to this model step.
         let mut added = false;
         for event in batch {
             let inserted = sqlx::query(
-                "INSERT INTO turn_events(turn_id, event_seq) SELECT ?1, ?2
+                "INSERT INTO turn_events(turn_id, event_seq, model_seen) SELECT ?1, ?2, ?3
                  WHERE NOT EXISTS (SELECT 1 FROM turn_events WHERE turn_id=?1 AND event_seq=?2)",
             )
             .bind(seq)
             .bind(event.seq)
+            .bind(model_seen)
             .execute(&mut *txn)
             .await?;
             if inserted.rows_affected() > 0 {
@@ -242,6 +253,12 @@ impl Inbox {
                     .await?;
                 added = true;
             }
+        }
+        if model_seen {
+            sqlx::query("UPDATE turn_events SET model_seen=1 WHERE turn_id=? AND model_seen=0")
+                .bind(seq)
+                .execute(&mut *txn)
+                .await?;
         }
         if group_sleep_minutes > 0
             && !stale
