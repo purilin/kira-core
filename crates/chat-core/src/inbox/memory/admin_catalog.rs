@@ -219,11 +219,11 @@ impl AdminMemoryCategory {
             Identity => "SELECT i.rowid,i.client_id,i.account,i.conversation,i.actor,i.person_id,i.actor,
                     NULL,'[]',0,NULL,'active',0,json_object('person_id',i.person_id)
                     FROM memory_identities i".into(),
-            Relationship => "SELECT r.id,j.client_id,j.account,j.conversation,r.actor,r.peer,r.relation,
+            Relationship => "SELECT r.id,j.client_id,j.account,j.conversation,r.actor,coalesce(nullif(r.peer,''),'Kira'),r.relation,
                     src.received_ms,json_array(r.source_seq),r.operator_revision,NULL,
                     CASE WHEN r.retired_by_admin OR r.ended_at_seq IS NOT NULL THEN 'inactive' ELSE 'active' END,
                     (r.retired_by_admin OR r.ended_at_seq IS NOT NULL),
-                    json_object('episode_id',r.episode_id,'ended_seq',r.ended_at_seq,'confidence',r.confidence)
+                    json_object('episode_id',r.episode_id,'ended_seq',r.ended_at_seq,'confidence',r.confidence,'with_kira',r.peer='')
                     FROM memory_relationship_edges r JOIN memory_jobs j USING(job_id)
                     JOIN live_memory_episodes e ON e.id=r.episode_id
                     JOIN searchable_memory_events src ON src.seq=r.source_seq".into(),

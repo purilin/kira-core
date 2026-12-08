@@ -567,9 +567,14 @@ async function saveMemoryConsole(path, method, body, message, control) {
 function relationNodes(edge) {
   const scope = [edge.client_id, edge.account, edge.conversation];
   const actor = edge.actor_person ? ["person", edge.actor_person] : [...scope, "actor", edge.actor];
-  const peer = edge.peer_person ? ["person", edge.peer_person]
+  const peer = edge.with_kira ? ["assistant", "kira"] : edge.peer_person ? ["person", edge.peer_person]
     : [...scope, edge.group_room ? "actor" : "peer", edge.peer];
   return [JSON.stringify(actor), JSON.stringify(peer)];
+}
+
+function relationshipLabel(edge) {
+  if (edge.episode_id != null) return edge.relation;
+  return { familiar: "熟人", invited_contact: "曾邀请主动联系" }[edge.relation] || edge.relation;
 }
 
 function renderRelationships(root) {
@@ -635,14 +640,15 @@ function renderRelationships(root) {
       });
       item.className = "library-row";
       item.setAttribute("aria-pressed", String(edge.id === page.selected));
-      item.append(el("strong", "", (edge.actor_name || edge.actor) + " → " + (edge.peer_name || edge.peer)), el("span", "badge neutral", edge.relation),
+      item.append(el("strong", "", (edge.actor_name || edge.actor) + " → " + (edge.peer_name || edge.peer)), el("span", "badge neutral", relationshipLabel(edge)),
         el("span", edge.confidence === "inferred" ? "badge warn" : "badge good",
           edge.confidence === "inferred" ? "推测" : "已确认"), el("small", "", scopeLabel(edge)));
       list.append(item);
     }
     if (!links.length) list.append(el("p", "timeline-empty", "这里会显示选中节点的关联。"));
     panel.replaceChildren(header, list);
-    if (selected) panel.append(renderEdgeEditor(selected));
+    if (selected?.episode_id != null) panel.append(renderEdgeEditor(selected));
+    else if (selected) panel.append(el("p", "editor-time", "此关系来自会话历史 · 来源事件 #" + selected.source_seq));
     if (state.config.can_write) {
       const create = el("details", "new-edge");
       create.open = Boolean(memoryConsole.pendingEpisode);
@@ -662,11 +668,12 @@ function renderEdgeEditor(edge, episodeId = null) {
   origin.maxLength = 19;
   origin.required = true;
   if (!edge) form.append(labeledControl("来源情景 ID", origin));
-  const peer = editorInput(edge?.peer ?? "", { maxLength: edge?.group_room ? 256 : 64, placeholder: edge?.group_room ? "群成员 ID" : "例如 小岚" });
+  const peer = editorInput(edge?.with_kira ? "Kira" : edge?.peer ?? "", { maxLength: edge?.group_room ? 256 : 64, placeholder: edge?.group_room ? "群成员 ID" : "例如 小岚" });
   const relation = editorInput(edge?.relation ?? "", { maxLength: 64, placeholder: "例如 一起维护项目" });
   peer.required = true;
   relation.required = true;
-  peer.disabled = relation.disabled = !state.config.can_write;
+  peer.disabled = !state.config.can_write || Boolean(edge?.with_kira);
+  relation.disabled = !state.config.can_write;
   form.append(labeledControl(edge?.group_room ? "关系对象 ID" : "关系对象", peer), labeledControl("关系", relation));
   if (edge) {
     form.append(el("p", "editor-time", "来源情景 #" + edge.episode_id + " · 事件 #" + edge.source_seq));
@@ -690,7 +697,7 @@ function renderEdgeEditor(edge, episodeId = null) {
     }));
     form.append(actions);
     form.addEventListener("input", () => {
-      memoryConsole.dirty = edge ? peer.value !== edge.peer || relation.value !== edge.relation
+      memoryConsole.dirty = edge ? (!edge.with_kira && peer.value !== edge.peer) || relation.value !== edge.relation
         : Boolean(peer.value || relation.value);
       save.disabled = !memoryConsole.dirty || memoryConsole.saving;
       if (confirm) confirm.disabled = memoryConsole.dirty || memoryConsole.saving;
@@ -698,7 +705,7 @@ function renderEdgeEditor(edge, episodeId = null) {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       if (save.disabled) return;
-      const content = { peer: peer.value, relation: relation.value };
+      const content = edge?.with_kira ? { relation: relation.value } : { peer: peer.value, relation: relation.value };
       if (edge) saveMemoryConsole("/memory/relationships/" + edge.id, "PATCH",
         { ...content, expected_revision: edge.revision }, "关系已更新。", save);
       else {

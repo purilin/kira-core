@@ -39,7 +39,10 @@ struct Fact {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Relationship {
+    #[serde(default)]
     peer: String,
+    #[serde(default)]
+    with_kira: bool,
     relation: String,
     source_seq: i64,
     #[serde(default)]
@@ -206,6 +209,48 @@ fn group_edge<'a>(
     })
 }
 
+fn kira_edge<'a>(
+    claim: &'a SemanticMemoryClaim,
+    edge: &'a Relationship,
+    sources: &[i64],
+) -> Option<GroupEdge<'a>> {
+    if !edge.peer.is_empty()
+        || edge.confidence != Confidence::Confirmed
+        || !sources.contains(&edge.source_seq)
+    {
+        return None;
+    }
+    let evidence = claim
+        .evidence
+        .iter()
+        .find(|item| item.seq == edge.source_seq)?;
+    let relation = grounded_excerpt(&evidence.text, &edge.relation)?;
+    let text = evidence.text.to_lowercase();
+    let label = relation.to_lowercase();
+    let names_kira = text.contains("kira") || text.contains("琪拉");
+    let addresses_kira = claim.direct
+        && ["你", "you ", "your "]
+            .iter()
+            .any(|word| text.contains(word));
+    let role = RELATION_CUES.iter().any(|word| label.contains(word))
+        || ["用户", "管理员", "user", "admin"]
+            .iter()
+            .any(|word| label.contains(word));
+    if relation.len() > 64 || !role || !(evidence.mentions_kira || names_kira || addresses_kira) {
+        return None;
+    }
+    let actor = evidence
+        .group
+        .as_ref()
+        .map_or(claim.actor.as_str(), |group| group.actor.as_str());
+    Some(GroupEdge {
+        actor,
+        peer: "",
+        relation,
+        supporting_name_seq: None,
+    })
+}
+
 async fn save_edge(
     conn: &mut SqliteConnection,
     job: i64,
@@ -359,16 +404,24 @@ impl Inbox {
             else {
                 continue;
             };
-            let group_relationship = item
-                .relationship
-                .as_ref()
-                .filter(|_| !direct)
-                .and_then(|edge| group_edge(claim, edge, &sources));
+            let group_relationship = item.relationship.as_ref().and_then(|edge| {
+                if edge.with_kira {
+                    kira_edge(claim, edge, &sources)
+                } else if !direct {
+                    group_edge(claim, edge, &sources)
+                } else {
+                    None
+                }
+            });
             let inferred = item
                 .relationship
                 .as_ref()
                 .is_some_and(|edge| edge.confidence == Confidence::Inferred);
-            if inferred && group_relationship.is_none() {
+            let with_kira = item
+                .relationship
+                .as_ref()
+                .is_some_and(|edge| edge.with_kira);
+            if (inferred || with_kira) && group_relationship.is_none() {
                 continue;
             }
             if let Some(seq) = group_relationship
@@ -389,14 +442,18 @@ impl Inbox {
                     sources.sort_unstable();
                 }
             }
-            let (topic, summary) = if inferred {
+            let (topic, summary) = if inferred || with_kira {
                 let edge = group_relationship
                     .as_ref()
                     .expect("validated inferred relationship");
                 let key = json!([edge.actor, edge.peer, sources]).to_string();
                 (
                     format!("relationship:{:x}", Sha256::digest(key)),
-                    "Group relationship impression (unconfirmed)",
+                    if with_kira {
+                        "Relationship with Kira"
+                    } else {
+                        "Group relationship impression (unconfirmed)"
+                    },
                 )
             } else {
                 (topic, summary)
@@ -418,7 +475,7 @@ impl Inbox {
                      ) RETURNING id")
                 .bind(claim.job_id).bind(&claim.actor).bind(topic).bind(summary)
                 .bind(item.importance).bind(if source_ms > 0 { source_ms } else { now_ms })
-                .bind(json!(sources).to_string()).bind(last).bind(inferred).bind(item.relationship.is_some()).fetch_optional(&mut *conn).await?
+                .bind(json!(sources).to_string()).bind(last).bind(inferred || with_kira).bind(item.relationship.is_some()).fetch_optional(&mut *conn).await?
             else { continue; };
             if let (Some(edge), Some(relationship)) = (group_relationship, &item.relationship) {
                 save_edge(
@@ -431,7 +488,7 @@ impl Inbox {
                 )
                 .await?;
             }
-            if inferred {
+            if inferred || with_kira {
                 continue;
             }
             if direct {
@@ -463,6 +520,7 @@ impl Inbox {
                         .await?;
                 }
                 if let Some(edge) = &item.relationship
+                    && !edge.with_kira
                     && let Some(source) = source_text(edge.source_seq)
                     && let Some(peer) = grounded_excerpt(source, &edge.peer)
                     && let Some(relation) = grounded_excerpt(source, &edge.relation)
@@ -661,7 +719,7 @@ impl Inbox {
                 "SELECT e.id,r.peer,r.relation,r.confidence FROM memory_relationship_edges r
                  JOIN live_memory_episodes e ON r.episode_id=e.id JOIN memory_jobs j ON j.job_id=r.job_id
                  WHERE j.client_id=? AND j.account=? AND j.conversation=? AND r.actor=? AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin
-                 AND instr(?,lower(r.peer))>0 ORDER BY r.source_seq DESC LIMIT 1")
+                 AND r.peer<>'' AND instr(?,lower(r.peer))>0 ORDER BY r.source_seq DESC LIMIT 1")
                 .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
                 .bind(actor).bind(&input).fetch_all(&self.0).await?;
             for (id, peer, relation, confidence) in rows {

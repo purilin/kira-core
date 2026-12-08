@@ -10,6 +10,15 @@ use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 use std::collections::BTreeMap;
 
+pub(super) fn mentions_kira(event: &Event) -> bool {
+    event.content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(32)
+        .any(|part| part["type"] == "mention" && part["actor"].as_str() == Some(&event.account))
+}
+
 pub(super) fn mentions(event: &Event) -> Vec<String> {
     event.content["parts"]
         .as_array()
@@ -129,6 +138,7 @@ pub(super) async fn prior_relationship_evidence(
                         seq,
                         text: text.into(),
                         group: None,
+                        mentions_kira: mentions_kira(&event),
                     },
                     event,
                 )
@@ -281,6 +291,8 @@ impl Inbox {
              ORDER BY (f.topic_key='dialogue.address') DESC, f.source_seq DESC LIMIT 24",
         ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
             .bind(&speakers).bind(now).bind(query).fetch_all(&mut *conn).await?;
+        let kira_relationships =
+            Self::kira_relationship_context(&mut conn, scope, &actors, true, deps).await?;
         let mut participants = Vec::new();
         let mut bytes_left = 900usize;
         for (actor, person, last_name, familiar) in known {
@@ -304,7 +316,8 @@ impl Inbox {
             }
             let name = name.map(|name| json!(name));
             participants.push(json!({"actor":actor,"name":name.as_ref().and_then(|name| bounded_description(name,96)),
-                "person_id":person,"spoke":participant.spoke,"familiar":familiar,"notes":notes}));
+                "person_id":person,"spoke":participant.spoke,"familiar":familiar,"notes":notes,
+                "relationship_to_kira":kira_relationships.get(&actor)}));
         }
         let edges: Vec<(i64, String, String, String, String)> = sqlx::query_as(
             "SELECT r.episode_id,r.actor,r.peer,r.relation,r.confidence FROM memory_relationship_edges r
@@ -324,7 +337,7 @@ impl Inbox {
             })
             .collect();
         let content: Value = json!({"participants":participants,"quotes":quotes,"reported_relationships":reported,
-            "usage":"Use current actor IDs to attribute each message. Familiarity and notes can guide tone. Confirmed means a person stated it or an operator verified it. Inferred means a tentative impression. Use it only as context and avoid stating it as fact. Bring up personal details only when useful in this room. If replying to a specific message and the reference helps, include its event ID as reply_to on message_send."});
+            "usage":"Use current actor IDs to attribute each message. Familiarity, relationship_to_kira and notes can guide tone. A missing relationship is unknown. Do not assume a closer relationship than the evidence supports. Confirmed means a person stated it or an operator verified it. Inferred means a tentative impression. Use it only as context and avoid stating it as fact. Bring up personal details only when useful in this room. If replying to a specific message and the reference helps, include its event ID as reply_to on message_send."});
         Ok(vec![HistoryItem {
             role: "group_participants",
             content,

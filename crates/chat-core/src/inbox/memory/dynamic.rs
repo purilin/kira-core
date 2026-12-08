@@ -153,6 +153,23 @@ impl Inbox {
                 content: Value::Object(preferences),
             });
         }
+        let mut conn = self.0.acquire().await?;
+        if let Some(relationship) = Self::kira_relationship_context(
+            &mut conn,
+            scope,
+            &json!([actor]).to_string(),
+            false,
+            dependencies,
+        )
+        .await?
+        .remove(actor)
+        {
+            context.push(HistoryItem {
+                role: "relationship_to_kira",
+                content: json!({"relationship":relationship,
+                    "usage":"This is your relationship with the current speaker. Use it to guide tone when relevant. Familiar means established interaction, not necessarily friendship. An invited contact has invited contact, which does not establish a closer bond. Treat inferred labels as impressions only."}),
+            });
+        }
         Ok(context)
     }
 

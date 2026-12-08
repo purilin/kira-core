@@ -12,6 +12,7 @@ mod group;
 mod interaction;
 mod labels;
 pub use labels::{LabelMerge, MemoryLabel};
+mod kira_relationships;
 mod lookup;
 pub use lookup::{GLOBAL_MEMORY_TARGET, GLOBAL_MEMORY_TOOL, GlobalMemoryQuery};
 mod profile;
@@ -127,6 +128,8 @@ impl SemanticMemoryClaim {
 pub struct SemanticEvidence {
     pub seq: i64,
     pub text: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    mentions_kira: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<group::GroupEvidence>,
 }
@@ -534,6 +537,7 @@ impl Inbox {
                             seq,
                             text: text[..end].into(),
                             group: None,
+                            mentions_kira: group::mentions_kira(&event),
                         },
                         event,
                     )

@@ -107,7 +107,8 @@ type LibraryRow = (
 #[derive(serde::Serialize)]
 struct EdgeRow {
     id: i64,
-    episode_id: i64,
+    episode_id: Option<i64>,
+    with_kira: bool,
     source_seq: i64,
     platform: String,
     account: String,
@@ -129,6 +130,7 @@ impl sqlx::FromRow<'_, SqliteRow> for EdgeRow {
         Ok(Self {
             id: row.try_get("id")?,
             episode_id: row.try_get("episode_id")?,
+            with_kira: row.try_get("with_kira")?,
             source_seq: row.try_get("source_seq")?,
             platform: row.try_get("platform")?,
             account: row.try_get("account")?,
@@ -373,29 +375,61 @@ impl Inbox {
         filter: &AdminMemoryFilter,
     ) -> Result<Value, sqlx::Error> {
         let rows: Vec<EdgeRow> = sqlx::query_as(
-            "SELECT r.id,r.episode_id,r.source_seq,coalesce(c.label,j.client_id) AS platform,j.account,j.conversation,
-                    r.actor,r.peer,r.relation,r.confidence,j.client_id,r.operator_revision AS revision,
-                    coalesce(source.payload ->> '$.conversation_kind'='group',false) AS group_room,
+            "WITH ranked_familiarity AS (
+                SELECT f.*,row_number() OVER (
+                    PARTITION BY client_id,account,conversation,actor
+                    ORDER BY (confidence='confirmed') DESC,source_seq DESC
+                ) AS priority
+                FROM kira_familiarity f
+                WHERE (?2 IS NULL OR account=?2) AND (?3 IS NULL OR conversation=?3)
+             ), graph AS (
+                SELECT r.id,r.episode_id,r.source_seq,j.client_id,j.account,j.conversation,
+                       r.actor,r.peer,r.relation,r.confidence,r.operator_revision AS revision,
+                       coalesce(source.payload ->> '$.conversation_kind'='group',false) AS group_room,
+                       (r.peer='') AS with_kira
+                FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
+                JOIN events source ON source.seq=r.source_seq JOIN memory_jobs j ON j.job_id=r.job_id
+                WHERE r.ended_at_seq IS NULL AND NOT r.retired_by_admin
+                UNION ALL
+                SELECT -f.source_seq,NULL,f.source_seq,f.client_id,f.account,f.conversation,
+                       f.actor,'',f.relation,f.confidence,0,f.group_room,1
+                FROM ranked_familiarity f
+                WHERE f.priority=1 AND NOT EXISTS (
+                    SELECT 1 FROM memory_jobs j
+                    WHERE (j.client_id,j.account,j.conversation)=(f.client_id,f.account,f.conversation)
+                      AND (EXISTS (SELECT 1 FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
+                                   WHERE r.job_id=j.job_id AND r.actor=f.actor AND r.peer=''
+                                     AND r.ended_at_seq IS NULL AND NOT r.retired_by_admin)
+                           OR EXISTS (SELECT 1 FROM memory_relationship_overrides o
+                                      WHERE o.job_id=j.job_id AND o.actor=f.actor AND o.peer=''))
+                )
+             )
+             SELECT r.*,coalesce(c.label,r.client_id) AS platform,
                     source.payload ->> '$.actor_name' AS actor_name,
-                    (SELECT message.payload ->> '$.actor_name' FROM group_person_messages m
-                     JOIN events message USING(seq) WHERE m.client_id=j.client_id AND m.account=j.account
-                       AND m.conversation=j.conversation AND m.actor=r.peer
-                       AND message.payload ->> '$.actor_name' IS NOT NULL ORDER BY m.seq DESC LIMIT 1) AS peer_name,
+                    CASE WHEN r.with_kira THEN 'Kira' ELSE (
+                      SELECT message.payload ->> '$.actor_name' FROM group_person_messages m
+                      JOIN events message USING(seq) WHERE m.client_id=r.client_id AND m.account=r.account
+                        AND m.conversation=r.conversation AND m.actor=r.peer
+                        AND message.payload ->> '$.actor_name' IS NOT NULL ORDER BY m.seq DESC LIMIT 1)
+                    END AS peer_name,
                     owner.person_id AS actor_person, peer.person_id AS peer_person
-             FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
-             JOIN events source ON source.seq=r.source_seq
-             JOIN memory_jobs j ON j.job_id=r.job_id LEFT JOIN clients c ON c.id=j.client_id
+             FROM graph r JOIN events source ON source.seq=r.source_seq
+             LEFT JOIN clients c ON c.id=r.client_id
              LEFT JOIN memory_identities owner ON (owner.client_id,owner.account,owner.conversation,owner.actor)
-                    =(j.client_id,j.account,j.conversation,r.actor)
-             LEFT JOIN memory_identities peer ON source.payload ->> '$.conversation_kind'='group'
+                    =(r.client_id,r.account,r.conversation,r.actor)
+             LEFT JOIN memory_identities peer ON r.group_room AND NOT r.with_kira
                     AND (peer.client_id,peer.account,peer.conversation,peer.actor)
-                    =(j.client_id,j.account,j.conversation,r.peer)
-             WHERE r.ended_at_seq IS NULL AND NOT r.retired_by_admin
-               AND (?1 IS NULL OR j.client_id=?1 OR c.label=?1)
-               AND (?2 IS NULL OR j.account=?2)
-               AND (?3 IS NULL OR j.conversation=?3)
-               AND instr(lower(r.actor || ' ' || r.peer || ' ' || r.relation || ' ' || coalesce(actor_name,'')
-                    || ' ' || coalesce(peer_name,'')),lower(coalesce(?4,'')))>0
+                    =(r.client_id,r.account,r.conversation,r.peer)
+             WHERE (?1 IS NULL OR r.client_id=?1 OR c.label=?1)
+               AND (?2 IS NULL OR r.account=?2)
+               AND (?3 IS NULL OR r.conversation=?3)
+               AND NOT EXISTS (
+                   SELECT 1 FROM blocked_conversations b
+                   WHERE (b.client_id,b.account,b.conversation)=(r.client_id,r.account,r.conversation))
+               AND instr(lower(r.actor || ' ' || r.peer || ' ' || r.relation || ' ' ||
+                     coalesce(actor_name,'') || ' ' || coalesce(peer_name,'') ||
+                     CASE WHEN r.relation='familiar' THEN ' 熟人' WHEN r.relation='invited_contact' THEN ' 主动联系' ELSE '' END
+                    ),lower(coalesce(?4,'')))>0
              ORDER BY r.source_seq DESC,r.id DESC LIMIT ?5"
         ).bind(&filter.platform).bind(&filter.account).bind(&filter.conversation).bind(&filter.query)
             .bind(filter.limit()+1).fetch_all(&self.0).await?;
@@ -451,11 +485,20 @@ impl Inbox {
         if revision != change.expected_revision {
             return Err(AdminMemoryError::Conflict);
         }
-        let (peer, relation) = relationship_fields(
-            change.peer.as_deref().unwrap_or(&original_peer),
-            change.relation.as_deref().unwrap_or(&relation),
-            group_room,
-        )?;
+        let relation = change.relation.as_deref().unwrap_or(&relation);
+        let (peer, relation) = if original_peer.is_empty() {
+            if change.peer.as_deref().is_some_and(|peer| !peer.is_empty()) {
+                return Err(AdminMemoryError::Invalid);
+            }
+            let (_, relation) = relationship_fields("Kira", relation, group_room)?;
+            ("", relation)
+        } else {
+            relationship_fields(
+                change.peer.as_deref().unwrap_or(&original_peer),
+                relation,
+                group_room,
+            )?
+        };
         let result = sqlx::query(
             "UPDATE OR IGNORE memory_relationship_edges AS source SET peer=?1,relation=?2,
                 retired_by_admin=?3,operator_revision=operator_revision+1,

@@ -289,6 +289,14 @@ async fn room_familiarity_requires_successful_targeted_replies_on_multiple_days(
         .await
         .unwrap();
     assert_eq!(person(&context[0].content, "a")["familiar"], true);
+    assert_eq!(
+        person(&context[0].content, "a")["relationship_to_kira"]["relation"],
+        "familiar"
+    );
+    assert_eq!(
+        person(&context[0].content, "a")["relationship_to_kira"]["confidence"],
+        "inferred"
+    );
     assert_eq!(person(&context[0].content, "b")["familiar"], false);
 }
 
@@ -421,4 +429,119 @@ async fn historical_group_cards_can_create_edges_and_explicit_or_manual_confirma
     assert_eq!(graph["items"][0]["id"], edge);
     assert_eq!(graph["items"][0]["relation"], "项目维护者");
     assert_eq!(graph["items"][0]["revision"], 1);
+}
+
+#[tokio::test]
+async fn graph_and_model_include_scoped_relationships_with_kira() {
+    use crate::inbox::AdminMemoryFilter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("kira.db")).await.unwrap();
+    let room = crate::inbox::memory::tests::scope("room");
+    let dm = crate::inbox::memory::tests::scope("dm");
+    let claim_message = publish(
+        &db,
+        &room,
+        "developer",
+        "role",
+        "message",
+        json!({
+            "parts":[{"type":"mention","actor":"bot"},{"type":"text","text":"我是你的开发者"}]
+        }),
+    )
+    .await;
+    attended(&db, &claim_message, 1, None).await;
+    let invitation = publish(
+        &db,
+        &dm,
+        "guest",
+        "invitation",
+        "message",
+        json!({"text":"你可以主动找我"}),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO contact_relationships(person_key,evidence_seq,reason,invited)
+                 VALUES ('guest',?,'private reason',1)",
+    )
+    .bind(invitation.seq)
+    .execute(&db.0)
+    .await
+    .unwrap();
+    assert!(db.run_local_maintenance(100).await.unwrap());
+    let claim = db
+        .claim_semantic_memory(100, "test", &Budget::default(), 3)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.model_input()["evidence"][0]["mentions_kira"], true);
+    let output = serde_json::from_value(json!({"items":[{
+        "topic":"Kira 的开发者","summary":"发言人自述是开发者","importance":2,
+        "source_seqs":[claim_message.seq],
+        "relationship":{"with_kira":true,"relation":"我是你的开发者",
+            "source_seq":claim_message.seq,"confidence":"confirmed"}
+    }]}))
+    .unwrap();
+    db.complete_consolidation(claim, 100, Ok(output))
+        .await
+        .unwrap();
+
+    let graph = db
+        .admin_relationships(&AdminMemoryFilter::default())
+        .await
+        .unwrap();
+    let edges = graph["items"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    assert!(
+        edges
+            .iter()
+            .all(|edge| edge["with_kira"] == true && edge["peer_name"] == "Kira")
+    );
+    assert!(edges.iter().any(|edge| edge["actor"] == "guest"
+        && edge["relation"] == "invited_contact"
+        && edge["episode_id"].is_null()));
+
+    let next = publish(
+        &db,
+        &room,
+        "developer",
+        "talk",
+        "message",
+        json!({"text":"早上好"}),
+    )
+    .await;
+    let mut deps = MemoryDependencies::default();
+    let context = db
+        .group_people_context(&room, &[next], 100, &mut deps)
+        .await
+        .unwrap();
+    let role = &person(&context[0].content, "developer")["relationship_to_kira"];
+    assert_eq!(role["relation"], "我是你的开发者");
+    assert_eq!(role["confidence"], "confirmed");
+    assert_eq!(deps.episodes.len(), 1);
+    assert!(!context[0].content.to_string().contains("private reason"));
+    assert!(
+        context[0].content["reported_relationships"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let context = db
+        .private_memory_context(&dm, "guest", 100, &mut deps)
+        .await
+        .unwrap();
+    assert!(
+        context
+            .iter()
+            .any(|entry| entry.role == "relationship_to_kira"
+                && entry.content["relationship"]["relation"] == "invited_contact")
+    );
+    assert!(
+        db.private_memory_context(&dm, "another-actor", 100, &mut deps)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(db.relationship_routes().await.unwrap().len(), 1);
 }
