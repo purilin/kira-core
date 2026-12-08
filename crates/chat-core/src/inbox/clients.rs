@@ -1,7 +1,43 @@
 use super::Inbox;
 use crate::catalog::Scope;
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorScope {
+    #[default]
+    Conversation,
+    Account,
+}
 
 impl Inbox {
+    pub async fn set_actor_scope(
+        &self,
+        client: &str,
+        accounts: &HashSet<String>,
+        scope: ActorScope,
+    ) -> Result<(), sqlx::Error> {
+        let statement = match scope {
+            ActorScope::Account => {
+                "INSERT INTO account_actor_scopes(client_id,account)
+                 SELECT ?1,value FROM json_each(?2) WHERE true ON CONFLICT DO NOTHING"
+            }
+            ActorScope::Conversation => {
+                "DELETE FROM account_actor_scopes WHERE client_id=?1
+                 AND account IN (SELECT value FROM json_each(?2))"
+            }
+        };
+        sqlx::query(statement)
+            .bind(client)
+            .bind(
+                serde_json::to_string(accounts)
+                    .map_err(|error| sqlx::Error::Encode(error.into()))?,
+            )
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn issue(&self, id: &str, label: &str, digest: &str) -> Result<(), sqlx::Error> {
         sqlx::query("INSERT INTO clients VALUES (?, ?, ?)")
             .bind(id)

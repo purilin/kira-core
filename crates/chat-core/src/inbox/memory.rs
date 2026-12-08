@@ -257,9 +257,18 @@ impl Inbox {
                    SELECT 1 FROM eligible_group_familiarity g
                    WHERE (g.client_id,g.account,g.conversation,g.actor)
                      =(e.client_id,e.account,e.payload ->> '$.conversation',e.payload ->> '$.actor')
-                   UNION ALL SELECT 1 FROM memory_identities identity JOIN familiar_people known USING(person_id)
-                   WHERE (identity.client_id,identity.account,identity.conversation,identity.actor)
-                     =(e.client_id,e.account,e.payload ->> '$.conversation',e.payload ->> '$.actor')
+                   UNION ALL SELECT 1 FROM account_familiar_actors known
+                   WHERE (known.client_id,known.account,known.actor)
+                     =(e.client_id,e.account,e.payload ->> '$.actor')
+                   UNION ALL SELECT 1 FROM (
+                       SELECT coalesce(
+                         (SELECT person_id FROM memory_identities WHERE (client_id,account,conversation,actor)
+                            =(e.client_id,e.account,e.payload ->> '$.conversation',e.payload ->> '$.actor')),
+                         (SELECT person_id FROM account_actor_links WHERE (client_id,account,actor)
+                            =(e.client_id,e.account,e.payload ->> '$.actor'))
+                       ) AS person_id
+                   ) identity WHERE EXISTS (SELECT 1 FROM familiar_people known WHERE known.person_id=identity.person_id)
+                       OR EXISTS (SELECT 1 FROM account_familiar_people known WHERE known.person_id=identity.person_id)
                ) ELSE EXISTS (SELECT 1 FROM eligible_contact_relationships r
                    WHERE r.client_id=e.client_id AND r.account=e.account
                      AND r.conversation=e.payload ->> '$.conversation' AND r.actor=e.payload ->> '$.actor') END)

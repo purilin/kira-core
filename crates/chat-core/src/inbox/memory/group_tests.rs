@@ -57,6 +57,164 @@ fn person<'a>(context: &'a Value, actor: &str) -> &'a Value {
 }
 
 #[tokio::test]
+async fn account_actor_scope_reuses_familiarity_and_existing_bindings() {
+    use crate::inbox::{ActorScope, AdminMemoryFilter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("group.db");
+    let db = Inbox::open(&path).await.unwrap();
+    let dm = crate::inbox::memory::tests::scope("dm");
+    let room = Scope {
+        conversation: "room".into(),
+        ..dm.clone()
+    };
+    let other_account = Scope {
+        account: "other".into(),
+        ..room.clone()
+    };
+    let other_client = Scope {
+        client_id: "other-client".into(),
+        ..room.clone()
+    };
+    db.issue(&dm.client_id, "test", "token").await.unwrap();
+    db.issue(&other_client.client_id, "other", "other-token")
+        .await
+        .unwrap();
+    let private = publish(
+        &db,
+        &dm,
+        "alice",
+        "private",
+        "message",
+        json!({"text":"来找我聊天"}),
+    )
+    .await;
+    sqlx::query("INSERT INTO contact_relationships(person_key,evidence_seq,reason,invited) VALUES('invited',?1,'test',1)")
+        .bind(private.seq).execute(&db.0).await.unwrap();
+    let is_familiar = |db: Inbox, scope: Scope| async move {
+        let event = publish(
+            &db,
+            &scope,
+            "alice",
+            "group-hello",
+            "message",
+            json!({"text":"你好"}),
+        )
+        .await;
+        let context = db
+            .group_people_context(&scope, &[event], 0, &mut MemoryDependencies::default())
+            .await
+            .unwrap();
+        person(&context[0].content, "alice")["familiar"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!is_familiar(db.clone(), room.clone()).await);
+    let accounts = [dm.account.clone(), other_account.account.clone()]
+        .into_iter()
+        .collect();
+    db.set_actor_scope(&dm.client_id, &accounts, ActorScope::Account)
+        .await
+        .unwrap();
+    db.set_actor_scope(&other_client.client_id, &accounts, ActorScope::Account)
+        .await
+        .unwrap();
+    drop(db);
+    let db = Inbox::open(&path).await.unwrap();
+    assert!(is_familiar(db.clone(), room.clone()).await);
+    assert!(!is_familiar(db.clone(), other_account).await);
+    assert!(!is_familiar(db.clone(), other_client.clone()).await);
+
+    let group_source = publish(
+        &db,
+        &room,
+        "alice",
+        "group-name",
+        "message",
+        json!({"text":"这里叫我小雨"}),
+    )
+    .await;
+    let proposal = super::super::MemoryProposal {
+        topic: "dialogue.address".into(),
+        value: "小雨".into(),
+        share_with_linked_dm: false,
+        ttl_days: None,
+    };
+    let mut conn = db.0.acquire().await.unwrap();
+    assert!(
+        Inbox::save_scoped_memory_fact(&mut conn, group_source.seq, &proposal, 1, true)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+    attended(&db, &group_source, 1, Some(json!({
+        "client_id":room.client_id,"account":room.account,"conversation":room.conversation,"reply_to":"group-name"
+    }))).await;
+    let next = publish(
+        &db,
+        &room,
+        "alice",
+        "group-next",
+        "message",
+        json!({"text":"又见面了"}),
+    )
+    .await;
+    attended(&db, &next, 2, Some(json!({
+        "client_id":room.client_id,"account":room.account,"conversation":room.conversation,"reply_to":"group-next"
+    }))).await;
+    sqlx::query("INSERT INTO group_familiarity(source_seq) VALUES (?)")
+        .bind(next.seq)
+        .execute(&db.0)
+        .await
+        .unwrap();
+    let graph = db
+        .admin_relationships(&AdminMemoryFilter::default())
+        .await
+        .unwrap();
+    let edges = graph["items"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    assert!(
+        edges
+            .iter()
+            .all(|edge| edge["account_actor"] == true && edge["actor"] == "alice")
+    );
+
+    for scope in [dm.clone(), other_client.clone()] {
+        let identity = MemoryIdentity {
+            scope,
+            actor: "alice".into(),
+        };
+        assert!(
+            db.link_memory_identity("alice-person", &identity)
+                .await
+                .unwrap()
+        );
+    }
+    let graph = db
+        .admin_relationships(&AdminMemoryFilter::default())
+        .await
+        .unwrap();
+    assert!(
+        graph["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| edge["actor_person"] == "alice-person")
+    );
+    assert!(is_familiar(db.clone(), other_client).await);
+
+    db.set_actor_scope(&dm.client_id, &accounts, ActorScope::Conversation)
+        .await
+        .unwrap();
+    let graph = db
+        .admin_relationships(&AdminMemoryFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(graph["items"][0]["account_actor"], false);
+    assert!(graph["items"][0]["actor_person"].is_null());
+}
+
+#[tokio::test]
 async fn group_evidence_distinguishes_same_names_and_reuses_bound_identity() {
     let dir = tempfile::tempdir().unwrap();
     let db = Inbox::open(&dir.path().join("group.db")).await.unwrap();

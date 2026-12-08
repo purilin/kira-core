@@ -120,6 +120,7 @@ struct EdgeRow {
     client_id: String,
     revision: i64,
     group_room: bool,
+    account_actor: bool,
     actor_name: Option<String>,
     peer_name: Option<String>,
     actor_person: Option<String>,
@@ -142,6 +143,7 @@ impl sqlx::FromRow<'_, SqliteRow> for EdgeRow {
             client_id: row.try_get("client_id")?,
             revision: row.try_get("revision")?,
             group_room: row.try_get("group_room")?,
+            account_actor: row.try_get("account_actor")?,
             actor_name: row.try_get("actor_name")?,
             peer_name: row.try_get("peer_name")?,
             actor_person: row.try_get("actor_person")?,
@@ -412,14 +414,21 @@ impl Inbox {
                         AND m.conversation=r.conversation AND m.actor=r.peer
                         AND message.payload ->> '$.actor_name' IS NOT NULL ORDER BY m.seq DESC LIMIT 1)
                     END AS peer_name,
-                    owner.person_id AS actor_person, peer.person_id AS peer_person
+                    (scope.account IS NOT NULL) AS account_actor,
+                    coalesce(owner.person_id,account_owner.person_id) AS actor_person,
+                    coalesce(peer.person_id,account_peer.person_id) AS peer_person
              FROM graph r JOIN events source ON source.seq=r.source_seq
              LEFT JOIN clients c ON c.id=r.client_id
+             LEFT JOIN account_actor_scopes scope ON (scope.client_id,scope.account)=(r.client_id,r.account)
              LEFT JOIN memory_identities owner ON (owner.client_id,owner.account,owner.conversation,owner.actor)
                     =(r.client_id,r.account,r.conversation,r.actor)
              LEFT JOIN memory_identities peer ON r.group_room AND NOT r.with_kira
                     AND (peer.client_id,peer.account,peer.conversation,peer.actor)
                     =(r.client_id,r.account,r.conversation,r.peer)
+             LEFT JOIN account_actor_links account_owner
+                    ON (account_owner.client_id,account_owner.account,account_owner.actor)=(r.client_id,r.account,r.actor)
+             LEFT JOIN account_actor_links account_peer ON r.group_room AND NOT r.with_kira
+                    AND (account_peer.client_id,account_peer.account,account_peer.actor)=(r.client_id,r.account,r.peer)
              WHERE (?1 IS NULL OR r.client_id=?1 OR c.label=?1)
                AND (?2 IS NULL OR r.account=?2)
                AND (?3 IS NULL OR r.conversation=?3)

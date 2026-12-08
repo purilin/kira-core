@@ -43,7 +43,7 @@ fn authenticated_websocket_preserves_receipts_across_session_replacement() {
     use tungstenite::{Message, client::IntoClientRequest};
     let url = format!("ws://{addr}/v1/connect");
     assert!(tungstenite::connect(&url).is_err());
-    let connect = || {
+    let connect = |actor_scope: Option<&str>| {
         let mut request = url.as_str().into_client_request().unwrap();
         request.headers_mut().insert(
             "authorization",
@@ -55,16 +55,20 @@ fn authenticated_websocket_preserves_receipts_across_session_replacement() {
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
         }
+        let mut frame = serde_json::json!({"type":"hello","version":1,"accounts":["a"]});
+        if let Some(scope) = actor_scope {
+            frame["actor_scope"] = serde_json::json!(scope);
+        }
         socket
-            .send(Message::Text(
-                r#"{"type":"hello","version":1,"accounts":["a"]}"#.into(),
-            ))
+            .send(Message::Text(frame.to_string().into()))
             .unwrap();
         let hello = socket.read().unwrap().into_text().unwrap();
-        assert!(hello.contains("hello_ack"), "{hello}");
+        let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        assert_eq!(hello["type"], "hello_ack");
+        assert_eq!(hello["actor_scope"], actor_scope.unwrap_or("conversation"));
         socket
     };
-    let mut socket = connect();
+    let mut socket = connect(Some("account"));
     let event = r#"{"type":"event","account":"a","conversation":"room","external_event_id":"1","kind":"message","actor":"test","content":{}}"#;
     let bad = r#"{"type":"event","account":"a","conversation":"room","external_event_id":"bad","kind":"message","content":{}}"#;
     socket.send(Message::Text(bad.into())).unwrap();
@@ -75,7 +79,7 @@ fn authenticated_websocket_preserves_receipts_across_session_replacement() {
     assert!(first.to_text().unwrap().contains("receipt"));
     socket.send(Message::Text(event.into())).unwrap();
     assert_eq!(first, socket.read().unwrap());
-    let mut replacement = connect();
+    let mut replacement = connect(None);
     match socket.read() {
         Ok(Message::Close(_))
         | Err(

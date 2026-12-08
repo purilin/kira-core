@@ -12,6 +12,10 @@
 {"type":"hello","version":1,"accounts":["bot"],"tools":["message.send"]}
 ```
 
+如果一个登录账号下的 `actor` 在私聊和各群之间都稳定且唯一，可以在 `hello` 添加 `"actor_scope":"account"`。请在消息和 mention 段使用同一套 ID。Core 在 `hello_ack.actor_scope` 回显设置，并按 `(client_id, account, actor)` 合并关系图节点与识别群内熟人，已有记录也会生效。省略字段等同于 `"conversation"`。设置会为本次声明的账号保留，直到该账号收到新的声明。
+
+已有的手动身份绑定仍可关联不同账号或平台。同一个账号内的 ID 若出现相互冲突的手动绑定，Core 保留各会话里的手动绑定，未绑定的会话使用账号内节点。普通会话记忆的可见范围、工具权限和主动联系资格继续按原规则处理。
+
 ```json
 {"type":"event","account":"bot","conversation":"team","external_event_id":"42","kind":"message","actor":"alice","hint":"interactive","delivery":"conversational","conversation_kind":"group","content":{"text":"先等等，我再补一条"}}
 ```

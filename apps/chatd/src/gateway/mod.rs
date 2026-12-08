@@ -22,7 +22,7 @@ use chat_core::{
     catalog::{Scope, ToolSpec, matches_schema},
     config::Config,
     event::{Delivery, Event, Hint},
-    inbox::Inbox,
+    inbox::{ActorScope, Inbox},
     media::{ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN},
     plugin::PluginRegistry,
     turn::ActionStatus,
@@ -34,13 +34,14 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct Gateway {
     inbox: Inbox,
     platforms: PlatformSessions,
+    registrations: Arc<Mutex<()>>,
     plugins: Arc<PluginRegistry>,
     downloads: files::Downloads,
     settings: tokio::sync::watch::Receiver<Config>,
@@ -58,6 +59,7 @@ pub(crate) fn router(
         .with_state(Gateway {
             inbox,
             platforms,
+            registrations: Arc::default(),
             plugins,
             downloads: files::Downloads::default(),
             settings,
@@ -70,6 +72,8 @@ enum Frame {
     Hello {
         version: u32,
         accounts: HashSet<String>,
+        #[serde(default)]
+        actor_scope: ActorScope,
         #[serde(default)]
         tools: HashSet<String>,
         #[serde(default)]
@@ -178,6 +182,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let Ok(Frame::Hello {
         version: 1,
         accounts,
+        actor_scope,
         tools,
         capabilities,
         media,
@@ -251,6 +256,22 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let (media_requests, mut pending_media) = mpsc::channel::<MediaDispatch>(MAX_IMAGES_PER_TURN);
     let mut uploads = HashMap::<Uuid, Upload>::new();
     let mut results = HashMap::<i64, PendingResult>::new();
+    // Apply the durable declaration in the same order as session replacement.
+    let registration = gateway.registrations.lock().await;
+    if let Err(error) = gateway
+        .inbox
+        .set_actor_scope(&client, &accounts, actor_scope)
+        .await
+    {
+        drop(registration);
+        tracing::warn!(event = "adapter.actor_scope_failed", client_id = %client, %error);
+        send(
+            &mut socket,
+            json!({"type":"error","code":"storage_unavailable"}),
+        )
+        .await;
+        return;
+    }
     gateway
         .platforms
         .register(
@@ -271,7 +292,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             },
         )
         .await;
-    let mut ack = json!({"type":"hello_ack","version":1,"client_id":client});
+    drop(registration);
+    let mut ack =
+        json!({"type":"hello_ack","version":1,"client_id":client,"actor_scope":actor_scope});
     if !tools.contains("message.send") {
         message_send = MessageSendCapabilities::default();
     }

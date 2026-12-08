@@ -566,9 +566,12 @@ async function saveMemoryConsole(path, method, body, message, control) {
 
 function relationNodes(edge) {
   const scope = [edge.client_id, edge.account, edge.conversation];
-  const actor = edge.actor_person ? ["person", edge.actor_person] : [...scope, "actor", edge.actor];
+  const actorKey = (actor) => edge.account_actor
+    ? ["account-actor", edge.client_id, edge.account, actor]
+    : [...scope, "actor", actor];
+  const actor = edge.actor_person ? ["person", edge.actor_person] : actorKey(edge.actor);
   const peer = edge.with_kira ? ["assistant", "kira"] : edge.peer_person ? ["person", edge.peer_person]
-    : [...scope, edge.group_room ? "actor" : "peer", edge.peer];
+    : edge.group_room ? actorKey(edge.peer) : [...scope, "peer", edge.peer];
   return [JSON.stringify(actor), JSON.stringify(peer)];
 }
 
@@ -592,7 +595,7 @@ function renderRelationships(root) {
   header.append(title, controls);
   const stage = el("div", "graph-stage");
   const canvas = el("canvas", "relation-canvas", "会话关系。可在右侧列表选择并编辑关系。");
-  canvas.setAttribute("aria-label", "关系图谱，拖动平移，滚轮缩放，点选节点查看关联");
+  canvas.setAttribute("aria-label", "关系图谱，拖动节点调整位置，拖动空白处平移，滚轮缩放，点选节点查看关联");
   stage.append(canvas);
   if (!page.items.length) {
     const enabled = Number(state.config.effective?.["memory.semantic_calls_per_day"]);
@@ -743,15 +746,23 @@ function createRelationshipScene(canvas, items, select) {
   const nodes = [...byId.values()];
   arrange(nodes, links);
   const radius = (node) => 6 + Math.min(node.degree, 5) * 1.4;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let tug = null, settleFrame = 0;
   let width = 1, height = 1, ratio = 1, scale = 1;
   let pan = { x: 0, y: 0 }, focus = null, hover = null, dragging = null;
 
-  const screen = (node) => ({ x: width / 2 + pan.x + node.x * scale, y: height / 2 + pan.y + node.y * scale });
+  function screen(node) {
+    const pulled = tug?.neighbors.has(node);
+    return {
+      x: width / 2 + pan.x + node.x * scale + (pulled ? tug.x : 0),
+      y: height / 2 + pan.y + node.y * scale + (pulled ? tug.y : 0),
+    };
+  }
   function draw() {
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.clearRect(0, 0, width, height);
     const colors = getComputedStyle(canvas);
-    const active = hover || focus;
+    const active = dragging?.node?.id || hover || focus;
     const related = new Set(active ? [active] : []);
     for (const [from, to, inferred] of links) {
       const highlight = from.id === active || to.id === active;
@@ -801,10 +812,11 @@ function createRelationshipScene(canvas, items, select) {
     draw();
   }
   function fit() {
-    pan = { x: 0, y: 0 };
-    const horizontal = Math.max(40, ...nodes.map((node) => Math.abs(node.x)));
-    const vertical = Math.max(40, ...nodes.map((node) => Math.abs(node.y)));
-    scale = Math.max(.15, Math.min(1.45, (width - 92) / (2 * horizontal), (height - 80) / (2 * vertical)));
+    const xs = nodes.map((node) => node.x), ys = nodes.map((node) => node.y);
+    const left = Math.min(0, ...xs), right = Math.max(0, ...xs);
+    const top = Math.min(0, ...ys), bottom = Math.max(0, ...ys);
+    scale = Math.max(.15, Math.min(1.45, (width - 92) / Math.max(80, right - left), (height - 80) / Math.max(80, bottom - top)));
+    pan = { x: -(left + right) * scale / 2, y: -(top + bottom) * scale / 2 };
     draw();
   }
   function zoom(factor, x = width / 2, y = height / 2) {
@@ -825,40 +837,86 @@ function createRelationshipScene(canvas, items, select) {
     const box = canvas.getBoundingClientRect();
     return { x: event.clientX - box.left, y: event.clientY - box.top };
   }
+  function clearTug() {
+    cancelAnimationFrame(settleFrame);
+    settleFrame = 0;
+    tug = null;
+  }
+  function settleTug() {
+    if (!tug || reducedMotion.matches) {
+      clearTug();
+      draw();
+      return;
+    }
+    const initial = tug;
+    const start = performance.now();
+    const tick = (now) => {
+      const remaining = Math.max(0, 1 - (now - start) / 200) ** 3;
+      tug = remaining ? { neighbors: initial.neighbors, x: initial.x * remaining, y: initial.y * remaining } : null;
+      draw();
+      settleFrame = remaining ? requestAnimationFrame(tick) : 0;
+    };
+    settleFrame = requestAnimationFrame(tick);
+  }
   canvas.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || dragging) return;
+    clearTug();
     const point = cursor(event);
-    dragging = { ...point, motion: false, start: { ...pan } };
+    const node = hit(point.x, point.y);
+    const neighbors = new Set();
+    if (node && !reducedMotion.matches) {
+      for (const [from, to] of links) {
+        if (from === node && to !== node) neighbors.add(to);
+        if (to === node && from !== node) neighbors.add(from);
+      }
+    }
+    dragging = { ...point, pointer: event.pointerId, node, neighbors, motion: false, start: node ? { x: node.x, y: node.y } : { ...pan } };
     canvas.setPointerCapture(event.pointerId);
+    draw();
   });
   canvas.addEventListener("pointermove", (event) => {
     const point = cursor(event);
     if (dragging) {
+      if (dragging.pointer !== event.pointerId) return;
       const dx = point.x - dragging.x, dy = point.y - dragging.y;
       if (Math.hypot(dx, dy) > 3) dragging.motion = true;
       if (dragging.motion) {
-        pan = { x: dragging.start.x + dx, y: dragging.start.y + dy };
+        if (dragging.node) {
+          dragging.node.x = dragging.start.x + dx / scale;
+          dragging.node.y = dragging.start.y + dy / scale;
+          if (dragging.neighbors.size) {
+            const pull = Math.min(.17, 14 / Math.hypot(dx, dy));
+            tug = { neighbors: dragging.neighbors, x: dx * pull, y: dy * pull };
+          }
+        } else {
+          pan = { x: dragging.start.x + dx, y: dragging.start.y + dy };
+        }
         draw();
       }
     } else {
       const selected = hit(point.x, point.y)?.id || null;
       if (selected !== hover) {
         hover = selected;
-        canvas.classList.toggle("has-node", Boolean(hover));
         draw();
       }
     }
   });
-  canvas.addEventListener("pointerup", (event) => {
+  function finishDrag(event) {
+    if (dragging?.pointer !== event.pointerId) return;
     const point = cursor(event);
-    const clicked = dragging && !dragging.motion ? hit(point.x, point.y) : null;
+    const picked = event.type === "pointerup" ? hit(point.x, point.y) : null;
+    const clicked = !dragging.motion && picked === dragging.node ? picked : null;
     dragging = null;
+    hover = event.pointerType === "mouse" ? picked?.id || null : null;
     if (clicked) select(clicked.id);
-  });
-  canvas.addEventListener("pointercancel", () => { dragging = null; });
+    settleTug();
+  }
+  canvas.addEventListener("pointerup", finishDrag);
+  canvas.addEventListener("lostpointercapture", finishDrag);
   canvas.addEventListener("pointerleave", () => { hover = null; draw(); });
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
+    if (dragging) return;
     const point = cursor(event);
     zoom(Math.exp(-Math.max(-100, Math.min(100, event.deltaY)) * .004), point.x, point.y);
   }, { passive: false });
@@ -870,7 +928,7 @@ function createRelationshipScene(canvas, items, select) {
   return {
     zoom, reset: fit,
     highlight(id) { focus = id; draw(); },
-    destroy() { resize.disconnect(); window.removeEventListener("console-theme", draw); },
+    destroy() { clearTug(); resize.disconnect(); window.removeEventListener("console-theme", draw); },
   };
 }
 

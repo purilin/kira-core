@@ -293,7 +293,6 @@ dialog label { display: block; margin: 15px 0 6px; font-weight: 620; }
 .graph-stage { height: clamp(350px, 58vh, 680px); position: relative; background: radial-gradient(var(--border) 1px, transparent 1px) var(--canvas); background-size: 17px 17px; }
 .relation-canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .relation-canvas:active { cursor: grabbing; }
-.relation-canvas.has-node { cursor: pointer; }
 .graph-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: var(--muted); }
 .graph-legend { padding: 12px 15px; gap: 13px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
 .graph-legend > span { display: inline-flex; align-items: center; gap: 5px; }

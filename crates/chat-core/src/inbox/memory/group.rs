@@ -255,15 +255,22 @@ impl Inbox {
         }
         let actors = json!(order).to_string();
         let known: Vec<(String, Option<String>, Option<String>, bool)> = sqlx::query_as(
-            "SELECT actor.value, identity.person_id,
+            "SELECT actor.value, coalesce(identity.person_id,account_identity.person_id) AS person_id,
                  (SELECT e.payload ->> '$.actor_name' FROM group_person_messages m JOIN events e USING(seq)
                   WHERE m.client_id=?1 AND m.account=?2 AND m.conversation=?3 AND m.actor=actor.value
                     AND e.payload ->> '$.actor_name' IS NOT NULL ORDER BY m.seq DESC LIMIT 1),
-                 (EXISTS (SELECT 1 FROM familiar_people known WHERE known.person_id=identity.person_id)
+                 (EXISTS (SELECT 1 FROM familiar_people known
+                    WHERE known.person_id=coalesce(identity.person_id,account_identity.person_id))
+                  OR EXISTS (SELECT 1 FROM account_familiar_people known
+                    WHERE known.person_id=coalesce(identity.person_id,account_identity.person_id))
+                  OR EXISTS (SELECT 1 FROM account_familiar_actors known
+                    WHERE (known.client_id,known.account,known.actor)=(?1,?2,actor.value))
                   OR EXISTS (SELECT 1 FROM eligible_group_familiarity r
                     WHERE (r.client_id,r.account,r.conversation,r.actor)=(?1,?2,?3,actor.value)))
              FROM json_each(?4) actor LEFT JOIN memory_identities identity
-               ON (identity.client_id,identity.account,identity.conversation,identity.actor)=(?1,?2,?3,actor.value)",
+               ON (identity.client_id,identity.account,identity.conversation,identity.actor)=(?1,?2,?3,actor.value)
+             LEFT JOIN account_actor_links account_identity
+               ON (account_identity.client_id,account_identity.account,account_identity.actor)=(?1,?2,actor.value)",
         ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
             .bind(&actors).fetch_all(&mut *conn).await?;
         let query = batch
