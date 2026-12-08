@@ -87,6 +87,7 @@ pub(crate) struct MemoryDependencies {
     pub(crate) admin_revision: i64,
     pub(crate) guidance: Option<i64>,
     pub(crate) observations: Vec<i64>,
+    pub(crate) self_activity: Vec<i64>,
     pub(crate) facts: Vec<i64>,
     pub(crate) summary: Option<(i64, i64)>,
     pub(crate) episodes: Vec<i64>,
@@ -810,6 +811,13 @@ impl Inbox {
                 .execute(&mut *conn)
                 .await?;
         }
+        for activity in &dependencies.self_activity {
+            sqlx::query("INSERT OR IGNORE INTO turn_self_activity_sources VALUES (?,?)")
+                .bind(turn_id)
+                .bind(activity)
+                .execute(&mut *conn)
+                .await?;
+        }
         if !dependencies.facts.is_empty() || !dependencies.episodes.is_empty() {
             Self::record_admin_memory_snapshot(conn, turn_id, dependencies.admin_revision).await?;
         }
@@ -952,6 +960,7 @@ mod tests {
                 admin_revision: 0,
                 guidance: None,
                 observations: Vec::new(),
+                self_activity: Vec::new(),
                 facts: vec![cross[0].fact_id],
                 summary: None,
                 episodes: Vec::new(),

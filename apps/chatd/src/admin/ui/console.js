@@ -82,7 +82,7 @@ const descriptions = {
   "turn.max_model_calls": ["每轮模型调用上限", "包含最初回复和工具续步。", 1],
   "turn.max_tool_calls": ["每轮工具调用上限", "同一回合可处理的工具调用总数。", 1],
   "turn.max_visible_tools": ["模型可见工具上限", "每次模型请求最多附带的工具数。", 1],
-  "memory.cross_conversation_search": ["跨会话记忆查询", "开启后，所有会话都可以查询 Core 保存的跨平台聊天与记忆。"],
+  "memory.cross_conversation_search": ["跨会话记忆查询", "开启后，所有会话可查询跨平台聊天与记忆，私聊也能带入少量不含群名和正文的近期本人活动。"],
   "memory.semantic_calls_per_day": ["每日空闲整理额度", "计入总额度。设为 0 时关闭模型整理。", 0],
   "turn.history_items": ["近期历史条数", "加入回合上下文的最大条数。", 1, 64],
   "turn.history_bytes": ["近期历史字节数", "加入回合上下文的大小上限。", 1024, 65536],

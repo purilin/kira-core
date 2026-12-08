@@ -1,5 +1,8 @@
 use super::{GlobalMemoryQuery, Inbox, Position, SearchBounds};
-use crate::inbox::PendingEvent;
+use crate::{
+    context::HistoryItem,
+    inbox::{MemoryDependencies, PendingEvent},
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
@@ -62,6 +65,42 @@ impl Inbox {
             .await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn recent_own_activity(
+        &self,
+        current: &PendingEvent,
+        now_ms: i64,
+        timezone: &str,
+        deps: &mut MemoryDependencies,
+    ) -> Result<Option<HistoryItem>, sqlx::Error> {
+        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT a.id,a.kind,a.at_ms
+             FROM visible_self_activity a JOIN searchable_memory_events origin ON origin.seq=a.turn_id
+             WHERE a.at_ms BETWEEN ?1 AND ?2 AND a.turn_id<?3
+               AND origin.payload ->> '$.conversation_kind'='group'
+               AND (origin.client_id,origin.account,json_extract(origin.payload,'$.conversation'))
+                   =(a.client_id,a.account,a.conversation)
+               AND (a.client_id,a.account,a.conversation)<>(?4,?5,?6)
+             ORDER BY a.at_ms DESC,a.id DESC LIMIT 2",
+        ).bind(now_ms-3_600_000).bind(now_ms).bind(current.seq)
+            .bind(&current.client_id).bind(&current.event.account).bind(&current.event.conversation)
+            .fetch_all(&self.0).await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let entries: Vec<_> = rows
+            .into_iter()
+            .map(|(id, kind, at)| {
+                deps.self_activity.push(id);
+                json!({"action":kind,"setting":"another_group",
+                "time":crate::model::time_value(Some(at),"core_activity",timezone)})
+            })
+            .collect();
+        Ok(Some(HistoryItem {
+            role: "recent_own_activity",
+            content: json!(entries),
+        }))
     }
 
     pub(super) async fn search_self_activity(
@@ -168,14 +207,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activity_questions_offer_search_without_preloading_footprints() {
+    async fn activity_context_is_brief_opt_in_and_preserves_search_on_request() {
         use crate::{
             catalog::{Catalog, CatalogTool, EffectKind, Scope, ToolSpec},
             model::ModelRequest,
             turn::run_with_catalog,
         };
 
-        struct Inspect(bool);
+        struct Inspect {
+            search: bool,
+            activity: bool,
+        }
         impl ModelDriver for Inspect {
             async fn step(&self, _: &Event) -> Result<ModelStep, String> {
                 unreachable!()
@@ -187,10 +229,26 @@ mod tests {
                         .tools
                         .iter()
                         .any(|tool| tool.name == GLOBAL_MEMORY_TOOL),
-                    self.0
+                    self.search
                 );
+                let entry = request
+                    .context
+                    .history
+                    .iter()
+                    .find(|item| item.role == "recent_own_activity");
+                assert_eq!(entry.is_some(), self.activity);
+                if let Some(entry) = entry {
+                    assert_eq!(entry.content.as_array().unwrap().len(), 1);
+                    assert_eq!(entry.content[0]["action"], "viewed");
+                    assert_eq!(entry.content[0]["setting"], "another_group");
+                    assert!(!entry.content.to_string().contains("remote"));
+                }
                 assert!(!request.context.history.iter().any(|item| {
-                    item.role == "self_activity" || item.content.to_string().contains("活动测试群")
+                    item.content.to_string().contains("活动测试群")
+                        || item
+                            .content
+                            .to_string()
+                            .contains("An ordinary group message")
                 }));
                 Ok(ModelStep::default())
             }
@@ -245,9 +303,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        for (id, text, expected) in [
-            ("hello", "早上好", false),
-            ("recall", "你今天都做了些什么？", true),
+        let disabled = Catalog::default();
+        for (id, text, active_catalog, search, activity) in [
+            ("disabled", "早上好", &disabled, false, false),
+            ("hello", "你来了", &catalog, false, true),
+            ("recall", "你今天都做了些什么？", &catalog, true, true),
         ] {
             let event: Event = serde_json::from_value(json!({
                 "account":"account","conversation":"direct","actor":"viewer",
@@ -258,11 +318,11 @@ mod tests {
             inbox.publish("local", &event).await.unwrap();
             run_with_catalog(
                 &inbox,
-                &Inspect(expected),
+                &Inspect { search, activity },
                 &Budget::default(),
                 (&Turn::default(), &attention),
                 ("test", false),
-                &catalog,
+                active_catalog,
                 |_| std::future::ready(ActionStatus::Succeeded),
             )
             .await

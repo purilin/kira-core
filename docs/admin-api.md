@@ -64,7 +64,7 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
       "body":"与我讨论代码时直接讲结论，必要时再展开。"
     }
 
-通过管理配置或 TOML 修改 [memory].cross_conversation_search 可控制显式的全局记忆搜索。默认关闭，启用后模型可以查询 Core 保存的所有平台、账号和会话。该开关会向所有会话开放这项查询。
+通过管理配置或 TOML 修改 [memory].cross_conversation_search 可控制显式的全局记忆搜索。默认关闭，启用后模型可以查询 Core 保存的所有平台、账号和会话。该开关会向所有会话开放这项查询，也允许普通私聊带入最多两条近期本人群聊活动，字段仅为活动类型、时间和场景类别。
 
 
 ## 记忆库接口

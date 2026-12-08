@@ -709,13 +709,27 @@ where
             content: json!({"thought":text, "usage":"Something you previously wanted to bring up. Only mention it if it fits what the person is saying now."}),
         });
     }
+    let catalog = catalog_for.for_turn(&origin, &unread).await?;
+    if direct_chat
+        && !proactive
+        && catalog.tools.iter().any(|tool| {
+            tool.target.client_id == crate::inbox::GLOBAL_MEMORY_TARGET
+                && tool.spec.id == crate::inbox::GLOBAL_MEMORY_TOOL
+        })
+    {
+        recent.extend(
+            inbox
+                .recent_own_activity(&pending, now, &timezone, &mut memory_dependencies)
+                .await
+                .map_err(|err| err.to_string())?,
+        );
+    }
     let context = TurnContext {
         trigger: &pending.event,
         unread: &unread,
         history: &recent,
         timezone: &timezone,
     };
-    let catalog = catalog_for.for_turn(&origin, &unread).await?;
     let mut selection = resume_selection(&catalog, &exchanges);
     catalog.select_attachment_tools(&unread, &mut selection);
     let has_adapter = catalog.tools.iter().any(CatalogTool::is_adapter)
