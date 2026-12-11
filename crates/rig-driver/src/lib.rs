@@ -1,4 +1,5 @@
 mod google_acp;
+pub use google_acp::GoogleImageGenerator;
 pub use google_acp::google_acp_thinking_levels;
 mod prompts;
 mod request;

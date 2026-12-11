@@ -1,4 +1,6 @@
+mod image_generation;
 mod schema;
+pub use image_generation::{ImageGeneration, ImageProvider};
 pub use schema::*;
 mod social;
 pub use social::{ContactRoute, SocialContact};

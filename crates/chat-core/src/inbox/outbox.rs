@@ -337,6 +337,33 @@ impl Inbox {
         Ok(changed.rows_affected() == 1)
     }
 
+    pub async fn reserve_image_generation(
+        &self,
+        action_id: i64,
+        day: &str,
+        limit: u32,
+    ) -> Result<bool, sqlx::Error> {
+        let changed = sqlx::query(
+            "INSERT INTO image_generation_usage(action_id,utc_day)
+             SELECT action_id,?2 FROM actions WHERE action_id=?1 AND status='in_flight'
+               AND (SELECT count(*) FROM image_generation_usage WHERE utc_day=?2) < ?3
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(action_id)
+        .bind(day)
+        .bind(limit)
+        .execute(&self.0)
+        .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    pub async fn image_generation_used(&self, day: &str) -> Result<u32, sqlx::Error> {
+        sqlx::query_scalar("SELECT count(*) FROM image_generation_usage WHERE utc_day=?")
+            .bind(day)
+            .fetch_one(&self.0)
+            .await
+    }
+
     pub async fn record_action(&self, id: i64, status: &ActionStatus) -> Result<(), sqlx::Error> {
         if matches!(status, ActionStatus::Deferred) {
             return Ok(());
@@ -557,6 +584,56 @@ mod pacing_tests {
             .unwrap();
         assert_eq!(resumed.exchanges[0].results[0]["status"], "unknown");
         assert!(inbox.continuation(Some(ids[2].0)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn image_generation_quota_is_atomic_and_idempotent_by_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("quota.sqlite")).await.unwrap();
+        let event = serde_json::from_value(serde_json::json!({
+            "account":"bot","conversation":"room","actor":"alice","external_event_id":"draw",
+            "kind":"message","content":{"text":"draw"}
+        }))
+        .unwrap();
+        let seq = inbox.publish("client", &event).await.unwrap().seq;
+        sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES (?,'action_recorded')")
+            .bind(seq)
+            .execute(&inbox.0)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for ordinal in 0..3 {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO actions(event_seq,step_no,ordinal,payload,status)
+                    VALUES (?,0,?,'{}','in_flight') RETURNING action_id",
+            )
+            .bind(seq)
+            .bind(ordinal)
+            .fetch_one(&inbox.0)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let day = "2026-12-11";
+        let (a, b) = tokio::join!(
+            inbox.reserve_image_generation(ids[0], day, 1),
+            inbox.reserve_image_generation(ids[1], day, 1)
+        );
+        let a = a.unwrap();
+        assert_ne!(a, b.unwrap());
+        assert_eq!(inbox.image_generation_used(day).await.unwrap(), 1);
+        assert!(
+            !inbox
+                .reserve_image_generation(if a { ids[0] } else { ids[1] }, "2026-12-12", 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            inbox
+                .reserve_image_generation(ids[2], "2026-12-12", 1)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

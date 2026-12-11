@@ -16,6 +16,8 @@ pub(crate) struct ModelCredentials {
     auth: watch::Sender<GoogleAuth>,
     account_home: PathBuf,
     account_marker: PathBuf,
+    image_key_path: PathBuf,
+    image_key: watch::Sender<Option<Arc<str>>>,
     write_lock: Mutex<()>,
 }
 
@@ -47,11 +49,20 @@ impl ModelCredentials {
                 }
             }
         };
+        let mut filename = database.as_os_str().to_os_string();
+        filename.push(".image-key");
+        let image_key_path = PathBuf::from(filename);
+        let image_key = read_private(&image_key_path)
+            .ok()
+            .filter(|key| valid_key(key))
+            .map(Arc::from);
         Self {
             path,
             auth: watch::channel(value).0,
             account_home,
             account_marker,
+            image_key_path,
+            image_key: watch::channel(image_key).0,
             write_lock: Mutex::new(()),
         }
     }
@@ -62,6 +73,31 @@ impl ModelCredentials {
 
     pub(crate) fn auth(&self) -> GoogleAuth {
         self.auth.borrow().clone()
+    }
+
+    pub(crate) fn image_credentials(&self) -> (Option<Arc<str>>, &'static str) {
+        if let Some(key) = self.image_key.borrow().clone() {
+            return (Some(key), "stored_key");
+        }
+        if let Ok(key) = std::env::var("KIRA_IMAGE_API_KEY")
+            && valid_key(key.trim())
+        {
+            return (Some(Arc::from(key.trim())), "environment_key");
+        }
+        (None, "missing")
+    }
+
+    pub(crate) async fn save_image_key(&self, key: Option<Arc<str>>) -> io::Result<()> {
+        let _lock = self.write_lock.lock().await;
+        if let Some(value) = &key {
+            write_private(&self.image_key_path, value)?;
+        } else if let Err(error) = std::fs::remove_file(&self.image_key_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        self.image_key.send_replace(key);
+        Ok(())
     }
 
     pub(crate) async fn save(&self, key: Arc<str>) -> io::Result<()> {

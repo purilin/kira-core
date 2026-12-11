@@ -10,6 +10,7 @@ pub struct Config {
     pub config_version: u32,
     pub timezone: Option<String>,
     pub model: Model,
+    pub image_generation: super::ImageGeneration,
     pub persona: Persona,
     pub budget: Budget,
     pub memory: Memory,
@@ -31,6 +32,7 @@ impl Default for Config {
             config_version: 1,
             timezone: None,
             model: Model::default(),
+            image_generation: Default::default(),
             persona: Persona::default(),
             budget: Budget::default(),
             memory: Memory::default(),
@@ -264,6 +266,7 @@ impl Config {
         if config.config_version != 1 {
             return Err("config_version: supported version is 1".into());
         }
+        config.image_generation.validate()?;
         if config.budget.proactive_cloud_calls_per_day > config.budget.total_cloud_calls_per_day {
             return Err(
                 "budget.proactive_cloud_calls_per_day: exceeds the total cloud call limit".into(),

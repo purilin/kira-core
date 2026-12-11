@@ -41,3 +41,32 @@ pub(super) async fn update(
     tracing::info!(event = "model.credentials_updated", provider = "google_acp");
     Ok(Json(json!({"source":"stored_key"})))
 }
+
+pub(super) async fn image_status(State(state): State<AdminState>) -> ApiResponse {
+    Ok(Json(json!({"source":state.models.image_credentials().1})))
+}
+
+pub(super) async fn image_update(
+    State(state): State<AdminState>,
+    Json(input): Json<Update>,
+) -> ApiResponse {
+    let key = input.api_key.trim();
+    if !model_credentials::valid_key(key) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_api_key"));
+    }
+    state
+        .models
+        .save_image_key(Some(key.into()))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_key_save_failed"))?;
+    Ok(Json(json!({"source":"stored_key"})))
+}
+
+pub(super) async fn image_remove(State(state): State<AdminState>) -> ApiResponse {
+    state
+        .models
+        .save_image_key(None)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_key_save_failed"))?;
+    Ok(Json(json!({"source":state.models.image_credentials().1})))
+}

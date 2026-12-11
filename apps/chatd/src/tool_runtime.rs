@@ -26,6 +26,7 @@ pub(crate) struct ToolRuntime {
     workspace: Option<Arc<Workspace>>,
     image_cache: std::sync::Mutex<crate::platforms::image_cache::ImageCache>,
     search: Option<crate::web_search::WebSearch>,
+    drawing: crate::image_generation::Drawing,
     settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
     upload_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -37,12 +38,14 @@ impl ToolRuntime {
         plugins: Arc<PluginRegistry>,
         workspace: Option<Arc<Workspace>>,
         settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
+        credentials: Arc<crate::model_credentials::ModelCredentials>,
     ) -> Self {
         Self {
             inbox,
             platforms,
             plugins,
             search: crate::web_search::WebSearch::from_env(),
+            drawing: crate::image_generation::Drawing::new(credentials),
             settings,
             workspace,
             image_cache: Default::default(),
@@ -58,6 +61,27 @@ impl ToolRuntime {
         self.settings.borrow().memory.cross_conversation_search
     }
 
+    fn image_allowed(&self, client: &str, role: chat_core::permissions::Role) -> bool {
+        use chat_core::permissions::Mode;
+        let config = self.settings.borrow();
+        let policy = &config.permissions.internal;
+        let mut minimum = config.image_generation.min_role;
+        let mut role = role;
+        if policy.mode == Mode::Roles {
+            role = role.min(
+                policy
+                    .trusted_role_ceiling
+                    .get(client)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            if let Some(extra) = policy.min_role.get(crate::image_generation::TOOL) {
+                minimum = minimum.max(*extra);
+            }
+        }
+        config.image_generation.available() && role >= minimum
+    }
+
     async fn authorize_action(&self, action: &mut Action) -> bool {
         use crate::platforms::authorization::Check;
         use chat_core::permissions::{ActionAuthorization, Mode, Role};
@@ -67,6 +91,7 @@ impl ToolRuntime {
             target.client_id.starts_with("host:") || target.client_id.starts_with("plugin:");
         let policy = self.settings.borrow().permissions.internal.clone();
         let tool = action.tool.as_deref().unwrap_or("message.send");
+        let drawing = target.client_id == crate::image_generation::TARGET;
         let transfer = match (target.client_id.as_str(), tool) {
             (Workspace::TARGET, Workspace::UPLOAD) => Some(("file.upload", "workspace.read")),
             (Workspace::TARGET, Workspace::SAVE_ATTACHMENT) => {
@@ -84,7 +109,11 @@ impl ToolRuntime {
         ) else {
             return false;
         };
-        if !origin_managed && !target_managed && (!internal || policy.mode == Mode::Legacy) {
+        if !drawing
+            && !origin_managed
+            && !target_managed
+            && (!internal || policy.mode == Mode::Legacy)
+        {
             return true;
         }
         if !internal && origin != *actual_target {
@@ -130,6 +159,10 @@ impl ToolRuntime {
         } else {
             Role::Guest
         };
+        if drawing {
+            return tool == crate::image_generation::TOOL
+                && self.image_allowed(&origin.client_id, origin_role);
+        }
         if internal
             && (!policy.allows(&origin.client_id, origin_role, tool)
                 || transfer.is_some_and(|(_, permission)| {
@@ -222,6 +255,13 @@ impl ToolRuntime {
             .all(|plugin| plugin.before_tool(&action))
         {
             ActionStatus::Rejected
+        } else if action.client_id == crate::image_generation::TARGET {
+            let Some(workspace) = self.workspace.clone() else {
+                return ActionStatus::RejectedWith(json!({"code":"workspace_unavailable"}));
+            };
+            self.drawing
+                .run(&self.inbox, workspace, &self.settings, &action)
+                .await
         } else if action.client_id == "host:search" {
             let Some(search) = &self.search else {
                 return ActionStatus::Rejected;
@@ -661,6 +701,8 @@ impl CatalogProvider for ToolRuntime {
         for tool in catalog.tools {
             let allowed = if tool.target.client_id == GLOBAL_MEMORY_TARGET {
                 self.global_memory_enabled()
+            } else if tool.target.client_id == crate::image_generation::TARGET {
+                self.image_allowed(&scope.client_id, role)
             } else if tool.target.client_id.starts_with("host:")
                 || tool.target.client_id.starts_with("plugin:")
             {
@@ -784,6 +826,19 @@ impl CatalogProvider for ToolRuntime {
             }
         }
         if self.workspace.is_some() {
+            let drawing = self.settings.borrow().image_generation.clone();
+            if drawing.available() {
+                use crate::image_generation::{TARGET, TOOL, spec};
+                tools.push(CatalogTool {
+                    model_name: TOOL.into(),
+                    platform: "images".into(),
+                    target: Scope {
+                        client_id: TARGET.into(),
+                        ..scope.clone()
+                    },
+                    spec: spec(drawing.provider),
+                });
+            }
             let target = Scope {
                 client_id: Workspace::TARGET.into(),
                 ..scope.clone()
@@ -819,7 +874,10 @@ impl CatalogProvider for ToolRuntime {
                 || target.client_id.starts_with("plugin:")
                 || matches!(
                     target.client_id.as_str(),
-                    Workspace::TARGET | "host:history" | GLOBAL_MEMORY_TARGET
+                    Workspace::TARGET
+                        | "host:history"
+                        | GLOBAL_MEMORY_TARGET
+                        | crate::image_generation::TARGET
                 )
                 || targets.contains(&target)
             {
@@ -957,6 +1015,148 @@ mod tests {
     use chat_core::config::Config;
 
     #[tokio::test]
+    async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use chat_core::{
+            event::Event,
+            model::{ModelDriver, ModelRequest, ModelStep, RequestedCall},
+            permissions::Role,
+            turn::{run_outbox_once, run_with_catalog},
+        };
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct TestDriver(Mutex<Vec<String>>);
+        impl ModelDriver for TestDriver {
+            async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+                unreachable!()
+            }
+            async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+                if let Some(exchange) = request.exchanges.last() {
+                    let result = &exchange.results[0];
+                    let value = result["data"]["path"]
+                        .as_str()
+                        .or_else(|| result["data"]["code"].as_str())
+                        .unwrap();
+                    self.0.lock().unwrap().push(value.into());
+                    return Ok(ModelStep::default());
+                }
+                assert!(
+                    request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == crate::image_generation::TOOL)
+                );
+                Ok(ModelStep {
+                    calls: vec![RequestedCall {
+                        id: Some("draw".into()),
+                        name: crate::image_generation::TOOL.into(),
+                        arguments: Some(json!({"prompt":"blue heron","aspect_ratio":"3:2"})),
+                    }],
+                    ..ModelStep::default()
+                })
+            }
+        }
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(3, 2, image::Rgb([0, 100, 200]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = STANDARD.encode(png.into_inner());
+        let server = axum::Router::new().route("/v1/images/generations", axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+                let encoded = data.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer image-fixture-key");
+                    assert_eq!(body, json!({"model":"gpt-image-1","prompt":"blue heron","size":"1536x1024","n":1}));
+                    axum::Json(json!({"data":[{"b64_json":encoded}]}))
+                }
+            }
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("test.db");
+        let inbox = Inbox::open(&database).await.unwrap();
+        let credentials = Arc::new(crate::model_credentials::ModelCredentials::load(&database));
+        credentials
+            .save_image_key(Some("image-fixture-key".into()))
+            .await
+            .unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let config = Config::parse(&format!("[image_generation]\nenabled=true\nprovider='openai'\ndaily_limit=1\nbase_url='http://{addr}/v1'")).unwrap();
+        let (update, settings) = tokio::sync::watch::channel(config.clone());
+        let runtime = ToolRuntime::new(
+            inbox.clone(),
+            PlatformSessions::default(),
+            Arc::new(PluginRegistry::default()),
+            Some(workspace),
+            settings,
+            credentials,
+        );
+        let origin = Scope {
+            client_id: "adapter".into(),
+            account: "bot".into(),
+            conversation: "room".into(),
+        };
+        let event = |id| {
+            serde_json::from_value::<Event>(json!({
+            "account":"bot","conversation":"room","actor":"guest","conversation_kind":"direct",
+            "external_event_id":id,"kind":"message","hint":"wake","delivery":"immediate","content":{"text":"画一张图"}
+        })).unwrap()
+        };
+        let visible = |catalog: Catalog| {
+            catalog
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == crate::image_generation::TOOL)
+        };
+        assert!(!visible(
+            runtime.for_turn(&origin, &[event("before")]).await.unwrap()
+        ));
+        update.send_modify(|c| c.image_generation.min_role = Role::Guest);
+        let driver = TestDriver::default();
+        let day = time::OffsetDateTime::now_utc().date().to_string();
+        for id in ["first", "second"] {
+            inbox.publish(&origin.client_id, &event(id)).await.unwrap();
+            let run = || {
+                run_with_catalog(
+                    &inbox,
+                    &driver,
+                    &config.budget,
+                    (&config.turn, &config.attention),
+                    (&day, false),
+                    &runtime,
+                    |action| runtime.dispatch(action),
+                )
+            };
+            run().await.unwrap();
+            assert!(
+                run_outbox_once(&inbox, &runtime, &config.attention, |action| runtime
+                    .dispatch(action))
+                .await
+                .unwrap()
+            );
+            run().await.unwrap();
+        }
+        let results = driver.0.into_inner().unwrap();
+        assert!(results[0].starts_with("generated/"));
+        assert_eq!(
+            image::open(dir.path().join(&results[0])).unwrap().width(),
+            3
+        );
+        assert_eq!(results[1], "image_daily_limit");
+        assert_eq!(inbox.image_generation_used(&day).await.unwrap(), 1);
+        update.send_modify(|c| c.image_generation.enabled = false);
+        assert!(!visible(
+            runtime.for_turn(&origin, &[event("after")]).await.unwrap()
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn global_memory_is_discoverable_only_while_the_host_switch_is_on() {
         let dir = tempfile::tempdir().unwrap();
         let inbox = Inbox::open(&dir.path().join("state.sqlite3"))
@@ -965,7 +1165,16 @@ mod tests {
         let config = Config::default();
         let plugins = Arc::new(crate::plugins::registry(&config).unwrap());
         let (updates, settings) = tokio::sync::watch::channel(config);
-        let runtime = ToolRuntime::new(inbox, PlatformSessions::default(), plugins, None, settings);
+        let runtime = ToolRuntime::new(
+            inbox,
+            PlatformSessions::default(),
+            plugins,
+            None,
+            settings,
+            Arc::new(crate::model_credentials::ModelCredentials::load(
+                &dir.path().join("state.sqlite3"),
+            )),
+        );
         let origin = Scope {
             client_id: "unmanaged".into(),
             account: "a".into(),
@@ -1017,6 +1226,9 @@ mod tests {
             plugins,
             None,
             tokio::sync::watch::channel(config).1,
+            Arc::new(crate::model_credentials::ModelCredentials::load(
+                &dir.path().join("state.sqlite3"),
+            )),
         );
         let origin = Scope {
             client_id: "adapter".into(),

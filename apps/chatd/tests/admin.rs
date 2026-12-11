@@ -99,6 +99,8 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     assert!(!data.contains(READ) && !data.contains(WRITE));
     let initial: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(initial["can_write"], false);
+    assert_eq!(initial["effective"]["image_generation.enabled"], false);
+    assert_eq!(initial["image_generation_usage"]["used"], 0);
     assert!(initial["prompt_layers"]["conversation"]["group"].is_string());
     assert!(initial["prompt_layers"]["step"]["continuation"].is_string());
     assert!(initial["adapter_guidance"].is_null());
@@ -133,7 +135,9 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
             .header(header::IF_MATCH, revision.clone())
             .json(&json!({
                 "attention.pace_replies":false, "attention.group_sleep_minutes":5, "model.temperature":0.7,
-                "model.input_modalities":["text","image"], "server.write_action_timeout_secs":15
+                "model.input_modalities":["text","image"], "server.write_action_timeout_secs":15,
+                "image_generation.enabled": true, "image_generation.provider":"openai",
+                "image_generation.daily_limit":7, "image_generation.min_role":"user"
             }))
     };
     assert_eq!(
@@ -186,6 +190,54 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         config_after["configured"]["server.write_action_timeout_secs"],
         15
     );
+    let image_auth = format!("{admin}/images/credentials");
+    let key = json!({"api_key":"fixture-image-key"});
+    assert_eq!(
+        client
+            .put(&image_auth)
+            .bearer_auth(READ)
+            .json(&key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let saved: Value = client
+        .put(&image_auth)
+        .bearer_auth(WRITE)
+        .json(&key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved, json!({"source":"stored_key"}));
+    let source: Value = client
+        .get(&image_auth)
+        .bearer_auth(READ)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(source, saved);
+    let removed: Value = client
+        .delete(&image_auth)
+        .bearer_auth(WRITE)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(removed["source"], "stored_key");
     assert_eq!(
         patch().bearer_auth(WRITE).send().await.unwrap().status(),
         StatusCode::PRECONDITION_FAILED
@@ -240,6 +292,10 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         if result["pending_reload"] == false {
             assert_eq!(result["effective"]["attention.pace_replies"], false);
             assert_eq!(result["effective"]["attention.group_sleep_minutes"], 5);
+            assert_eq!(result["effective"]["image_generation.enabled"], true);
+            assert_eq!(result["effective"]["image_generation.provider"], "openai");
+            assert_eq!(result["effective"]["image_generation.daily_limit"], 7);
+            assert_eq!(result["effective"]["image_generation.min_role"], "user");
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

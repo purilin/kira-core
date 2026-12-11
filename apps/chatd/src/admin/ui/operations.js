@@ -22,6 +22,48 @@ function resetOperations() {
   logQuery = {};
 }
 
+function imageCredentials() {
+  const path = "/images/credentials";
+  const token = state.token;
+  const root = el("div", "model-credentials");
+  const status = el("p", "operation-status", "正在读取认证状态…");
+  status.setAttribute("role", "status");
+  const input = el("input", "field-input");
+  input.type = "password";
+  input.autocomplete = "new-password";
+  input.maxLength = 1024;
+  const save = button("保存 API Key", "secondary small", () => update("PUT", { api_key: input.value.trim() }));
+  const clear = button("移除已保存密钥", "secondary small", () => update("DELETE"));
+  clear.hidden = true;
+  save.disabled = true;
+  const sources = { stored_key: "已保存图像密钥", environment_key: "使用服务环境中的 KIRA_IMAGE_API_KEY", missing: "尚未配置图像密钥" };
+  function show(data) {
+    if (!root.isConnected || state.token !== token) return;
+    status.textContent = sources[data.source] || sources.missing;
+    clear.hidden = data.source !== "stored_key";
+  }
+  async function update(method, body) {
+    save.disabled = clear.disabled = input.disabled = true;
+    try {
+      const { data } = await request(path, { method, body, token });
+      input.value = "";
+      show(data);
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      input.disabled = clear.disabled = false;
+      save.disabled = !input.value.trim();
+    }
+  }
+  request(path, { token }).then(({ data }) => show(data)).catch(error => { status.textContent = error.message; });
+  root.append(status);
+  if (state.config.can_write) {
+    input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
+    root.append(labeledControl("图像 API Key", input), save, clear);
+  }
+  return root;
+}
+
 function googleCredentials() {
   const path = "/models/google-acp/credentials";
   const token = state.token;
@@ -477,6 +519,8 @@ async function showOverview() {
 
 const logNames = {
   "model.acp_thinking_level_unavailable": "所选思考强度不可用，已沿用模型当前档位",
+  "image.generated": "图像已生成并保存",
+  "image.generation_failed": "Antigravity 绘图失败",
   "adapter.connected": "适配器已连接", "action.dispatched": "已向平台派发动作", "turn.finished": "回合结束",
   "turn.failed": "回合处理失败", "model.configuration_failed": "模型配置无法使用", "config.effective": "配置已生效",
   "config.rejected": "配置加载失败", "config.reloaded": "配置已重载", "admin.config.patch": "管理台保存了配置",

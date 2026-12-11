@@ -11,6 +11,7 @@ use std::io::Write;
 use toml_edit::{DocumentMut, Item, Table};
 
 const PERSONA: &str = "persona.system_prompt";
+const IMAGE_ENDPOINT: &str = "image_generation.base_url";
 
 #[derive(Clone, Copy)]
 enum ValueType {
@@ -28,6 +29,46 @@ struct Field {
 }
 
 const FIELDS: &[Field] = &[
+    Field {
+        path: "image_generation.enabled",
+        kind: ValueType::Bool,
+        get: |c| json!(c.image_generation.enabled),
+    },
+    Field {
+        path: "image_generation.provider",
+        kind: ValueType::Text,
+        get: |c| json!(c.image_generation.provider),
+    },
+    Field {
+        path: "image_generation.daily_limit",
+        kind: ValueType::Integer,
+        get: |c| json!(c.image_generation.daily_limit),
+    },
+    Field {
+        path: "image_generation.min_role",
+        kind: ValueType::Text,
+        get: |c| json!(c.image_generation.min_role),
+    },
+    Field {
+        path: "image_generation.model",
+        kind: ValueType::Text,
+        get: |c| json!(c.image_generation.model),
+    },
+    Field {
+        path: "image_generation.agy_model",
+        kind: ValueType::Text,
+        get: |c| json!(c.image_generation.agy_model),
+    },
+    Field {
+        path: IMAGE_ENDPOINT,
+        kind: ValueType::Text,
+        get: |c| json!(c.image_generation.base_url),
+    },
+    Field {
+        path: "image_generation.timeout_secs",
+        kind: ValueType::Integer,
+        get: |c| json!(c.image_generation.timeout_secs),
+    },
     Field {
         path: "turn.max_visible_tools",
         kind: ValueType::Integer,
@@ -206,7 +247,7 @@ const FIELDS: &[Field] = &[
 fn values(config: &Config, can_write: bool) -> Map<String, Value> {
     FIELDS
         .iter()
-        .filter(|f| can_write || f.path != PERSONA)
+        .filter(|f| can_write || !matches!(f.path, PERSONA | IMAGE_ENDPOINT))
         .map(|field| (field.path.to_owned(), (field.get)(config)))
         .collect()
 }
@@ -248,10 +289,16 @@ pub(super) async fn view(
     } else {
         None
     };
+    let day = time::OffsetDateTime::now_utc().date().to_string();
+    let image_used = state
+        .inbox
+        .image_generation_used(&day)
+        .await
+        .map_err(ApiError::internal)?;
     let (active, active_revision) = &*state.active.borrow();
     let mut redacted = vec!["model.base_url", "environment_credentials"];
     if !access.can_write {
-        redacted.push(PERSONA);
+        redacted.extend([PERSONA, IMAGE_ENDPOINT]);
     }
     Ok(view_response(
         json!({
@@ -259,6 +306,7 @@ pub(super) async fn view(
             "configured":parsed.as_ref().map(|config| values(config, access.can_write)),
             "effective":values(active, access.can_write),
             "prompt_layers":rig_driver::chat_prompt_layers(),
+            "image_generation_usage":{"utc_day":day,"used":image_used,"workspace_enabled":active.workspace.enabled},
             "adapter_guidance":adapter_guidance,
             "configured_paths":configured_paths(&source),
             "can_write":access.can_write,
@@ -277,7 +325,7 @@ pub(super) async fn view(
 pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResponse {
     let defaults = Config::default();
     let items: Vec<_> = FIELDS.iter().map(|field| {
-        let secret = field.path == PERSONA && !access.can_write;
+        let secret = matches!(field.path, PERSONA | IMAGE_ENDPOINT) && !access.can_write;
         json!({
             "path":field.path,
             "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array",ValueType::Text=>"string" },

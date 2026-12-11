@@ -294,6 +294,7 @@ pub fn matches_schema(value: &Value, schema: &Value) -> bool {
 }
 
 pub const ATTACHMENT_SAVE: &str = "attachment_save";
+pub const IMAGE_GENERATE: &str = "image_generate";
 
 impl Catalog {
     pub(crate) fn select_attachment_tools(

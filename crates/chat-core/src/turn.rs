@@ -830,6 +830,20 @@ where
                 ][..],
             ),
             (
+                crate::catalog::IMAGE_GENERATE,
+                &[
+                    "画一",
+                    "画个",
+                    "画张",
+                    "绘制",
+                    "生成图",
+                    "做一张图",
+                    "draw ",
+                    "generate an image",
+                    "create an image",
+                ][..],
+            ),
+            (
                 "web_search",
                 &[
                     "联网",
@@ -852,6 +866,24 @@ where
                 selection.push(tool.clone());
             }
         }
+    }
+    if exchanges.last().is_some_and(|exchange| {
+        exchange
+            .calls
+            .iter()
+            .zip(&exchange.results)
+            .any(|(call, result)| {
+                call.name == crate::catalog::IMAGE_GENERATE && result["status"] == "succeeded"
+            })
+    }) && let Some(upload) = catalog
+        .tools
+        .iter()
+        .find(|tool| tool.spec.id == "workspace.upload")
+        && !selection
+            .iter()
+            .any(|tool| tool.model_name == upload.model_name)
+    {
+        selection.insert(0, upload.clone());
     }
     let mut remaining = config
         .turn
@@ -1171,15 +1203,20 @@ where
                 step_no
             );
         }
-        if decisions.iter().any(|decision| {
-            decision.request.name == crate::catalog::ATTACHMENT_SAVE
-                && matches!(decision.effect, Effect::External(_))
+        if let Some(status) = decisions.iter().find_map(|decision| {
+            if !matches!(decision.effect, Effect::External(_)) {
+                return None;
+            }
+            match decision.request.name.as_str() {
+                crate::catalog::ATTACHMENT_SAVE => Some(crate::model::AWAIT_ATTACHMENT_RESULT),
+                crate::catalog::IMAGE_GENERATE => Some(crate::model::AWAIT_IMAGE_RESULT),
+                _ => None,
+            }
         }) {
-            // The file can expire or be withdrawn during transfer. Let the next
-            // step compose its reply after receiving the real save result.
+            // Let the next step compose its reply after receiving the real file result.
             for decision in &mut decisions {
                 if matches!(decision.effect, Effect::Send(_)) {
-                    decision.effect = Effect::Failed(crate::model::AWAIT_ATTACHMENT_RESULT);
+                    decision.effect = Effect::Failed(status);
                 }
             }
         }

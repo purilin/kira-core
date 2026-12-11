@@ -15,6 +15,13 @@ pub(super) struct Client {
     output: BufReader<ChildStdout>,
     frame: Vec<u8>,
     next_id: u64,
+    image_tool: Option<ImageTool>,
+}
+
+struct ImageTool {
+    image_name: String,
+    id: Option<String>,
+    completed: bool,
 }
 
 impl Client {
@@ -24,7 +31,35 @@ impl Client {
             output: BufReader::new(child.stdout.take().ok_or("Google ACP stdout unavailable")?),
             frame: Vec::new(),
             next_id: 0,
+            image_tool: None,
         })
+    }
+
+    pub(super) async fn draw(
+        &mut self,
+        cwd: &str,
+        prompt: Value,
+        has_api_key: bool,
+        model: &str,
+        image_name: &str,
+    ) -> Result<String, String> {
+        let (id, _) = self.model_session(cwd, has_api_key, false, model).await?;
+        self.image_tool = Some(ImageTool {
+            image_name: image_name.into(),
+            id: None,
+            completed: false,
+        });
+        self.request(
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[prompt]}),
+            Some(&id),
+            &mut ModelStep::default(),
+        )
+        .await?;
+        if !self.image_tool.as_ref().is_some_and(|tool| tool.completed) {
+            return Err("Antigravity did not complete its image tool".into());
+        }
+        Ok(id)
     }
 
     pub(super) async fn session(
@@ -233,7 +268,42 @@ impl Client {
                 }
             }
             Some("tool_call" | "tool_call_update") => {
-                return Err("Google ACP attempted to use an Antigravity tool".into());
+                let Some(tool) = &mut self.image_tool else {
+                    return Err("Google ACP attempted to use an Antigravity tool".into());
+                };
+                let id = update["toolCallId"]
+                    .as_str()
+                    .ok_or("Antigravity image tool ID is missing")?;
+                let args = &update["rawInput"];
+                if args["image_name"]
+                    .as_str()
+                    .is_some_and(|name| name != tool.image_name)
+                    || ["image_paths", "imagePaths"].iter().any(|key| {
+                        !args[key].is_null()
+                            && args[key].as_array().is_none_or(|paths| !paths.is_empty())
+                    })
+                {
+                    return Err("Antigravity image tool requested unexpected arguments".into());
+                }
+                if let Some(current) = &tool.id {
+                    if id != current {
+                        return Err(
+                            "Antigravity attempted multiple tool calls for one image".into()
+                        );
+                    }
+                } else {
+                    let title = update["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if !(title.contains("image") || update["rawInput"]["image_name"].is_string()) {
+                        return Err("Antigravity attempted a tool outside image generation".into());
+                    }
+                    tool.id = Some(id.to_owned());
+                }
+                if update["status"] == "completed" {
+                    tool.completed = true;
+                }
             }
             _ => {}
         }

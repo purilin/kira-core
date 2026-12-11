@@ -1,7 +1,9 @@
 //! Run Antigravity as a completion backend. ACP sessions belong to one model
 //! step; Kira owns the conversation, the tool catalog, and all tool execution.
 
+mod drawing;
 mod rpc;
+pub use drawing::GoogleImageGenerator;
 
 use std::{env, ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
 

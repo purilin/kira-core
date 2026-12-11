@@ -77,6 +77,7 @@ pub struct ModelRequest<'a> {
 }
 
 pub(crate) const AWAIT_ATTACHMENT_RESULT: &str = "await_attachment_result";
+pub(crate) const AWAIT_IMAGE_RESULT: &str = "await_image_result";
 
 impl ModelRequest<'_> {
     /// Shared by the host and the driver when choosing how to deliver a final answer.
@@ -94,10 +95,10 @@ impl ModelRequest<'_> {
                 step.calls.iter().enumerate().any(|(index, call)| {
                     call.name == "attention_watch"
                         || (call.name == "message_send"
-                            && !step
-                                .results
-                                .get(index)
-                                .is_some_and(|r| r["status"] == AWAIT_ATTACHMENT_RESULT))
+                            && !step.results.get(index).is_some_and(|r| {
+                                r["status"] == AWAIT_ATTACHMENT_RESULT
+                                    || r["status"] == AWAIT_IMAGE_RESULT
+                            }))
                 })
             })
     }

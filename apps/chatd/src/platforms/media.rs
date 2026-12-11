@@ -209,7 +209,7 @@ impl Upload {
 
 /// Decode only the requested format in a bounded pool and keep the original
 /// encoded image for the provider.
-pub(super) async fn validate_image(
+pub(crate) async fn validate_image(
     bytes: Vec<u8>,
     mime: ImageMime,
 ) -> Result<Vec<u8>, ImageStatus> {

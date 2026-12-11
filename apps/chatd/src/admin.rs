@@ -113,6 +113,12 @@ pub(crate) fn router(
             get(model_auth::status).put(model_auth::update),
         )
         .route(
+            "/admin/v1/images/credentials",
+            get(model_auth::image_status)
+                .put(model_auth::image_update)
+                .delete(model_auth::image_remove),
+        )
+        .route(
             "/admin/v1/models/google-acp/login",
             post(google_login::start),
         )

@@ -1,5 +1,6 @@
 mod admin;
 mod gateway;
+mod image_generation;
 mod logging;
 mod model_credentials;
 mod paths;
@@ -305,6 +306,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         plugins.clone(),
         workspace,
         settings.clone(),
+        credentials.clone(),
     );
     tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools.search_enabled()));
     let admin = match config.admin.listen {
@@ -395,6 +397,12 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         "model": config.model.name, "provider": config.model.provider,
         "acp_thinking_level": config.model.acp_thinking_level,
         "image_input": config.model.images_enabled(), "image_mode": format!("{:?}", config.model.image_read_mode),
+        "image_generation": {
+            "enabled":config.image_generation.available() && config.workspace.enabled,
+            "provider":config.image_generation.provider,
+            "daily_limit":config.image_generation.daily_limit,
+            "min_role":config.image_generation.min_role
+        },
         "custom_persona": config.persona.system_prompt != chat_core::config::DEFAULT_PERSONA,
         "max_output_tokens":config.model.max_output_tokens,
         "sampling":{

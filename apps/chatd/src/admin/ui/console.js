@@ -42,6 +42,10 @@ const groups = [
     ["核心人格", ["persona.system_prompt"]],
     ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
   ] },
+  { id: "drawing", title: "图像生成", icon: "spark", sections: [
+    ["画图工具", ["image_generation.enabled", "image_generation.provider", "image_generation.daily_limit", "image_generation.min_role"]],
+    ["供应商设置", ["image_generation.agy_model", "image_generation.model", "image_generation.base_url", "image_generation.timeout_secs"]],
+  ] },
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
     ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
     ["群聊注意力", ["attention.group_sleep_minutes", "attention.wake_keywords"]],
@@ -58,6 +62,14 @@ const groups = [
 ];
 
 const descriptions = {
+  "image_generation.enabled": ["启用画图", "让符合权限的会话调用画图工具。生成的图片保存到工作区 generated/。"],
+  "image_generation.provider": ["画图供应商", "独立于聊天模型，可在保存后切换。"],
+  "image_generation.daily_limit": ["每日上限", "全局共享，按 UTC 日重置。供应商请求发出后计入额度。设为 0 暂停画图。", 0, 10000],
+  "image_generation.min_role": ["最低角色", "适配器提供用户角色；未提供角色的会话按访客处理。"],
+  "image_generation.model": ["绘图模型", "OpenAI 兼容接口的图像模型 ID，留空使用 gpt-image-1。"],
+  "image_generation.agy_model": ["AGY 会话模型", "留空由 AGY 自动选择。实际绘图由 AGY 内置图像模型完成。"],
+  "image_generation.base_url": ["API 地址", "填写 API 根地址，如 https://api.openai.com/v1。留空使用 OpenAI。"],
+  "image_generation.timeout_secs": ["生成超时", "每次供应商请求等待的秒数。", 15, 240],
   "model.provider": ["模型供应商", "使用兼容 OpenAI 的端点或本机的 Google Antigravity CLI。"],
   "model.name": ["模型名称", "填供应商提供的模型 ID。留空时只接收事件。"],
   "model.acp_thinking_level": ["思考强度", "按当前模型查询可用档位，保存后从下一轮生效。"],
@@ -94,6 +106,8 @@ const descriptions = {
 };
 
 const options = {
+  "image_generation.provider": [["google_acp", "Antigravity · AGY"], ["openai", "OpenAI 兼容"]],
+  "image_generation.min_role": [["guest", "访客及以上"], ["user", "用户及以上"], ["admin", "仅管理员"]],
   "social_contact.relationship_mode": [[null, "自动"], [true, "按熟人关系"], [false, "按配置文件名单"]],
   "model.provider": [["openai", "OpenAI 兼容"], ["google_acp", "Google ACP · Antigravity"]],
   "model.input_modalities": [[["text"], "仅文本"], [["text", "image"], "文本和图片"]],
@@ -364,6 +378,10 @@ function usesGoogleAcp() {
 }
 
 function settingApplies(path) {
+  if (path === "image_generation.agy_model") return draftValue("image_generation.provider") === "google_acp";
+  if (path === "image_generation.base_url" || path === "image_generation.model") {
+    return draftValue("image_generation.provider") === "openai";
+  }
   if (path === "model.acp_thinking_level") return usesGoogleAcp();
   return !openAiOnly.has(path) || !usesGoogleAcp();
 }
@@ -423,7 +441,7 @@ function renderField(path) {
   note.id = path + "-hint";
   info.append(label, note);
   if (schema.redacted) {
-    info.append(el("p", "", "使用写令牌连接后可查看和编辑人格原文。"));
+    info.append(el("p", "", "使用写令牌连接后可查看和编辑此项。"));
     field.append(info);
     return field;
   }
@@ -434,8 +452,9 @@ function renderField(path) {
     ?? (typeof value === "boolean" ? (value ? "开启" : "关闭")
       : Array.isArray(value) ? value.join("、") : (value === "" ? "未填写" : value ?? "默认"));
   const pending = state.config.configured && !valuesEqual(state.config.effective?.[path], state.config.configured[path]);
+  const current = el("p", pending ? "effective-value" : "", "当前生效 · " + display(effective));
   if (!schema.multiline) {
-    info.append(el("p", pending ? "effective-value" : "", "当前生效 · " + display(effective)));
+    info.append(current);
     const technical = el("details", "setting-details");
     technical.append(el("summary", "", "配置详情"), el("code", "", path), el("p", "", "默认值 · " + display(defaultValue(path))));
     info.append(technical);
@@ -502,6 +521,7 @@ function renderField(path) {
     $(path)?.focus();
   });
   function reflectField() {
+    current.hidden = !pending && !state.draft.has(path) && !readOnly;
     field.classList.toggle("dirty", state.draft.has(path));
     field.classList.toggle("invalid", state.invalid.has(path));
     input.setAttribute("aria-invalid", String(state.invalid.has(path)));
@@ -527,7 +547,8 @@ function renderField(path) {
       value = [...new Set(input.value.split(/\r?\n/).map(word => word.trim()).filter(Boolean))];
       invalid = value.length > 64 || value.some(word => new TextEncoder().encode(word).length > 128);
     } else {
-      value = path === "timezone" && !input.value.trim() ? null : input.value;
+      const optional = ["timezone", "image_generation.agy_model", "image_generation.model", "image_generation.base_url"].includes(path);
+      value = optional ? input.value.trim() || null : input.value;
       invalid = path === "persona.system_prompt" && !input.value.trim()
         || googleName && value !== "" && !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(value);
     }
@@ -536,6 +557,11 @@ function renderField(path) {
       return;
     }
     updateDraft(path, value, invalid);
+    if (path === "image_generation.provider") {
+      renderSettings();
+      $(path)?.focus();
+      return;
+    }
     if (googleName) $("model.acp_thinking_level")?.dispatchEvent(new Event("modelchange"));
     // Keep a temporarily invalid field visible and block saving until it is corrected.
     if (invalid && !state.draft.has(path)) state.draft.set(path, value);
@@ -546,6 +572,39 @@ function renderField(path) {
   control.append(origin, error, reset);
   field.append(info, control);
   return field;
+}
+
+function renderDrawingStatus() {
+  const usage = state.config.image_generation_usage;
+  const effective = state.config.effective;
+  if (!usage || !effective) return null;
+  const limit = effective["image_generation.daily_limit"];
+  const enabled = effective["image_generation.enabled"] && limit > 0 && usage.workspace_enabled;
+  const heading = el("div", "panel-heading");
+  heading.append(el("h2", "", "画图用量"), el("span", "badge " + (enabled ? "good" : "neutral"), enabled ? "已启用" : "已停用"));
+  const body = el("div", "drawing-usage");
+  const count = el("strong", "", usage.used + " / " + limit);
+  const meter = el("progress");
+  meter.max = Math.max(limit, 1);
+  meter.value = Math.min(usage.used, meter.max);
+  meter.setAttribute("aria-label", "当日画图额度用量");
+  body.append(count, meter, el("p", "prompt-note", "UTC " + usage.utc_day + " · 全部会话共享"));
+  if (!usage.workspace_enabled) body.append(el("p", "prompt-note", "启用工作区后才能保存生成的图片。"));
+  const section = el("section", "card");
+  section.append(heading, body);
+  return section;
+}
+
+function renderDrawingCredentials() {
+  const section = el("section", "card");
+  const heading = el("div", "panel-heading");
+  const google = draftValue("image_generation.provider") === "google_acp";
+  heading.append(el("h2", "", google ? "Antigravity 认证" : "图像 API Key"));
+  const body = el("div", "drawing-usage");
+  if (google) body.append(el("p", "prompt-note", "与 Google ACP 聊天共用认证。"), googleCredentials());
+  else body.append(imageCredentials());
+  section.append(heading, body);
+  return section;
 }
 
 function renderSettingsStatus() {
@@ -768,6 +827,11 @@ function renderSettings() {
     if (group.id === "attention" && !modifiedOnly
         && (!search || ["黑名单", "会话", "blacklist"].some(term => term.includes(search)))) {
       contents.push(renderConversationBlacklist());
+    }
+    if (group.id === "drawing" && !search && !modifiedOnly && state.schema.has("image_generation.enabled")) {
+      const usage = renderDrawingStatus();
+      if (usage) contents.push(usage);
+      contents.push(renderDrawingCredentials());
     }
     if (group.id === "model" && search && !modifiedOnly && state.config.prompt_layers
         && !contents.some(section => section.querySelector(".prompt-layers"))
