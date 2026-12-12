@@ -138,3 +138,64 @@ async fn room_index_backfills_processing_order_and_survives_new_turns() {
     );
     assert!(!inbox.semantic_work_due(1).await.unwrap());
 }
+
+#[tokio::test]
+async fn familiarity_seeks_actor_evidence_from_markers_after_upgrade() {
+    use sqlx::Row;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("familiarity.db");
+    let db = legacy_pool(&path, 37).await;
+    sqlx::raw_sql(r#"
+        INSERT INTO events(seq,client_id,account,external_id,payload,received_ms)
+        SELECT value,'c','q',cast(value AS TEXT),
+          '{"actor":"a","conversation":"g","conversation_kind":"group","kind":"message"}',value*86400000
+        FROM json_each('[1,2,3]');
+        INSERT INTO turns(event_seq,outcome) SELECT seq,'sent' FROM events;
+        INSERT INTO turn_events(turn_id,event_seq) SELECT seq,seq FROM events;
+        INSERT INTO actions(event_seq,step_no,ordinal,payload,status)
+        SELECT seq,0,0,json_object('client_id','c','account','q','conversation','g','reply_to',external_id),'succeeded'
+        FROM events WHERE seq<>2;
+        INSERT INTO group_familiarity VALUES(2),(3);
+    "#).execute(&db).await.unwrap();
+    let query = "SELECT source_seq FROM kira_familiarity";
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(query)
+            .fetch_all(&db)
+            .await
+            .unwrap(),
+        [3]
+    );
+    db.close().await;
+    let db = Inbox::open(&path).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(query)
+            .fetch_all(&db.0)
+            .await
+            .unwrap(),
+        [3]
+    );
+    let plan: Vec<String> = sqlx::query("EXPLAIN QUERY PLAN SELECT count(*) FROM kira_familiarity")
+        .fetch_all(&db.0)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get("detail"))
+        .collect();
+    assert!(
+        plan.iter()
+            .any(|p| p.contains("SEARCH e USING INDEX group_actor_messages")),
+        "{plan:?}"
+    );
+    assert!(!plan.iter().any(|p| p == "SCAN e"), "{plan:?}");
+    sqlx::query("UPDATE actions SET status='failed' WHERE event_seq=1")
+        .execute(&db.0)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query(query)
+            .fetch_all(&db.0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
