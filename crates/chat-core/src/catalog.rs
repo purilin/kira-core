@@ -1,3 +1,4 @@
+pub(crate) mod intent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -126,6 +127,8 @@ impl Catalog {
         let category = match category.as_deref() {
             Some("历史" | "聊天记录") => Some("history"),
             Some("记忆") => Some("memory"),
+            Some("文件" | "工作区" | "workspace") => Some("files"),
+            Some("联网" | "网页" | "网络") => Some("web"),
             value => value.filter(|value| !value.is_empty()),
         };
         let wants_memory = [
@@ -178,6 +181,15 @@ impl Catalog {
                 && matches!(category, None | Some("history" | "memory"))
                 && let Some(tool) = self
                     .find(platform, None, account, conversation, name)
+                    .find(|tool| !tool.is_adapter() && tool.model_name == name)
+            {
+                results.push(tool);
+            }
+        }
+        for name in intent::rank(&query) {
+            if !results.iter().any(|t| t.model_name == name)
+                && let Some(tool) = self
+                    .find(platform, category, account, conversation, name)
                     .find(|tool| !tool.is_adapter() && tool.model_name == name)
             {
                 results.push(tool);

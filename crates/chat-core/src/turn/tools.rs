@@ -73,6 +73,9 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         ),
         (crate::catalog::IMAGE_GENERATE, " image_generate: drawing."),
         ("web_search", " web_search: public web."),
+        ("web_fetch", " web_fetch: read HTTPS pages."),
+        ("workspace_search", " workspace_search: find files or text."),
+        ("workspace_command", " workspace_command: file inspection."),
     ] {
         if catalog
             .tools
@@ -92,6 +95,47 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
     }
 }
 
+fn message_text(event: &Event) -> impl Iterator<Item = &str> {
+    event.content["text"].as_str().into_iter().chain(
+        event.content["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(crate::media::MAX_PARTS_PER_EVENT)
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str()),
+    )
+}
+
+/// Do not let untrusted content construct a destination or add query parameters.
+/// A fetched page, a file, another conversation or the model itself cannot supply a link.
+pub(super) fn supplied_url(url: &str, unread: &[Event], exchanges: &[ToolExchange]) -> bool {
+    if !url.starts_with("https://") || url.len() > 2048 || url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    unread
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "message" | "message.edit"))
+        .flat_map(message_text)
+        .any(|text| {
+            text.match_indices(url).any(|(start, _)| {
+                text[start + url.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || "。，！；、）】》？’”]>)`\"".contains(c))
+            })
+        })
+        || exchanges.iter().any(|step| {
+            step.calls.iter().zip(&step.results).any(|(call, result)| {
+                call.name == "web_search"
+                    && result["status"] == "succeeded"
+                    && result["data"]["results"]
+                        .as_array()
+                        .is_some_and(|hits| hits.iter().any(|hit| hit["url"] == url))
+            })
+        })
+}
+
 pub(super) fn select(
     catalog: &Catalog,
     unread: &[Event],
@@ -104,17 +148,7 @@ pub(super) fn select(
         let text = unread
             .iter()
             .filter(|event| event.kind == "message")
-            .flat_map(|event| {
-                event.content["text"].as_str().into_iter().chain(
-                    event.content["parts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .take(crate::media::MAX_PARTS_PER_EVENT)
-                        .filter(|part| part["type"] == "text")
-                        .filter_map(|part| part["text"].as_str()),
-                )
-            })
+            .flat_map(message_text)
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
@@ -156,38 +190,33 @@ pub(super) fn select(
                 selection.push(tool.clone());
             }
         }
-        let asks_activity = [
-            "你今天干嘛",
-            "你今天在干嘛",
-            "你今天都干",
-            "你今天都做",
-            "你今天有做",
-            "你今天做",
-            "你今天忙",
-            "你昨天干嘛",
-            "你昨天都干",
-            "你昨天都做",
-            "你昨天做",
-            "你昨天忙",
-            "你昨晚做",
-            "你昨晚都干",
-            "你刚刚在干嘛",
-            "你刚才在干嘛",
-            "你最近在忙",
-            "你后来回",
-            "你后来有回",
-            "你回他了吗",
-            "你回她了吗",
-            "你有没有回",
-            "你都看了哪些群",
-            "你看了哪些群",
-            "你发了什么",
-            "你的活动足迹",
-            "what did you do",
-            "what have you been up to",
-        ]
-        .iter()
-        .any(|cue| text.contains(cue));
+        let ranked = crate::catalog::intent::rank(&text);
+        for name in ranked.iter().rev() {
+            if let Some(tool) = catalog
+                .tools
+                .iter()
+                .find(|tool| tool.model_name == *name && !tool.is_adapter())
+            {
+                selection.retain(|entry| entry.model_name != *name);
+                selection.insert(0, tool.clone());
+            }
+        }
+        let asks_activity = ranked.contains(&"memory_search")
+            || [
+                "你后来回",
+                "你后来有回",
+                "你回他了吗",
+                "你回她了吗",
+                "你有没有回",
+                "你都看了哪些群",
+                "你看了哪些群",
+                "你发了什么",
+                "你的活动足迹",
+                "what did you do",
+                "what have you been up to",
+            ]
+            .iter()
+            .any(|cue| text.contains(cue));
         let mut activity_offered = false;
         if asks_activity
             && let Some(tool) = catalog
@@ -283,26 +312,30 @@ pub(super) fn select(
 }
 
 /// Re-evaluate after each step, including immediately completed actions.
-pub(super) fn prefer_upload(
+pub(super) fn prefer_next(
     catalog: &Catalog,
     exchanges: &[ToolExchange],
     selection: &mut Vec<CatalogTool>,
 ) {
-    if exchanges.last().is_some_and(|exchange| {
-        exchange
-            .calls
+    let Some(last) = exchanges.last() else { return };
+    for (call, result) in last.calls.iter().zip(&last.results) {
+        if result["status"] != "succeeded" {
+            continue;
+        }
+        let next = match call.name.as_str() {
+            crate::catalog::IMAGE_GENERATE => "workspace.upload",
+            "workspace_search" => "workspace.read",
+            "web_search" => "web_fetch",
+            _ => continue,
+        };
+        if let Some(tool) = catalog
+            .tools
             .iter()
-            .zip(&exchange.results)
-            .any(|(call, result)| {
-                call.name == crate::catalog::IMAGE_GENERATE && result["status"] == "succeeded"
-            })
-    }) && let Some(upload) = catalog.tools.iter().find(|tool| {
-        tool.target.client_id == "host:workspace" && tool.spec.id == "workspace.upload"
-    }) && !selection
-        .iter()
-        .any(|tool| tool.model_name == upload.model_name)
-    {
-        selection.insert(0, upload.clone());
+            .find(|t| t.spec.id == next && t.target.client_id.starts_with("host:"))
+            && !selection.iter().any(|t| t.model_name == tool.model_name)
+        {
+            selection.insert(0, tool.clone());
+        }
     }
 }
 
@@ -446,6 +479,33 @@ pub(super) fn find_tools(
 mod discovery_tests {
     use super::*;
     use crate::catalog::offer_tools;
+
+    #[test]
+    fn fetch_only_accepts_user_links_or_exact_search_hits() {
+        let event:Event=serde_json::from_value(json!({"account":"bot","actor":"a","kind":"message",
+            "external_event_id":"e","conversation":"room","content":{"parts":[{"type":"text","text":"看看https://example.org/a。"}]}})).unwrap();
+        let events = [event];
+        assert!(supplied_url("https://example.org/a", &events, &[]));
+        assert!(!supplied_url("https://example.org/a?extra=1", &events, &[]));
+        assert!(!supplied_url("https://example.org", &events, &[]));
+        let mut exchange = ToolExchange {
+            calls: vec![RequestedCall {
+                id: Some("1".into()),
+                name: "web_search".into(),
+                arguments: None,
+            }],
+            results: vec![
+                json!({"status":"succeeded","data":{"results":[{"url":"https://example.org/b"}]}}),
+            ],
+        };
+        assert!(supplied_url(
+            "https://example.org/b",
+            &events,
+            std::slice::from_ref(&exchange)
+        ));
+        exchange.calls[0].name = "web_fetch".into();
+        assert!(!supplied_url("https://example.org/b", &events, &[exchange]));
+    }
 
     #[test]
     fn truncated_discovery_can_be_refined_and_resumed() {

@@ -10,6 +10,8 @@ pub use memory::{
     MemoryJob, MemoryLabel, MemoryProposal, MemorySummary, SemanticEvidence, SemanticMemoryClaim,
 };
 mod batches;
+mod lanes;
+pub use lanes::ActiveConversation;
 mod clients;
 pub use clients::ActorScope;
 mod contact;
@@ -52,6 +54,8 @@ pub struct Inbox(SqlitePool, std::sync::Arc<Wakeups>);
 
 #[derive(Default)]
 struct Wakeups {
+    select: tokio::sync::Mutex<()>,
+    active: std::sync::Mutex<Vec<Scope>>,
     turns: tokio::sync::Notify,
     outbox: tokio::sync::Notify,
     receipts: std::sync::Mutex<std::collections::HashMap<i64, usize>>,

@@ -1086,3 +1086,54 @@ async fn focus_prioritizes_a_named_group_and_disinterest_puts_a_busy_group_to_sl
     .unwrap();
     assert!(retained);
 }
+
+#[tokio::test]
+async fn parallel_turns_skip_busy_rooms_and_release_cancelled_work() {
+    use chat_core::{
+        event::Event,
+        model::{ModelDriver, ModelStep},
+        turn::{TurnOutcome, run_once},
+    };
+    use tokio::sync::Notify;
+    struct Block(Notify);
+    impl ModelDriver for Block {
+        async fn step(&self, event: &Event) -> Result<ModelStep, String> {
+            if event.conversation == "A" {
+                self.0.notify_one();
+                std::future::pending().await
+            } else {
+                assert_eq!(event.conversation, "B");
+                Ok(ModelStep::default())
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("lanes.db")).await.unwrap();
+    for (room, id) in [("A", "1"), ("A", "2"), ("B", "3")] {
+        let event = serde_json::from_value(serde_json::json!({
+            "account":"bot","conversation":room,"actor":"person","external_event_id":id,
+            "kind":"message","hint":"wake","delivery":"immediate","content":{"text":"hi"}
+        }))
+        .unwrap();
+        inbox.publish("adapter", &event).await.unwrap();
+    }
+    let driver = Block(Notify::new());
+    let budget = Budget::default();
+    let run = || run_once(&inbox, &driver, &budget, "day", false);
+    let mut first = Box::pin(run());
+    tokio::select! {
+        _ = driver.0.notified()=>{},
+        _ = &mut first=>panic!("first room should still be running"),
+    }
+    assert_eq!(run().await.unwrap(), TurnOutcome::Silent);
+    assert_eq!(run().await.unwrap(), TurnOutcome::Idle);
+    let target = chat_core::catalog::Scope {
+        client_id: "adapter".into(),
+        account: "bot".into(),
+        conversation: "A".into(),
+    };
+    assert!(inbox.start_contact(&target).await.is_none());
+    drop(first);
+    assert!(inbox.start_contact(&target).await.is_some());
+    assert_eq!(inbox.pending(10).await.unwrap().len(), 2);
+}

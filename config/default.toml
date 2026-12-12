@@ -87,6 +87,8 @@ quiet_end_hour = 9
 # conversation = "..."
 
 [turn]
+# 不同会话同时推理的数量（1–4）。同一会话按顺序处理。
+parallel_conversations = 2
 # 每轮上限，下一轮生效。
 max_model_calls = 4
 max_tool_calls = 8
@@ -103,6 +105,16 @@ semantic_calls_per_day = 0
 [storage]
 # 留空使用标准数据目录。相对路径以配置文件所在目录为基准，需要重启。
 # path = "core.sqlite3"
+
+[tools]
+# 搜索需要设置 BRAVE_SEARCH_API_KEY。网页读取独立开关，仅访问公网 HTTPS 正文。
+web_search_enabled = true
+web_fetch_enabled = false
+web_fetch_min_role = "user"
+# 所有会话共用工作区。旧适配器按 guest 处理。命令仅私聊可用，最低 user。
+workspace_min_role = "guest"
+workspace_commands = false
+command_min_role = "admin"
 
 [workspace]
 # 各平台和会话共享。修改后重启生效。

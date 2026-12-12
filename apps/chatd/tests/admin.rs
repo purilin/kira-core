@@ -99,6 +99,12 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     assert!(!data.contains(READ) && !data.contains(WRITE));
     let initial: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(initial["can_write"], false);
+    assert_eq!(initial["effective"]["turn.parallel_conversations"], 2);
+    assert_eq!(initial["effective"]["tools.web_fetch_enabled"], false);
+    assert_eq!(initial["effective"]["tools.workspace_commands"], false);
+    assert_eq!(initial["effective"]["tools.command_min_role"], "admin");
+    assert!(initial["tool_status"]["search_key_configured"].is_boolean());
+    assert!(initial["tool_status"]["commands"].is_array());
     assert_eq!(initial["effective"]["image_generation.enabled"], false);
     assert_eq!(initial["image_generation_usage"]["used"], 0);
     assert!(initial["prompt_layers"]["conversation"]["group"].is_string());
@@ -135,6 +141,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
             .patch(&url)
             .header(header::IF_MATCH, revision.clone())
             .json(&json!({
+                "turn.parallel_conversations":3,"tools.web_fetch_enabled":true,"tools.workspace_min_role":"user",
                 "attention.pace_replies":false, "attention.group_sleep_minutes":5, "model.temperature":0.7,
                 "model.input_modalities":["text","image"], "server.write_action_timeout_secs":15,
                 "image_generation.enabled": true, "image_generation.provider":"openai",
@@ -169,6 +176,12 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         .await
         .unwrap();
     assert_eq!(config_after["can_write"], true);
+    assert_eq!(config_after["configured"]["turn.parallel_conversations"], 3);
+    assert_eq!(config_after["configured"]["tools.web_fetch_enabled"], true);
+    assert_eq!(
+        config_after["configured"]["tools.workspace_min_role"],
+        "user"
+    );
     assert_eq!(config_after["adapter_guidance"], json!([]));
     assert_eq!(
         config_after["configured"]["persona.system_prompt"],

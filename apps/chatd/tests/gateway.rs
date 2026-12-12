@@ -210,6 +210,7 @@ async fn exercise_three_sends(managed: bool) {
     let mut hello = json!({"type":"hello","version":1,"accounts":["a"],"tools":["message.send"],
         "conversation_guidance":{"direct":"adapter direct marker","group":"adapter group marker"}});
     if managed {
+        hello["processing"] = json!(true);
         hello["authorization"] =
             json!({"version":1,"revision":"r1","standard":{"message.send":"user"}});
     }
@@ -241,6 +242,15 @@ async fn exercise_three_sends(managed: bool) {
             .contains("receipt")
     );
     let mut ids = std::collections::HashSet::new();
+    if managed {
+        for active in [true, false] {
+            let signal: Value =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(signal["type"], "processing");
+            assert_eq!(signal["active"], active);
+            assert_eq!(signal["external_event_id"], "1");
+        }
+    }
     let mut last_ack = None;
     for part in 1..=3 {
         if managed {

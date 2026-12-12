@@ -1,0 +1,168 @@
+//! Local ranking only. Never grants access, executes a call or sends text off-device.
+//! Combine object and verb cues so that word order and intervening words don't matter.
+pub(crate) fn rank(text: &str) -> Vec<&'static str> {
+    let has = |terms: &[&str]| terms.iter().any(|word| text.contains(word));
+    let file = has(&[
+        "文件",
+        "目录",
+        "工作区",
+        "笔记",
+        "文档",
+        "日志",
+        "workspace",
+        "file",
+        "folder",
+        ".txt",
+        ".md",
+        ".log",
+        ".csv",
+    ]);
+    let find = has(&[
+        "找", "查", "搜", "在哪", "含有", "包含", "find", "search", "locate",
+    ]);
+    let open = has(&[
+        "读", "打开", "看", "总结", "概括", "讲", "内容", "read", "open", "summar", "review",
+    ]);
+    let web = has(&["网页", "链接", "网址", "网站", "url", "link", "web page"]);
+    let url = text.contains("https://");
+    let current = has(&["最新", "今天", "现在", "实时", "recent", "latest", "today"]);
+    let info = has(&[
+        "新闻", "天气", "价格", "版本", "发布", "news", "weather", "price", "release",
+    ]);
+    let command = has(&[
+        "sha256",
+        "校验和",
+        "哈希",
+        "行数",
+        "多少行",
+        "多少字节",
+        "头几行",
+        "前几行",
+        "最后几行",
+        "末尾",
+        "checksum",
+        "tail ",
+        "head ",
+        "wc ",
+        "line count",
+    ]);
+    let own = has(&["你", "you"])
+        && has(&[
+            "刚",
+            "今天",
+            "昨天",
+            "昨晚",
+            "最近",
+            "这会",
+            "today",
+            "yesterday",
+            "recently",
+        ])
+        && has(&[
+            "忙",
+            "干嘛",
+            "干了",
+            "在干",
+            "做了",
+            "都做",
+            "看了哪些",
+            "聊了",
+            "回了谁",
+            "up to",
+            "what did",
+        ]);
+    let mut scored = [
+        (
+            "workspace_command",
+            if command && file {
+                10
+            } else if command {
+                7
+            } else {
+                0
+            },
+        ),
+        (
+            "web_fetch",
+            if url && open {
+                10
+            } else if url || web && open || text == "url" {
+                7
+            } else {
+                0
+            },
+        ),
+        ("workspace_search", if file && find { 9 } else { 0 }),
+        (
+            "workspace_list",
+            if file && has(&["列出", "有哪些", "目录", "list", "ls "]) {
+                6
+            } else {
+                0
+            },
+        ),
+        ("workspace_read", if file && open { 6 } else { 0 }),
+        (
+            "workspace_write",
+            if file && has(&["写入", "新建", "创建", "写个", "write", "create"]) {
+                7
+            } else {
+                0
+            },
+        ),
+        (
+            "workspace_upload",
+            if file && has(&["发我", "发给", "上传", "upload", "send"]) {
+                8
+            } else {
+                0
+            },
+        ),
+        (
+            "web_search",
+            if (current && info)
+                || (find && web && !url)
+                || has(&["联网", "上网", "网上", "online"])
+            {
+                7
+            } else {
+                0
+            },
+        ),
+        ("memory_search", if own { 8 } else { 0 }),
+        (
+            "history_search",
+            if !own
+                && has(&["之前", "刚才", "上次", "那天", "刚刚", "earlier"])
+                && has(&["说", "发", "聊", "提到", "消息", "sent", "said"])
+            {
+                7
+            } else {
+                0
+            },
+        ),
+    ];
+    scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+    scored
+        .into_iter()
+        .filter_map(|(name, score)| (score > 0).then_some(name))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn combines_cues_without_a_fixed_phrase() {
+        for (text, first) in [
+            ("帮我在笔记里找一下那段话", "workspace_search"),
+            ("看看 https://example.org 到底讲啥", "web_fetch"),
+            ("这份日志一共有多少行", "workspace_command"),
+            ("今天杭州天气如何", "web_search"),
+            ("你昨天吃完饭在忙什么", "memory_search"),
+        ] {
+            assert_eq!(rank(text).first(), Some(&first));
+        }
+        assert!(rank("我今天吃得很好").is_empty());
+    }
+}

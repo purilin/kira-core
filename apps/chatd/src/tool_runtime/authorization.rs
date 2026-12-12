@@ -24,7 +24,56 @@ fn actors(events: &[chat_core::event::Event]) -> Vec<String> {
     actors
 }
 
+/// Apply the same operation and dependency checks before discovery, dispatch and result reuse.
+fn local_allowed(
+    config: &chat_core::config::Config,
+    client: &str,
+    role: Role,
+    tool: &str,
+    direct: bool,
+) -> bool {
+    let policy = &config.permissions.internal;
+    let role = if policy.mode == chat_core::permissions::Mode::Roles {
+        role.min(
+            policy
+                .trusted_role_ceiling
+                .get(client)
+                .copied()
+                .unwrap_or_default(),
+        )
+    } else {
+        role
+    };
+    let allows = |name| policy.allows(client, role, name);
+    let options = &config.tools;
+    if !allows(tool) {
+        return false;
+    }
+    if tool.starts_with("workspace.")
+        && (!config.workspace.enabled || role < options.workspace_min_role)
+    {
+        return false;
+    }
+    match tool {
+        "web_search" => options.web_search_enabled,
+        crate::web_fetch::TOOL => options.web_fetch_enabled && role >= options.web_fetch_min_role,
+        "workspace.search" => allows("workspace.read") && allows("workspace.list"),
+        Workspace::COMMAND => {
+            direct
+                && options.workspace_commands
+                && role >= options.command_min_role
+                && role >= Role::User
+                && allows("workspace.read")
+        }
+        _ => true,
+    }
+}
+
 impl ToolRuntime {
+    pub(super) fn local_allowed(&self, client: &str, role: Role, tool: &str, direct: bool) -> bool {
+        local_allowed(&self.settings.borrow(), client, role, tool, direct)
+    }
+
     pub(super) async fn builtin_role(
         &self,
         scope: &Scope,
@@ -167,6 +216,10 @@ impl ToolRuntime {
             return false;
         };
         if !drawing
+            && !matches!(
+                target.client_id.as_str(),
+                Workspace::TARGET | crate::web_fetch::TARGET | "host:search"
+            )
             && !origin_managed
             && !target_managed
             && (!internal || policy.mode == Mode::Legacy)
@@ -220,8 +273,13 @@ impl ToolRuntime {
             return tool == crate::image_generation::TOOL
                 && self.image_allowed(&origin.client_id, origin_role);
         }
+        let direct = tool != Workspace::COMMAND
+            || matches!(
+                self.inbox.action_is_private(action.action_id).await,
+                Ok(true)
+            );
         if internal
-            && (!policy.allows(&origin.client_id, origin_role, tool)
+            && (!self.local_allowed(&origin.client_id, origin_role, tool, direct)
                 || transfer.is_some_and(|(_, permission)| {
                     !policy.allows(&origin.client_id, origin_role, permission)
                 }))
@@ -270,6 +328,81 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::{mpsc, oneshot, watch};
 
+    #[test]
+    fn local_tools_enforce_switches_roles_and_dependencies() {
+        let mut c = Config::default();
+        c.workspace.enabled = true;
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::COMMAND,
+            true
+        ));
+        assert!(!local_allowed(&c, "a", Role::Admin, "web_fetch", true));
+        c.tools.workspace_commands = true;
+        c.tools.web_fetch_enabled = true;
+        assert!(!local_allowed(&c, "a", Role::Guest, "web_fetch", true));
+        assert!(local_allowed(&c, "a", Role::User, "web_fetch", true));
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::User,
+            Workspace::COMMAND,
+            true
+        ));
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::COMMAND,
+            false
+        ));
+        assert!(local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::COMMAND,
+            true
+        ));
+        c.permissions.internal.mode = chat_core::permissions::Mode::Roles;
+        for tool in [Workspace::COMMAND, "workspace.search", "workspace.list"] {
+            c.permissions
+                .internal
+                .min_role
+                .insert(tool.into(), Role::User);
+        }
+        c.permissions
+            .internal
+            .trusted_role_ceiling
+            .insert("a".into(), Role::User);
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            "workspace.search",
+            true
+        ));
+        c.permissions
+            .internal
+            .min_role
+            .insert("workspace.read".into(), Role::User);
+        assert!(local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            "workspace.search",
+            true
+        ));
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::COMMAND,
+            true
+        ));
+    }
+
     fn session(label: &str) -> (Session, mpsc::Receiver<Query>) {
         let (queries, receive) = mpsc::channel(16);
         let auth = serde_json::from_value(json!({
@@ -285,6 +418,7 @@ mod tests {
                 media_requests: mpsc::channel(1).0,
                 file_upload: true,
                 message_send: false,
+                processing: None,
                 label: label.into(),
                 accounts: ["bot".into()].into(),
                 capabilities: Default::default(),

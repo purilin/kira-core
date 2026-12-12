@@ -20,6 +20,7 @@ pub struct Config {
     pub logging: Logging,
     pub storage: Storage,
     pub workspace: Workspace,
+    pub tools: Tools,
     pub social_contact: super::SocialContact,
     pub attention: Attention,
     pub turn: Turn,
@@ -42,10 +43,36 @@ impl Default for Config {
             logging: Logging::default(),
             storage: Storage::default(),
             workspace: Workspace::default(),
+            tools: Default::default(),
             social_contact: Default::default(),
             attention: Attention::default(),
             turn: Turn::default(),
             plugins: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tools {
+    pub web_search_enabled: bool,
+    pub web_fetch_enabled: bool,
+    pub web_fetch_min_role: crate::permissions::Role,
+    pub workspace_min_role: crate::permissions::Role,
+    pub workspace_commands: bool,
+    pub command_min_role: crate::permissions::Role,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        use crate::permissions::Role;
+        Self {
+            web_search_enabled: true,
+            web_fetch_enabled: false,
+            web_fetch_min_role: Role::User,
+            workspace_min_role: Role::Guest,
+            workspace_commands: false,
+            command_min_role: Role::Admin,
         }
     }
 }
@@ -226,6 +253,7 @@ pub enum LegacyDelivery {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Turn {
+    pub parallel_conversations: usize,
     pub max_model_calls: usize,
     pub max_tool_calls: usize,
     pub max_visible_tools: usize,
@@ -233,9 +261,12 @@ pub struct Turn {
     pub history_bytes: usize,
 }
 
+pub const MAX_PARALLEL_CONVERSATIONS: usize = 4;
+
 impl Default for Turn {
     fn default() -> Self {
         Self {
+            parallel_conversations: 2,
             max_model_calls: 4,
             max_tool_calls: 8,
             max_visible_tools: 7,
@@ -267,6 +298,9 @@ impl Config {
             return Err("config_version: supported version is 1".into());
         }
         config.image_generation.validate()?;
+        if config.tools.command_min_role == crate::permissions::Role::Guest {
+            return Err("tools.command_min_role: expected user or admin".into());
+        }
         if config.budget.proactive_cloud_calls_per_day > config.budget.total_cloud_calls_per_day {
             return Err(
                 "budget.proactive_cloud_calls_per_day: exceeds the total cloud call limit".into(),
@@ -361,6 +395,9 @@ impl Config {
             return Err(
                 "attention: quiet windows must be within a positive max_batch_wait_ms".into(),
             );
+        }
+        if !(1..=MAX_PARALLEL_CONVERSATIONS).contains(&config.turn.parallel_conversations) {
+            return Err("turn.parallel_conversations: expected 1..=4".into());
         }
         if config.turn.max_model_calls == 0
             || config.turn.max_tool_calls == 0

@@ -30,6 +30,46 @@ struct Field {
 
 const FIELDS: &[Field] = &[
     Field {
+        path: "turn.parallel_conversations",
+        kind: ValueType::Integer,
+        get: |c| json!(c.turn.parallel_conversations),
+    },
+    Field {
+        path: "tools.web_search_enabled",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.web_search_enabled),
+    },
+    Field {
+        path: "tools.web_fetch_enabled",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.web_fetch_enabled),
+    },
+    Field {
+        path: "tools.web_fetch_min_role",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.web_fetch_min_role),
+    },
+    Field {
+        path: "tools.workspace_min_role",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.workspace_min_role),
+    },
+    Field {
+        path: "tools.workspace_commands",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.workspace_commands),
+    },
+    Field {
+        path: "tools.command_min_role",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.command_min_role),
+    },
+    Field {
+        path: "workspace.enabled",
+        kind: ValueType::Bool,
+        get: |c| json!(c.workspace.enabled),
+    },
+    Field {
         path: "image_generation.enabled",
         kind: ValueType::Bool,
         get: |c| json!(c.image_generation.enabled),
@@ -305,6 +345,12 @@ pub(super) async fn view(
             "revision":revision, "active_revision":active_revision,
             "configured":parsed.as_ref().map(|config| values(config, access.can_write)),
             "effective":values(active, access.can_write),
+            "tool_status":{"workspace_enabled":active.workspace.enabled,
+                "search_key_configured":crate::web_search::WebSearch::key().is_some(),
+                "commands":crate::workspace::Workspace::available_commands(),
+                "permissions":match active.permissions.internal.mode {
+                    chat_core::permissions::Mode::Roles=>"roles", _=>"legacy"
+                }},
             "prompt_layers":rig_driver::chat_prompt_layers(),
             "image_generation_usage":{"utc_day":day,"used":image_used,"workspace_enabled":active.workspace.enabled},
             "adapter_guidance":adapter_guidance,
@@ -330,7 +376,7 @@ pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResp
             "path":field.path,
             "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array",ValueType::Text=>"string" },
             "default":if secret { Value::Null } else {(field.get)(&defaults)},
-            "redacted":secret,"multiline":field.path == PERSONA,"reload":"hot"
+            "redacted":secret,"multiline":field.path == PERSONA,"reload":if field.path=="workspace.enabled" {"restart"} else {"hot"}
         })
     }).collect();
     Ok(Json(json!({"items":items,"next_cursor":null})))

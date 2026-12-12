@@ -83,6 +83,7 @@ pub(crate) struct Session {
     pub(crate) media_requests: mpsc::Sender<MediaDispatch>,
     pub(crate) file_upload: bool,
     pub(crate) message_send: bool,
+    pub(crate) processing: Option<mpsc::Sender<serde_json::Value>>,
     pub(crate) label: String,
     pub(crate) conversation_guidance: ConversationGuidance,
     pub(crate) accounts: HashSet<String>,
@@ -118,6 +119,20 @@ pub(crate) struct PlatformSessions {
 }
 
 impl PlatformSessions {
+    pub(crate) async fn processing(&self, scope: &Scope, external_id: &str, active: bool) {
+        let sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(&scope.client_id)
+            && session.accounts.contains(&scope.account)
+            && let Some(sender) = &session.processing
+        {
+            let _ = sender.try_send(
+                serde_json::json!({"type":"processing","account":scope.account,
+                "conversation":scope.conversation,"external_event_id":external_id,"active":active,
+                "ttl_ms":if active {45000} else {0}}),
+            );
+        }
+    }
+
     pub(crate) async fn conversation_guidance(
         &self,
         scope: &Scope,
@@ -508,6 +523,7 @@ mod guidance_tests {
             media_requests: mpsc::channel(1).0,
             file_upload: false,
             message_send: false,
+            processing: None,
             label: label.into(),
             accounts: HashSet::from(["bot".into()]),
             capabilities: HashMap::new(),

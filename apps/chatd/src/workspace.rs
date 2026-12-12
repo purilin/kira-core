@@ -1,3 +1,4 @@
+mod inspect;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chat_core::{
     catalog::{EffectKind, ToolSpec, matches_schema},
@@ -130,6 +131,13 @@ impl Workspace {
         };
         vec![
             spec(
+                "workspace.search",
+                "Search names and text under path (empty for root). Literal, case-insensitive, first 32 KiB per file. Narrow path if truncated.",
+                EffectKind::Read,
+                json!({"path":path,"query":{"type":"string","minLength":1,"maxLength":128}}),
+                json!(["path", "query"]),
+            ),
+            spec(
                 "workspace.list",
                 "List files and directories. Use an empty path for the root.",
                 EffectKind::Read,
@@ -145,9 +153,9 @@ impl Workspace {
             ),
             spec(
                 "workspace.write",
-                "Create a file or replace its entire contents.",
+                "Write a complete file. Prefer create_only=true to create parents and avoid overwriting.",
                 EffectKind::Write,
-                json!({"path":path,"data":{"type":"string"},"encoding":encoding}),
+                json!({"path":path,"data":{"type":"string"},"encoding":encoding,"create_only":{"type":"boolean"}}),
                 json!(["path", "data"]),
             ),
             spec(
@@ -178,6 +186,7 @@ impl Workspace {
         }
         let path = args["path"].as_str().expect("validated path");
         let result = match spec.id.as_str() {
+            "workspace.search" => self.search(path, args["query"].as_str().unwrap()),
             "workspace.list" => self.list(path, args["after"].as_str().unwrap_or_default()),
             "workspace.mkdir" => self.mkdir(path).map(|()| json!({})),
             "workspace.read" => self.read(
@@ -187,13 +196,20 @@ impl Workspace {
             ),
             "workspace.write" => {
                 let data = args["data"].as_str().expect("validated data");
+                let write = |bytes: &[u8]| {
+                    if args["create_only"] == true {
+                        self.stage_attachment(path, bytes)?.publish_new()
+                    } else {
+                        self.write(path, bytes)
+                    }
+                };
                 if args["encoding"] == "base64" {
                     STANDARD
                         .decode(data)
                         .map_err(io::Error::other)
-                        .and_then(|bytes| self.write(path, &bytes))
+                        .and_then(|bytes| write(&bytes))
                 } else {
-                    self.write(path, data.as_bytes())
+                    write(data.as_bytes())
                 }
                 .map(|()| json!({}))
             }
@@ -202,6 +218,7 @@ impl Workspace {
         match result {
             Ok(data) => ActionStatus::checked_output(data, &spec.output_schema),
             Err(error) => ActionStatus::RejectedWith(json!({"code": match error.kind() {
+                io::ErrorKind::AlreadyExists => "already_exists",
                 io::ErrorKind::NotFound => "not_found",
                 io::ErrorKind::InvalidData => "invalid_encoding",
                 io::ErrorKind::InvalidInput => "invalid_path",

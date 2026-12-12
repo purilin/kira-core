@@ -103,6 +103,7 @@ impl Inbox {
                 .bind(options.direct_quiet_ms)
                 .bind(options.group_quiet_ms)
                 .bind(options.max_batch_wait_ms)
+                .bind(self.active_rooms())
                 .fetch_optional(&mut *txn)
                 .await?;
         let Some((seq, focused, watched, batchable)) = row else {

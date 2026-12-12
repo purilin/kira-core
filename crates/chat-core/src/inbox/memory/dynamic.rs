@@ -207,7 +207,18 @@ impl Inbox {
         .bind(before_seq)
         .fetch_all(&self.0)
         .await?;
-        let mut context = Vec::new();
+        // One short-lived topic can stand in for several quotes. Only enabled labels
+        // and already observed, shareable evidence participate. No derived record survives.
+        let labels: Vec<(String, String)> = if rows.len() >= 2 {
+            sqlx::query_as("SELECT l.name,a.alias FROM memory_label_aliases a JOIN memory_labels l ON l.id=a.label_id
+                WHERE l.enabled AND length(a.alias)>=2 AND length(l.name)<=48 ORDER BY a.alias LIMIT 512")
+                .fetch_all(&self.0).await?
+        } else {
+            Vec::new()
+        };
+        const THREAD_MS: i64 = 45 * 60_000;
+        let mut candidates = std::collections::BTreeMap::<&str, Vec<(i64, i64)>>::new();
+        let mut excerpts = Vec::new();
         for (seq, payload, observed) in rows {
             let event: crate::event::Event = serde_json::from_str(&payload)
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
@@ -226,17 +237,62 @@ impl Inbox {
             else {
                 continue;
             };
+            if !labels.is_empty() {
+                let sample = text[..text.floor_char_boundary(text.len().min(512))].to_lowercase();
+                for (label, alias) in &labels {
+                    if sample.contains(alias) {
+                        let sources = candidates.entry(label).or_default();
+                        if sources.last().is_none_or(|(last, _)| *last != seq) {
+                            sources.push((seq, observed));
+                        }
+                    }
+                }
+            }
             let end = text.floor_char_boundary(text.len().min(224));
             let content = json!({"kind":event.kind,"excerpt":&text[..end],"observed_ms":observed});
             if content.to_string().len() > 320 {
                 continue;
             }
+            excerpts.push((
+                seq,
+                HistoryItem {
+                    role: "recent_observation",
+                    content,
+                },
+            ));
+        }
+        let mut context = Vec::new();
+        // Once grouped, old quotes should not reappear when the short-lived topic expires.
+        for sources in candidates.values_mut() {
+            if sources.len() >= 2 {
+                excerpts.retain(|(seq, _)| !sources.iter().any(|(source, _)| seq == source));
+            }
+            sources.retain(|(_, time)| now_ms - time < THREAD_MS);
+            sources.truncate(4);
+        }
+        if let Some((topic, sources)) = candidates
+            .into_iter()
+            .filter(|(_, v)| v.len() >= 2)
+            .max_by_key(|(_, v)| {
+                v.iter()
+                    .map(|(_, time)| THREAD_MS - (now_ms - time))
+                    .sum::<i64>()
+            })
+        {
             context.push(HistoryItem {
-                role: "recent_observation",
-                content,
+                role: "recent_thread",
+                content: json!({"topic":topic,"minutes_ago":(now_ms-sources[0].1)/60_000}),
             });
-            dependencies.observations.push(seq);
-            if context.len() == 2 {
+            dependencies
+                .observations
+                .extend(sources.iter().map(|(seq, _)| seq));
+        }
+        for (seq, item) in excerpts {
+            if !dependencies.observations.contains(&seq) {
+                context.push(item);
+                dependencies.observations.push(seq);
+            }
+            if context.len() >= 2 {
                 break;
             }
         }
@@ -277,6 +333,37 @@ mod tests {
             account: "bot".into(),
             conversation: room.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn recurring_recent_topic_replaces_quotes_until_it_fades() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("db")).await.unwrap();
+        let a = event(&db, "A", "one", "音乐和歌曲的私人细节", true).await;
+        let b = event(&db, "C", "two", "乐器的具体型号", true).await;
+        let current = event(&db, "B", "now", "hello", false).await;
+        observed(&db, a).await;
+        observed(&db, b).await;
+        let now = jiff::Timestamp::now().as_millisecond();
+        let mut deps = MemoryDependencies::default();
+        let context = db
+            .recent_observations(&scope("B"), current, now, &mut deps)
+            .await
+            .unwrap();
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].role, "recent_thread");
+        assert_eq!(context[0].content["topic"], "music");
+        assert_eq!(deps.observations, vec![b, a]);
+        let later = db
+            .recent_observations(
+                &scope("B"),
+                current,
+                now + 46 * 60_000,
+                &mut MemoryDependencies::default(),
+            )
+            .await
+            .unwrap();
+        assert!(later.is_empty());
     }
 
     #[tokio::test]

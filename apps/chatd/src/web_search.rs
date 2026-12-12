@@ -34,13 +34,17 @@ struct Hit {
 }
 
 impl WebSearch {
-    pub fn from_env() -> Option<Self> {
+    pub fn key() -> Option<reqwest::header::HeaderValue> {
         let secret = std::env::var("BRAVE_SEARCH_API_KEY").ok()?;
         let mut key = reqwest::header::HeaderValue::from_str(secret.trim()).ok()?;
         if key.is_empty() {
             return None;
         }
         key.set_sensitive(true);
+        Some(key)
+    }
+    pub fn from_env() -> Option<Self> {
+        let key = Self::key()?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())

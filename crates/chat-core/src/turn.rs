@@ -238,6 +238,14 @@ impl ActionStatus {
 }
 
 pub trait CatalogProvider {
+    fn processing(
+        &self,
+        _scope: &Scope,
+        _external_id: &str,
+        _active: bool,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     fn independent_outbox(&self) -> bool {
         false
     }
@@ -419,6 +427,7 @@ where
     {
         return Ok(TurnOutcome::ActionRecorded);
     }
+    let selection_guard = inbox.select_room().await;
     let mut turn =
         if let Some(active) = inbox.continuation(None).await.map_err(|e| e.to_string())? {
             active
@@ -462,6 +471,14 @@ where
                 snapshot_seq,
             }
         };
+    let Some(_active) = inbox.start_selected(Scope {
+        client_id: turn.trigger.client_id.clone(),
+        account: turn.trigger.event.account.clone(),
+        conversation: turn.trigger.event.conversation.clone(),
+    }) else {
+        return Ok(TurnOutcome::Idle);
+    };
+    drop(selection_guard);
     let mut opened = OpenImages::default();
     let config = RunConfig {
         day,
@@ -890,7 +907,7 @@ where
                 .map_err(|e| e.to_string())?;
             prepared = true;
         }
-        tools::prefer_upload(&catalog, &exchanges, &mut selection);
+        tools::prefer_next(&catalog, &exchanges, &mut selection);
         let limit = config.turn.max_visible_tools;
         let offer_image = on_demand
             && limit >= 3
@@ -920,7 +937,14 @@ where
             has_adapter && slots >= 3 + usize::from(!selection.is_empty()) && !legacy_platform_step;
         let local_slots = slots - 2 * usize::from(offer_platform);
         let discover = has_local || (!private.is_empty() && private.len() + 2 > local_slots);
-        let mut offered = offer_tools(&selection, local_slots, discover);
+        // Hints must not displace discovery when the initial guess is wrong.
+        // Explicit search results still receive all available slots on the next step.
+        let candidates = if exchanges.is_empty() && discover && local_slots >= 3 {
+            &selection[..selection.len().min(local_slots - 2)]
+        } else {
+            &selection[..]
+        };
+        let mut offered = offer_tools(candidates, local_slots, discover);
         tools::discovery_hints(&catalog, &mut offered);
         if offer_platform {
             offered.extend(platform_api::offered_tools());
@@ -965,7 +989,18 @@ where
             platforms: &catalog.platforms,
             activity: &catalog.activity,
         };
+        let signal = private_context && !proactive;
+        if signal {
+            catalog_for
+                .processing(&origin, &pending.event.external_event_id, true)
+                .await;
+        }
         let response = driver.complete(&request).await;
+        if signal {
+            catalog_for
+                .processing(&origin, &pending.event.external_event_id, false)
+                .await;
+        }
         let step = match response {
             Ok(step) => step,
             Err(error) => {
@@ -1043,6 +1078,14 @@ where
                     Some(args) => platform_api::call(&catalog, &origin, args),
                     None => Effect::Failed("invalid_arguments"),
                 }
+            } else if call.name == "web_fetch"
+                && !call
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args["url"].as_str())
+                    .is_some_and(|url| tools::supplied_url(url, &unread, &exchanges))
+            {
+                Effect::Failed("use_exact_url_from_current_message_or_web_search")
             } else if call.name == "tools_find" {
                 tools::find_tools(call, &catalog, local_slots, &mut next_selection)
             } else if call.name == "attention_focus" {

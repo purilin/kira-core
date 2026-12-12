@@ -55,7 +55,7 @@ impl ToolRuntime {
         }
     }
 
-    pub(crate) fn search_enabled(&self) -> bool {
+    pub(crate) fn search_configured(&self) -> bool {
         self.search.is_some()
     }
 
@@ -127,6 +127,8 @@ impl ToolRuntime {
             self.drawing
                 .run(&self.inbox, workspace, &self.settings, &action)
                 .await
+        } else if action.client_id == crate::web_fetch::TARGET {
+            crate::web_fetch::run(&action).await
         } else if action.client_id == "host:search" {
             let Some(search) = &self.search else {
                 return ActionStatus::Rejected;
@@ -179,6 +181,9 @@ impl ToolRuntime {
             let Some(workspace) = self.workspace.clone() else {
                 return ActionStatus::Rejected;
             };
+            if action.tool.as_deref() == Some(Workspace::COMMAND) {
+                return workspace.command(&action).await;
+            }
             if action.tool.as_deref() == Some(Workspace::SAVE_ATTACHMENT) {
                 return self.save_attachment(workspace, action).await;
             }
@@ -337,6 +342,9 @@ impl ToolRuntime {
 }
 
 impl CatalogProvider for ToolRuntime {
+    async fn processing(&self, scope: &Scope, external_id: &str, active: bool) {
+        self.platforms.processing(scope, external_id, active).await
+    }
     fn independent_outbox(&self) -> bool {
         true
     }
@@ -548,6 +556,11 @@ impl CatalogProvider for ToolRuntime {
             .min()
             .unwrap_or_default();
         let policy = self.settings.borrow().permissions.internal.clone();
+        let direct = !events.is_empty()
+            && events.iter().all(|e| {
+                e.conversation_options.conversation_kind
+                    == Some(chat_core::event::ConversationKind::Direct)
+            });
         let mut visible = Vec::new();
         let mut routed = Vec::new();
         for tool in catalog.tools {
@@ -572,7 +585,8 @@ impl CatalogProvider for ToolRuntime {
                         }
                         None => true,
                     };
-                    transfer_allowed && policy.allows(&scope.client_id, role, &tool.spec.id)
+                    transfer_allowed
+                        && self.local_allowed(&scope.client_id, role, &tool.spec.id, direct)
                 } else if &tool.target == scope && managed {
                     revision.is_some() && tool.spec.min_role.is_some_and(|minimum| role >= minimum)
                 } else if &tool.target != scope && (managed || tool.spec.min_role.is_some()) {
@@ -659,7 +673,18 @@ impl CatalogProvider for ToolRuntime {
                 spec: global_memory_spec(),
             });
         }
-        if self.search.is_some() {
+        if self.settings.borrow().tools.web_fetch_enabled {
+            tools.push(CatalogTool {
+                model_name: crate::web_fetch::TOOL.into(),
+                platform: "web".into(),
+                target: Scope {
+                    client_id: crate::web_fetch::TARGET.into(),
+                    ..scope.clone()
+                },
+                spec: crate::web_fetch::spec(),
+            });
+        }
+        if self.search_configured() && self.settings.borrow().tools.web_search_enabled {
             tools.push(CatalogTool {
                 model_name: "web_search".into(),
                 platform: "web".into(),
@@ -703,6 +728,9 @@ impl CatalogProvider for ToolRuntime {
                 ..scope.clone()
             };
             let mut specs = Workspace::specs();
+            if self.settings.borrow().tools.workspace_commands {
+                specs.extend(Workspace::command_spec());
+            }
             if self.platforms.supports_attachment_fetch(scope).await {
                 specs.push(Workspace::save_attachment_spec());
             }
@@ -713,7 +741,7 @@ impl CatalogProvider for ToolRuntime {
                 model_name: if spec.id == Workspace::SAVE_ATTACHMENT {
                     chat_core::catalog::ATTACHMENT_SAVE.into()
                 } else {
-                    tool_name("local", &target, &spec.id)
+                    spec.id.replace('.', "_")
                 },
                 platform: "workspace".into(),
                 target: target.clone(),

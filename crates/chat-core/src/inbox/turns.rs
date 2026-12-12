@@ -314,7 +314,8 @@ impl Inbox {
             ).bind(&watch.actor).bind(last).bind(watch.seconds).bind(&watch.event_kind).bind(seq).execute(&mut *txn).await?;
         }
         if waiting {
-            sqlx::query("DELETE FROM focus WHERE slot = 1")
+            sqlx::query("DELETE FROM focus WHERE slot = 1 AND client_id=? AND account=? AND conversation=? AND after_seq<=?")
+                .bind(&pending.client_id).bind(&pending.event.account).bind(&pending.event.conversation).bind(last)
                 .execute(&mut *txn)
                 .await?;
         } else if step_no == 0 && keep_focus && !memory_invalid {
@@ -324,7 +325,8 @@ impl Inbox {
                  FROM events WHERE seq = ?
                  ON CONFLICT(slot) DO UPDATE SET
                    client_id = excluded.client_id, account = excluded.account,
-                   conversation = excluded.conversation, expires_at = excluded.expires_at, after_seq = excluded.after_seq",
+                   conversation = excluded.conversation, expires_at = excluded.expires_at, after_seq = excluded.after_seq
+                   WHERE excluded.after_seq>=focus.after_seq OR focus.expires_at<=unixepoch()",
             ).bind(last).bind(seq).execute(&mut *txn).await?;
         }
         if continue_turn {
@@ -387,10 +389,17 @@ impl Inbox {
             "SELECT turn_id, next_step, attempts, proactive,
                  EXISTS(SELECT 1 FROM actions WHERE event_seq=t.turn_id), refreshed, refresh_pending
              FROM turn_continuations AS t
-             WHERE (?1 IS NULL OR turn_id=?1) AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.event_seq = t.turn_id
+             WHERE (?1 IS NULL OR turn_id=?1)
+               AND (?1 IS NOT NULL OR NOT EXISTS (
+                  SELECT 1 FROM events e JOIN json_each(?2) busy
+                    ON (e.client_id,e.account,e.payload ->> '$.conversation')=
+                       (busy.value ->> '$.client_id', busy.value ->> '$.account', busy.value ->> '$.conversation')
+                  WHERE e.seq=t.turn_id))
+               AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.event_seq = t.turn_id
                 AND a.status IN ('pending', 'in_flight')) ORDER BY turn_id LIMIT 1",
         )
         .bind(turn_id)
+        .bind(self.active_rooms())
         .fetch_optional(&self.0)
         .await?;
         let Some((id, next_step, attempts, proactive, has_actions, refreshed, refresh_pending)) =

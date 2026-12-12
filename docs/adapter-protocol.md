@@ -169,3 +169,14 @@ Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数�
 `[attention].wake_keywords` 是群聊唤醒词列表，默认留空。Core 对标记为 `group` 的消息匹配正文及前 32 个消息段中的文本段，按大小写不敏感的子串匹配。命中时提升为 `wake`，可以打断群聊休眠。默认保留合批节奏，适配器显式声明的投递模式继续生效。
 
 管理员可在网页的「配置 → 回复与注意力」按平台、账号和会话勾选黑名单。勾选即时停止该会话的新回合并清理待办。Core 继续保存事件和返回收件回执。取消勾选后由新事件恢复处理。已经送达适配器的操作仍以平台回执为准。
+
+## 私聊处理状态
+
+适配器在 `hello` 里可选声明 `"processing":true`。确认 `hello_ack.processing` 后才能依赖此能力。未声明时不会收到新帧。直接私聊的每次非主动模型调用开始和结束时，Core 尝试向来源连接发送下列状态。
+
+```json
+{"type":"processing","account":"bot","conversation":"room","external_event_id":"e1","active":true,"ttl_ms":45000}
+{"type":"processing","account":"bot","conversation":"room","external_event_id":"e1","active":false,"ttl_ms":0}
+```
+
+适配器可据此展示「正在处理」，按账号、会话和触发事件 ID 匹配。不需要回执，不产生动作。每次工具续轮可再次开始处理。模型仍可选择沉默，调用失败也会结束状态。通知允许丢失，收到结束、连接断开或 TTL 到期时应清除展示。

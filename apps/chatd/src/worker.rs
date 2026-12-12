@@ -18,13 +18,21 @@ pub async fn run(
     google_auth: watch::Receiver<GoogleAuth>,
 ) {
     tokio::join!(
-        run_turns(&inbox, &tools, settings.clone(), google_auth.clone()),
+        futures_util::future::join_all(
+            (0..chat_core::config::MAX_PARALLEL_CONVERSATIONS).map(|lane| run_turns(
+                &inbox,
+                &tools,
+                settings.clone(),
+                google_auth.clone(),
+                lane
+            ))
+        ),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         recover_claims(&inbox),
-        maintain(&inbox, settings, google_auth),
+        maintain(&inbox, settings.clone(), google_auth.clone()),
     );
 }
 
@@ -130,6 +138,7 @@ async fn run_turns(
     tools: &ToolRuntime,
     mut settings: watch::Receiver<Config>,
     mut google_auth: watch::Receiver<GoogleAuth>,
+    lane: usize,
 ) {
     let mut last_proactive = Instant::now();
     let mut last_social_check = last_proactive;
@@ -138,6 +147,12 @@ async fn run_turns(
     let mut retry_delay = 1;
     loop {
         let config = settings.borrow_and_update().clone();
+        if lane >= config.turn.parallel_conversations {
+            if settings.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
         let saved_auth = google_auth.borrow_and_update().clone();
         if !config.model.name.trim().is_empty() {
             let persona = &config.persona.system_prompt;
@@ -173,6 +188,7 @@ async fn run_turns(
                     driver,
                     &mut last_proactive,
                     &mut last_social_check,
+                    lane == 0,
                 )
                 .await
                 {
@@ -227,9 +243,10 @@ async fn step(
     driver: &RigDriver,
     last_proactive: &mut Instant,
     last_social_check: &mut Instant,
+    background: bool,
 ) -> Result<TurnOutcome, String> {
     let interval = Duration::from_secs(config.attention.background_check_interval_secs);
-    let proactive_due = last_proactive.elapsed() >= interval;
+    let proactive_due = background && last_proactive.elapsed() >= interval;
     if proactive_due {
         *last_proactive = Instant::now();
     }
@@ -244,7 +261,10 @@ async fn step(
         |action| tools.dispatch(action),
     )
     .await?;
-    if outcome != TurnOutcome::Idle || config.budget.proactive_cloud_calls_per_day == 0 {
+    if !background
+        || outcome != TurnOutcome::Idle
+        || config.budget.proactive_cloud_calls_per_day == 0
+    {
         return Ok(outcome);
     }
     let now = time::OffsetDateTime::now_utc();
@@ -261,6 +281,9 @@ async fn step(
             {
                 continue;
             }
+            let Some(_active) = inbox.start_contact(&follow.scope).await else {
+                continue;
+            };
             if let Some(claim) = inbox
                 .claim_follow_up(follow.id, now_ms, &day, &config.budget)
                 .await
@@ -297,6 +320,9 @@ async fn step(
         }
         let now = time::OffsetDateTime::now_utc();
         let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+        let Some(_active) = inbox.start_contact(&route.scope).await else {
+            continue;
+        };
         if let Some(claim) = inbox
             .claim_contact(
                 &route.person,

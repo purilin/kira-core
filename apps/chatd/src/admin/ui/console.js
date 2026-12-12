@@ -33,7 +33,7 @@ const views = {
   turns: ["回合调试", "从入站事件追踪模型回合、工具调用与平台动作。"],
   memories: ["记忆库", "按平台和会话查看情景、事实和聊天记录。"],
   relationships: ["关系图谱", "浏览对话里积累的关系及其来源。"],
-  settings: ["配置", "管理模型、回复节奏和记忆行为。"],
+  settings: ["配置", "管理对话、工具权限和运行方式。"],
 };
 
 const groups = [
@@ -42,6 +42,11 @@ const groups = [
     ["核心人格", ["persona.system_prompt"]],
     ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
   ] },
+  { id: "tools", title: "工具与权限", icon: "key", sections: [
+    ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_fetch_min_role"]],
+    ["共享工作区", ["workspace.enabled", "tools.workspace_min_role"]],
+    ["文件命令", ["tools.workspace_commands", "tools.command_min_role"]],
+  ] },
   { id: "drawing", title: "图像生成", icon: "spark", sections: [
     ["画图工具", ["image_generation.enabled", "image_generation.provider", "image_generation.daily_limit", "image_generation.min_role"]],
     ["供应商设置", ["image_generation.agy_model", "image_generation.model", "image_generation.base_url", "image_generation.timeout_secs"]],
@@ -49,7 +54,7 @@ const groups = [
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
     ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
     ["群聊注意力", ["attention.group_sleep_minutes", "attention.wake_keywords"]],
-    ["回合限制", ["turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
+    ["回合限制", ["turn.parallel_conversations", "turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
     ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
   ] },
   { id: "memory", title: "记忆与预算", icon: "stack", sections: [
@@ -62,6 +67,14 @@ const groups = [
 ];
 
 const descriptions = {
+  "turn.parallel_conversations": ["并行会话数", "同时等待模型回复的会话数。同一会话始终按顺序处理。", 1, 4],
+  "tools.web_search_enabled": ["搜索公开网页", "使用 Brave Search 查找资料。启动前需设置 BRAVE_SEARCH_API_KEY。"],
+  "tools.web_fetch_enabled": ["阅读链接", "直接提取公网 HTTPS 网页正文，无需搜索密钥。不会跟随跳转或登录。"],
+  "tools.web_fetch_min_role": ["阅读链接的最低角色", "未声明角色的适配器按访客处理。"],
+  "workspace.enabled": ["启用工作区", "对所有会话共用。关闭后也无法保存附件、上传文件或生成图片。修改后需重启。"],
+  "tools.workspace_min_role": ["文件操作的最低角色", "影响列目录、搜索、读写、保存附件、上传和文件命令。工作区中的文件可被其他获准会话读取。"],
+  "tools.workspace_commands": ["允许文件命令", "仅限私聊。统计、校验或查看文件首尾，每次读取一个不超过 256 KiB 的文件。"],
+  "tools.command_min_role": ["文件命令的最低角色", "至少需要用户身份，同时满足工作区角色要求。仅执行固定命令，不接受脚本或额外参数。"],
   "image_generation.enabled": ["启用画图", "让符合权限的会话调用画图工具。生成的图片保存到工作区 generated/。"],
   "image_generation.provider": ["画图供应商", "独立于聊天模型，可在保存后切换。"],
   "image_generation.daily_limit": ["每日上限", "全局共享，按 UTC 日重置。供应商请求发出后计入额度。设为 0 暂停画图。", 0, 10000],
@@ -105,9 +118,13 @@ const descriptions = {
   "logging.level": ["日志级别", "更详细的级别会记录更多运行元数据。"],
 };
 
+const roles = [["guest", "访客及以上"], ["user", "用户及以上"], ["admin", "仅管理员"]];
 const options = {
+  "tools.web_fetch_min_role": roles,
+  "tools.workspace_min_role": roles,
+  "tools.command_min_role": roles.slice(1),
   "image_generation.provider": [["google_acp", "Antigravity · AGY"], ["openai", "OpenAI 兼容"]],
-  "image_generation.min_role": [["guest", "访客及以上"], ["user", "用户及以上"], ["admin", "仅管理员"]],
+  "image_generation.min_role": roles,
   "social_contact.relationship_mode": [[null, "自动"], [true, "按熟人关系"], [false, "按配置文件名单"]],
   "model.provider": [["openai", "OpenAI 兼容"], ["google_acp", "Google ACP · Antigravity"]],
   "model.input_modalities": [[["text"], "仅文本"], [["text", "image"], "文本和图片"]],
@@ -642,7 +659,16 @@ function renderSettingsStatus() {
     body.append(el("p", "", "当前使用读令牌。可以在管理接口中切换令牌。"));
   }
   status.append(header, body);
-  $("settings-status").replaceChildren(status);
+  const side = $("settings-status");
+  side.replaceChildren(status);
+  if (state.group === "tools" && !state.stale && !$("settings-search").value) {
+    const tips = el("section", "access-guide");
+    const title = el("h2");
+    title.append(icon("key"), document.createTextNode("权限怎么选"));
+    tips.append(title, el("p", "", "多人共用时，建议把文件操作设为用户及以上，文件命令仅对管理员开放。"),
+      el("p", "", "旧版适配器按访客处理。需要更高权限时，请先让适配器接入角色验证。"));
+    side.append(tips);
+  }
 }
 
 const promptSections = [
@@ -652,6 +678,8 @@ const promptSections = [
   ["conversation", "会话场景", [
     ["direct", "私聊", "会话明确标记为私聊时加载。"],
     ["group", "群聊", "会话明确标记为群聊时加载。"],
+    ["recent", "近期关注", "有可共享的近期话题或观察时加载。"],
+    ["guidance", "平台语境", "当前适配器提供了场景说明时加载。"],
     ["own_activity", "近期个人活动", "私聊上下文包含近期本人活动时加载。"],
     ["interaction", "互动事件", "本轮包含结构化互动事件时加载。"],
   ]],
@@ -664,6 +692,8 @@ const promptSections = [
     ["discovery", "发现工具", "提供本地工具发现入口时加载。"],
     ["history", "当前会话历史", "历史查询工具可用或本轮已经调用时加载。"],
     ["global_memory", "跨会话记忆", "跨会话记忆搜索可用或本轮已经调用时加载。"],
+    ["external", "外部内容", "涉及网页或文件工具时加载。"],
+    ["files", "共享文件", "涉及工作区或附件保存时加载。"],
     ["attachment", "保存附件", "附件保存工具可用或本轮已经调用时加载。"],
     ["image", "视觉输入", "提供图文输入或涉及按需打开图片时加载。"],
     ["platform", "平台操作", "平台文档或调用工具可用或本轮已经调用时加载。"],
@@ -791,12 +821,44 @@ function renderConversationBlacklist() {
   return section;
 }
 
+function renderToolStatus() {
+  const { effective: active, tool_status: status } = state.config;
+  const section = el("section", "card tool-status");
+  const heading = el("div", "panel-heading");
+  heading.append(el("h2", "", "运行中的工具"), el("span", "badge neutral", status.permissions === "roles" ? "逐项授权" : "兼容模式"));
+  const grid = el("div", "tool-grid");
+  const commands = status.commands || [];
+  const files = status.workspace_enabled;
+  for (const [symbol, title, enabled, missing] of [
+    ["search", "网页搜索", active["tools.web_search_enabled"], !status.search_key_configured && "缺少密钥"],
+    ["network", "阅读链接", active["tools.web_fetch_enabled"]],
+    ["stack", "共享工作区", files],
+    ["terminal", "文件命令", active["tools.workspace_commands"], !files ? "需工作区" : !commands.length && "命令不可用"],
+  ]) {
+    const item = el("div", "tool-state");
+    const badge = el("span", "tool-indicator " + (!enabled ? "" : missing ? "warn" : "good"));
+    badge.append(el("span", "status-dot"), document.createTextNode(!enabled ? "已关闭" : missing || "已开启"));
+    item.append(icon(symbol), el("strong", "", title), badge);
+    grid.append(item);
+  }
+  const details = el("div", "tool-details");
+  if (commands.length) {
+    details.append(el("span", "", "本机命令"));
+    for (const command of commands) details.append(el("code", "", command));
+  }
+  const hint = status.permissions === "roles" ? "逐项授权会额外检查工具白名单和适配器的角色上限。" : "具体可用范围由角色和适配器能力决定。";
+  details.append(el("p", "", hint));
+  section.append(heading, grid, details);
+  return section;
+}
+
 function renderSettings() {
   if (!state.config) return;
   const nav = groups.map((group) => {
     const tab = button(group.title, "", () => {
       state.group = group.id;
       $("settings-search").value = "";
+      $("modified-only").checked = false;
       renderSettings();
       $("groups").querySelector('[aria-pressed="true"]')?.focus();
     });
@@ -811,6 +873,9 @@ function renderSettings() {
   const contents = [];
   for (const group of groups) {
     if (group.id !== state.group && !search && !modifiedOnly) continue;
+    if (group.id === "tools" && !search && !modifiedOnly && state.config.tool_status) {
+      contents.push(renderToolStatus());
+    }
     for (const [title, paths] of group.sections) {
       const matches = paths.filter((path) => state.schema.has(path) && settingApplies(path)
         && (!modifiedOnly || configured.includes(path) || state.draft.has(path))

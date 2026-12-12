@@ -7,6 +7,7 @@ mod paths;
 mod platforms;
 mod plugins;
 mod tool_runtime;
+mod web_fetch;
 mod web_search;
 mod worker;
 mod workspace;
@@ -308,7 +309,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         settings.clone(),
         credentials.clone(),
     );
-    tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools.search_enabled()));
+    tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools.search_configured()));
     let admin = match config.admin.listen {
         Some(address) => {
             let router = admin::router(
@@ -333,7 +334,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     };
     tokio::pin!(admin_server);
     let router = gateway::router(inbox.clone(), platforms, plugins, settings.clone());
-    let tools_search_enabled = tools.search_enabled();
+    let tools_search_configured = tools.search_configured();
     let worker = worker::run(inbox, tools, settings, credentials.subscribe());
     tokio::pin!(worker);
     let server = async move {
@@ -374,7 +375,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
                 config = candidate;
                 let _ = updates.send(config.clone());
                 let _ = active_updates.send((config.clone(), digest(&last_seen)));
-                tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools_search_enabled));
+                tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools_search_configured));
                 tracing::info!(
                     event = "config.reloaded",
                     config_path = %paths.config.display(),
@@ -419,7 +420,8 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         "pace_replies":config.attention.pace_replies,
         "relationship_mode":config.social_contact.uses_relationships(),
         "timezone":config.social_contact.timezone,
-        "web_search":search,
+        "web_search":search && config.tools.web_search_enabled,
+        "web_fetch":config.tools.web_fetch_enabled, "workspace_commands":config.workspace.enabled && config.tools.workspace_commands, "parallel_conversations":config.turn.parallel_conversations,
     })
 }
 

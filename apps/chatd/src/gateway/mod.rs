@@ -85,6 +85,8 @@ enum Frame {
         #[serde(default)]
         message_send: MessageSendCapabilities,
         #[serde(default)]
+        processing: bool,
+        #[serde(default)]
         conversation_guidance: ConversationGuidance,
     },
     Event(Event),
@@ -187,6 +189,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         capabilities,
         media,
         mut message_send,
+        processing,
         conversation_guidance,
         authorization,
     }) = serde_json::from_str(&text)
@@ -248,6 +251,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if roles && gateway.inbox.require_adapter_roles(&client).await.is_err() {
         return;
     }
+    let (processing_tx, mut processing_rx) = mpsc::channel(16);
     let (authorization_tx, mut authorization_rx) = mpsc::channel(16);
     let mut checks = HashMap::<Uuid, oneshot::Sender<Decision>>::new();
     let session = Uuid::new_v4();
@@ -277,6 +281,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         .register(
             client.clone(),
             Session {
+                processing: processing.then_some(processing_tx),
                 message_send: tools.contains("message.send"),
                 id: session,
                 replaced: sender,
@@ -295,6 +300,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     drop(registration);
     let mut ack =
         json!({"type":"hello_ack","version":1,"client_id":client,"actor_scope":actor_scope});
+    if processing {
+        ack["processing"] = json!(true);
+    }
     if !tools.contains("message.send") {
         message_send = MessageSendCapabilities::default();
     }
@@ -344,6 +352,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         || socket.send(Message::Ping(Default::default())).await.is_err() {
                         break;
                     }
+                }
+                Some(frame)=processing_rx.recv(), if processing => {
+                    if !send(&mut socket,frame).await {break;}
                 }
                 request = authorization_rx.recv(), if roles => {
                     if let Some(query) = request {

@@ -5,6 +5,10 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
     UNION SELECT client_id,account,conversation FROM focus WHERE expires_at>unixepoch()
     UNION SELECT client_id,account,conversation FROM watches WHERE expires_at>unixepoch()
     UNION SELECT client_id,account,conversation FROM conversation_attention WHERE focus_until_ms>unixepoch('subsec')*1000
+), available_rooms AS MATERIALIZED (
+    SELECT * FROM eligible_rooms
+    EXCEPT SELECT value ->> '$.client_id', value ->> '$.account', value ->> '$.conversation'
+           FROM json_each(?6)
 ), busy_rooms AS MATERIALIZED (
     SELECT DISTINCT origin.client_id, origin.account, origin.payload ->> '$.conversation' AS room
     FROM turn_continuations active CROSS JOIN events origin ON origin.seq=active.turn_id
@@ -20,7 +24,7 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
                 OR a.focus_until_ms>unixepoch('subsec')*1000)
             THEN 'conversational' ELSE 'immediate' END)='conversational' AS batchable,
         COALESCE(a.focus_until_ms,0)>unixepoch('subsec')*1000 AS attention_focus
-    FROM eligible_rooms r CROSS JOIN pending_inputs p USING(client_id,account,room)
+    FROM available_rooms r CROSS JOIN pending_inputs p USING(client_id,account,room)
     CROSS JOIN events e ON e.seq=p.seq
     LEFT JOIN conversation_attention a ON a.client_id=p.client_id AND a.account=p.account AND a.conversation=p.room
     WHERE p.kind NOT IN ('message','interaction') OR p.delivery='immediate'
