@@ -587,6 +587,7 @@ mod tests {
                 accounts: ["bot".into()].into(),
                 capabilities: Default::default(),
                 authorization: Some((auth, queries)),
+                config: None,
                 conversation_guidance: Default::default(),
             },
             receive,

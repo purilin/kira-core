@@ -188,6 +188,16 @@ const errorTexts = {
   not_found: "未找到这条记录。",
   invalid_memory: "内容或长度不符合该记录的要求。",
   memory_conflict: "记录已被修改，或同一会话中已有相同关系。请刷新后再试。",
+  adapter_offline: "适配器已离线，请等它重新连接后刷新。",
+  adapter_config_unsupported: "适配器未开放此范围的配置。",
+  adapter_account_unknown: "当前连接没有此账号，请刷新平台列表。",
+  adapter_config_busy: "适配器正在处理其他配置请求，请稍后重试。",
+  adapter_config_large: "改动内容太大，请分批保存。",
+  adapter_config_timeout: "读取配置超时，请检查适配器连接。",
+  adapter_config_invalid: "适配器返回的配置不符合规范，已停止加载。",
+  adapter_config_rejected: "适配器拒绝了这些改动，请核对字段和取值范围。",
+  adapter_save_failed: "适配器未能写入配置，请检查文件权限。",
+  adapter_save_unknown: "未收到可靠的保存结果。请重新读取并核对，系统不会自动重发。",
   duplicate_client: "这个名称已经用过了。请选择其他名称，或为已有适配器更换令牌。",
   invalid_client_label: "请使用 1 至 80 个字符的名称，不能使用内置名称 Kira Web。",
   origin_rejected: "管理接口拒绝了当前页面来源。",
@@ -262,7 +272,10 @@ function loadView() {
     location.hash = state.view;
     return;
   }
-  if (state.view === "clients" && view !== "clients") clientPanel.reset();
+  if (state.view === "clients" && view !== "clients") {
+    if (!adapterEditor.canLeave()) { location.hash = "clients"; return; }
+    clientPanel.reset();
+  }
   state.view = view;
   showView();
   if (!state.config) return;

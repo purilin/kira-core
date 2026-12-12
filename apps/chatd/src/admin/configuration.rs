@@ -454,7 +454,7 @@ pub(super) async fn view(
         .image_generation_used(&day)
         .await
         .map_err(ApiError::internal)?;
-    let adapters = state.platforms.admin_adapters().await;
+    let adapters = state.platforms.admin_adapters(false).await;
     let (active, active_revision) = &*state.active.borrow();
     let mut redacted = vec!["model.base_url", "environment_credentials"];
     if !access.can_write {

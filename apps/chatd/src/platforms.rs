@@ -1,6 +1,7 @@
 //! Online platform capabilities and the channel to each active client session.
 
 pub(crate) mod authorization;
+pub(crate) mod config;
 pub(crate) mod image_cache;
 pub(crate) mod media;
 
@@ -98,6 +99,7 @@ pub(crate) struct Session {
     pub(crate) processing: Option<mpsc::Sender<serde_json::Value>>,
     pub(crate) turn_status: Option<mpsc::Sender<serde_json::Value>>,
     pub(crate) label: String,
+    pub(crate) config: Option<config::Link>,
     pub(crate) conversation_guidance: ConversationGuidance,
     pub(crate) accounts: HashSet<String>,
     pub(crate) capabilities: HashMap<String, ToolSpec>,
@@ -191,16 +193,44 @@ impl PlatformSessions {
         entries.into_iter().map(|(_, value)| value).collect()
     }
 
-    pub(crate) async fn account_counts(&self) -> HashMap<String, usize> {
+    pub(crate) async fn config_link(
+        &self,
+        client: &str,
+        account: Option<&str>,
+    ) -> Result<config::Link, config::Failure> {
+        use config::Failure;
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(client).ok_or(Failure::Offline)?;
+        let link = session.config.as_ref().ok_or(Failure::Unsupported)?;
+        if !link.supports(account) {
+            return Err(Failure::Unsupported);
+        }
+        if account.is_some_and(|id| !session.accounts.contains(id)) {
+            return Err(Failure::WrongAccount);
+        }
+        Ok(link.clone())
+    }
+
+    pub(crate) async fn client_status(
+        &self,
+        can_write: bool,
+    ) -> HashMap<String, (usize, Option<serde_json::Value>)> {
         self.sessions
             .lock()
             .await
             .iter()
-            .map(|(id, session)| (id.clone(), session.accounts.len()))
+            .map(|(id, session)| {
+                let config = session
+                    .config
+                    .as_ref()
+                    .filter(|_| can_write)
+                    .map(|link| link.declaration(Some(&session.accounts)));
+                (id.clone(), (session.accounts.len(), config))
+            })
             .collect()
     }
 
-    pub(crate) async fn admin_adapters(&self) -> Vec<serde_json::Value> {
+    pub(crate) async fn admin_adapters(&self, can_write: bool) -> Vec<serde_json::Value> {
         let sessions = self.sessions.lock().await;
         let mut entries: Vec<_> = sessions
             .iter()
@@ -211,6 +241,7 @@ impl PlatformSessions {
                     id,
                     serde_json::json!({
                         "id":id,"label":session.label,"account_count":session.accounts.len(),
+                        "adapter_config":session.config.as_ref().map(|link|link.declaration(can_write.then_some(&session.accounts))),
                         "actor_scope":session.actor_scope,"roles":session.authorization.is_some(),
                         "message_send":session.message_send,"media_fetch":session.media.fetch,
                         "attachment_fetch":session.media.attachments,
@@ -582,6 +613,7 @@ mod guidance_tests {
             accounts: HashSet::from(["bot".into()]),
             capabilities: HashMap::new(),
             authorization: None,
+            config: None,
             conversation_guidance: serde_json::from_value(guidance).unwrap(),
         }
     }

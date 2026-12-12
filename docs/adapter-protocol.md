@@ -4,7 +4,7 @@
 
 适配器可在 `hello` 中声明 `"media":{"fetch":true}`，用 `content.parts` 上报图文并响应 Core 的按需取图。握手、分块格式和模型配置见 [多模态接入](multimodal-protocol.md)。
 
-适配器向管理台开放自定义设置的提案见[适配器配置面板 v1 草案](design/adapter-config-v1.md)。其中的配置帧尚未上线。
+在 `hello` 增加 `"adapter_config":{"version":1,"scopes":["instance","account"]}`，协商成功后处理 `config.get`、`config.patch` 并回复 `config.result`，即可在管理台「平台接入 → 配置」编辑适配器设置。详见[适配器配置面板 v1](design/adapter-config-v1.md)和 [Python 示例](../examples/adapter/config_demo.py)。
 
 ## 接收和会话节奏
 

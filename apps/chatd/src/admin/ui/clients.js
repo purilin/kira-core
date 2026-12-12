@@ -11,6 +11,7 @@ const clientPanel = (() => {
   dialog.onclose = () => dialog.replaceChildren();
 
   function reset() {
+    adapterEditor.reset();
     version++;
     dialog.close();
     dialog.replaceChildren();
@@ -175,10 +176,18 @@ const clientPanel = (() => {
       row.append(detail);
       if (state.config.can_write) {
         const controls = el("div", "client-actions");
-        controls.append(button("更换令牌", "secondary", () => edit(url, "rotate", item)),
+        const configurable = item.adapter_config && (item.adapter_config.scopes.includes("instance") || item.adapter_config.accounts?.length);
+        const editConfig = button("配置", configurable ? "primary" : "secondary", () => adapterEditor.open(item));
+        editConfig.prepend(icon("sliders"));
+        if (!configurable) {
+          editConfig.disabled = true;
+          detail.append(el("small", "ac-unavailable", !item.online ? "上线后可检查配置能力" : "适配器未开放配置，请检查 adapter_config 声明"));
+        }
+        controls.append(editConfig, button("更换令牌", "secondary", () => edit(url, "rotate", item)),
           button("撤销", "secondary client-remove", () => edit(url, "revoke", item)));
         row.append(controls);
       }
+      if (!state.config.can_write) detail.append(el("small", "ac-unavailable", "使用可写管理令牌查看配置"));
       list.append(row);
     }
     root.replaceChildren(gateway, list);

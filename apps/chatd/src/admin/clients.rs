@@ -5,16 +5,19 @@ use crate::{
     gateway::WEB_CLIENT,
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
 use serde_json::json;
 use uuid::Uuid;
 
-pub(super) async fn list(State(state): State<AdminState>) -> ApiResponse {
+pub(super) async fn list(
+    State(state): State<AdminState>,
+    Extension(access): Extension<super::AdminAccess>,
+) -> ApiResponse {
     let clients = state.inbox.clients().await.map_err(ApiError::internal)?;
-    let counts = state.platforms.account_counts().await;
+    let counts = state.platforms.client_status(access.can_write).await;
     let items: Vec<_> = clients
         .into_iter()
         .filter(|(id, _)| id != WEB_CLIENT)
@@ -22,7 +25,8 @@ pub(super) async fn list(State(state): State<AdminState>) -> ApiResponse {
             let accounts = counts.get(&id);
             json!({
                 "id": id, "label": label,
-                "online": accounts.is_some(), "account_count": accounts
+                "online": accounts.is_some(), "account_count": accounts.map(|entry|entry.0),
+                "adapter_config":accounts.and_then(|entry|entry.1.as_ref())
             })
         })
         .collect();

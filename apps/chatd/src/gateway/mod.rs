@@ -143,6 +143,14 @@ enum Frame {
         turn_status: bool,
         #[serde(default)]
         conversation_guidance: ConversationGuidance,
+        #[serde(default)]
+        adapter_config: Value,
+    },
+    #[serde(rename = "config.result")]
+    ConfigResult {
+        request_id: Uuid,
+        #[serde(flatten)]
+        result: Value,
     },
     Event(Event),
     #[serde(rename = "authz.result")]
@@ -251,6 +259,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         processing,
         turn_status,
         conversation_guidance,
+        adapter_config,
         authorization,
     }) = serde_json::from_str(&text)
     else {
@@ -324,6 +333,16 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let (authorization_tx, mut authorization_rx) = mpsc::channel(16);
     let mut checks = HashMap::<Uuid, oneshot::Sender<Decision>>::new();
     let session = Uuid::new_v4();
+    let (config, mut config_rx) = crate::platforms::config::Link::negotiate(
+        if client == WEB_CLIENT {
+            &Value::Null
+        } else {
+            &adapter_config
+        },
+        session,
+    );
+    let config_ack = config.as_ref().map(|link| link.declaration(None));
+    let mut config_results = HashMap::<Uuid, oneshot::Sender<Value>>::new();
     let (sender, mut replaced) = oneshot::channel();
     let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
     let (media_requests, mut pending_media) = mpsc::channel::<MediaDispatch>(MAX_IMAGES_PER_TURN);
@@ -372,6 +391,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 media_requests,
                 file_upload: tools.contains(FILE_UPLOAD),
                 label,
+                config,
                 conversation_guidance,
                 accounts: accounts.clone(),
                 capabilities: available.clone(),
@@ -382,6 +402,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     drop(registration);
     let mut ack =
         json!({"type":"hello_ack","version":1,"client_id":client,"actor_scope":actor_scope});
+    if let Some(info) = &config_ack {
+        ack["adapter_config"] = info.clone();
+    }
     if turn_status {
         ack["turn_status"] = json!(true);
     }
@@ -417,6 +440,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             Duration::from_secs(15),
         );
         loop {
+            config_results.retain(|_, tx| !tx.is_closed());
             checks.retain(|_, sender| !sender.is_closed());
             results.retain(|_, result| !result.sender.is_closed());
             uploads.retain(|_, upload| !upload.completion.is_closed());
@@ -440,6 +464,14 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 }
                 Some(frame)=signal_rx.recv(), if processing || turn_status => {
                     if !send(&mut socket,frame).await {break;}
+                }
+                Some(query) = config_rx.recv(), if config_ack.is_some() => {
+                    if query.response.is_closed() {continue;}
+                    if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(id)) if id == client)
+                        || gateway.platforms.current(&client,session).await.is_none() {break;}
+                    if query.response.is_closed() {continue;}
+                    if !matches!(tokio::time::timeout(Duration::from_secs(5), send(&mut socket,query.frame)).await,Ok(true)) {break;}
+                    config_results.insert(query.id,query.response);
                 }
                 request = authorization_rx.recv(), if roles => {
                     if let Some(query) = request {
@@ -579,6 +611,11 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                         decode_result(ok, data, error, schema.as_ref())
                                     };
                                     let _ = result.send(status);
+                                }
+                            }
+                            Ok(Frame::ConfigResult {request_id,result}) if config_ack.is_some() => {
+                                if let Some(tx)=config_results.remove(&request_id) {
+                                    let _=tx.send(if text.len()<=crate::platforms::config::LIMIT {result} else {Value::Null});
                                 }
                             }
                             Ok(Frame::AuthResult { request_id, decision }) if roles => {

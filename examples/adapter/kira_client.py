@@ -91,10 +91,18 @@ class PlatformRejected(Exception):
     """The platform explicitly rejected the action and did not publish it."""
 
 
+class ConfigRejected(Exception):
+    """Reject a patch without exposing exception text or configuration values."""
+
+    def __init__(self, code, field=None):
+        self.code = code
+        self.field = field
+
+
 class KiraClient:
     def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, resolve_attachment=None,
                  upload_file=None, send_structured=None, authorization=None, authorize=None, capabilities=(), invoke=None,
-                 send_sticker=None, send_voice=None, account_roles=None):
+                 send_sticker=None, send_voice=None, account_roles=None, adapter_config=None):
         endpoint = urlsplit(base_url)
         if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.path not in ("", "/"):
             raise ValueError("base_url must be the HTTP(S) gateway origin")
@@ -117,10 +125,11 @@ class KiraClient:
         self.authorize = authorize
         self.capabilities = list(capabilities)
         self.invoke = invoke
+        self.adapter_config = adapter_config
 
     async def run(self, events, on_receipt=None, *, on_turn_status=None):
         """Run one connection. Supply an async iterator of stable-ID event frames."""
-        tools = ["message.send"]
+        tools = ["message.send"] if self.send_message else []
         if self.upload_file:
             tools.append("file.upload")
         async with ClientSession(headers=self.headers) as http:
@@ -128,6 +137,8 @@ class KiraClient:
                 hello = dict(type="hello", version=1, accounts=self.accounts,
                              tools=tools, media={"fetch": self.resolve_image is not None},
                              message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)})
+                if self.adapter_config is not None:
+                    hello["adapter_config"] = dict(version=1, scopes=list(self.adapter_config.scopes))
                 if self.account_roles:
                     hello["actor_scope"] = "account"
                 if on_turn_status:
@@ -176,6 +187,12 @@ class KiraClient:
                                 "allowed": False, "role": "guest", "revision": self.authorization["revision"]
                             }
                             await socket.send_json(dict(decision, type="authz.result", request_id=item["request_id"]))
+                        elif kind in ("config.get", "config.patch") and self.adapter_config is not None:
+                            negotiated = ack.get("adapter_config") or {}
+                            if negotiated.get("version") == 1:
+                                task = asyncio.create_task(self._config(socket, item, negotiated["scopes"]))
+                                tasks.add(task)
+                                task.add_done_callback(reap)
                         elif kind in ("action", "media.request"):
                             operation = (self._action(http, socket, item) if kind == "action"
                                          else self._media(socket, item, ack.get("media")))
@@ -187,6 +204,29 @@ class KiraClient:
                     for task in pending:
                         task.cancel()
                     await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _config(self, socket, request, scopes):
+        account = request.get("account")
+        scope = "account" if "account" in request else "instance"
+        result = dict(type="config.result", request_id=request["request_id"], ok=False)
+        try:
+            if scope not in scopes or scope not in self.adapter_config.scopes:
+                raise ConfigRejected("unsupported")
+            if scope == "account" and (not account or account not in self.accounts):
+                raise ConfigRejected("unsupported")
+            if request["type"] == "config.get":
+                result["snapshot"] = await self.adapter_config.read(account)
+            else:
+                result["revision"] = await self.adapter_config.patch(account, request["revision"], request["changes"])
+            result["ok"] = True
+        except ConfigRejected as err:
+            result["error"] = {"code": err.code}
+            if err.field:
+                result["error"]["field"] = err.field
+        except Exception:
+            # A callback might already have committed. Do not claim it is safe to retry.
+            result["error"] = {"code": "unknown"}
+        await socket.send_json(result, dumps=lambda obj: json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
     async def _media(self, socket, request, limits):
         attachment = request.get("kind") == "attachment"

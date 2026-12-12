@@ -25,6 +25,16 @@ pub(super) fn router() -> Router<AdminState> {
         ("/admin/console.js", JS, include_str!("ui/console.js")),
         ("/admin/clients.js", JS, include_str!("ui/clients.js")),
         (
+            "/admin/adapter-config.js",
+            JS,
+            include_str!("ui/adapter-config.js"),
+        ),
+        (
+            "/admin/adapter-config.css",
+            CSS,
+            include_str!("ui/adapter-config.css"),
+        ),
+        (
             "/admin/permissions.js",
             JS,
             include_str!("ui/permissions.js"),

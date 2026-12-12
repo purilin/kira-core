@@ -1,3 +1,4 @@
+mod adapter_config;
 mod chat;
 mod clients;
 mod configuration;
@@ -11,7 +12,7 @@ mod ui;
 
 use crate::{model_credentials::ModelCredentials, platforms::PlatformSessions};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{Method, StatusCode, header},
     middleware::{self, Next},
@@ -145,6 +146,10 @@ pub(crate) fn router(
             post(google_login::complete),
         )
         .route("/admin/v1/adapters", get(adapters))
+        .route(
+            "/admin/v1/adapters/{id}/config",
+            get(adapter_config::read).patch(adapter_config::write),
+        )
         .route("/admin/v1/clients", get(clients::list).post(clients::issue))
         .route("/admin/v1/clients/{id}/rotate", post(clients::rotate))
         .route(
@@ -343,8 +348,13 @@ struct ConversationBlock {
     blocked: bool,
 }
 
-async fn adapters(State(state): State<AdminState>) -> Json<Value> {
-    Json(json!({"items":state.platforms.admin_adapters().await, "next_cursor":null}))
+async fn adapters(
+    State(state): State<AdminState>,
+    Extension(access): Extension<AdminAccess>,
+) -> Json<Value> {
+    Json(
+        json!({"items":state.platforms.admin_adapters(access.can_write).await, "next_cursor":null}),
+    )
 }
 
 #[derive(Deserialize)]

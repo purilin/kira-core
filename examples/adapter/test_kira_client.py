@@ -152,5 +152,31 @@ class ReplyMedia(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.send_json.await_args.args[0]["data"], {"media_delivered": False, "message_id": "t1"})
 
 
+class ConfigCallbacks(unittest.IsolatedAsyncioTestCase):
+    async def test_demo_preserves_other_scopes_and_detects_conflicts(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from config_demo import DemoConfig
+        from kira_client import ConfigRejected
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.json"
+            path.write_text('{"private":42}')
+            handler = DemoConfig(path)
+            first = await handler.read(None)
+            rev = await handler.patch(None, first["revision"], {"delivery.images": False})
+            with self.assertRaises(ConfigRejected):
+                await handler.patch("bot", first["revision"], {"rooms": ["stale"]})
+            with self.assertRaises(ConfigRejected):
+                await handler.patch(None, rev, {"delivery.max_images": 7})
+            with self.assertRaises(ConfigRejected):
+                await handler.patch(None, rev, {"private": 0})
+            await handler.patch("bot", rev, {"rooms": ["work"]})
+            data = json.loads(path.read_text())
+            self.assertEqual(data, {"private":42, "instance":{"delivery.images":False},
+                                    "accounts":{"bot":{"rooms":["work"]}}})
+
+
 if __name__ == "__main__":
     unittest.main()
