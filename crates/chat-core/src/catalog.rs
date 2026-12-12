@@ -104,6 +104,7 @@ impl Catalog {
                 && account.is_none_or(|value| tool.target.account == value)
                 && conversation.is_none_or(|value| tool.target.conversation == value)
                 && (query.is_empty()
+                    || (!tool.is_adapter() && tool.model_name.eq_ignore_ascii_case(&query))
                     || [&tool.spec.id, &tool.spec.description, &tool.spec.usage]
                         .iter()
                         .any(|value| value.to_lowercase().contains(&query)))
@@ -372,7 +373,7 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     if discover && limit.saturating_sub(1) > selection.len() {
         tools.push(OfferedTool {
             name: "tools_find".into(),
-            description: "Find authorized Core and plugin tools by category, tool name or search term. Search for history_search to read this conversation, or memory_search to read other conversations or platforms when global search is enabled. Use the returned input_schema and call the tool on the next step. Platform API operations use platform_docs.".into(),
+            description: "Find authorized Core and plugin tools by category, tool name or search term. Use the returned input_schema and call the tool on the next step.".into(),
             schema: json!({"type":"object","properties":{"platform":{"type":"string"},
                 "category":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}),
         });

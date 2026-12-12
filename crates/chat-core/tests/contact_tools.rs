@@ -146,3 +146,119 @@ async fn same_chat_writes_and_recalls_once_within_ordinary_calls() {
             .unwrap()
     );
 }
+
+struct Connected;
+
+impl CatalogProvider for Connected {
+    async fn for_scope(&self, scope: &Scope) -> Result<Catalog, String> {
+        let tool = |client: &str, name: &str| chat_core::catalog::CatalogTool {
+            model_name: name.into(),
+            platform: client.into(),
+            target: Scope {
+                client_id: client.into(),
+                ..scope.clone()
+            },
+            spec: serde_json::from_value(json!({
+                "id":name,"category":"info","description":name,"effect":"read",
+                "input_schema":{"type":"object"},"output_schema":{"type":"object"}
+            }))
+            .unwrap(),
+        };
+        Ok(Catalog {
+            tools: vec![
+                tool("host:history", "history_search"),
+                tool("client", "platform_poll"),
+            ],
+            ..Default::default()
+        })
+    }
+
+    fn contact_person(&self, _: &Scope) -> Option<String> {
+        Some("contact".into())
+    }
+
+    async fn permits_builtin(&self, _: &Scope, events: &[Event], tool: &str) -> bool {
+        events[0].external_event_id != "denied" || tool != "contact_relationship"
+    }
+}
+
+struct Discover;
+
+impl ModelDriver for Discover {
+    async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+        unreachable!()
+    }
+
+    async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+        let names = request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.len() <= Turn::default().max_visible_tools);
+        assert!(names.contains(&"message_send"));
+        let id = request.context.trigger.external_event_id.as_str();
+        let (name, args) = if id == "mute" {
+            assert!(names.contains(&"contact_preference"), "{names:?}");
+            ("contact_preference", json!({"action":"mute"}))
+        } else if request.exchanges.is_empty() {
+            assert!(names.contains(&"tools_find"));
+            assert!(names.contains(&"platform_docs"));
+            ("tools_find", json!({"query":"contact_relationship"}))
+        } else {
+            let data = &request.exchanges[0].results[0]["data"];
+            if id != "invite" {
+                assert_eq!(*data, json!([]));
+                assert!(!names.contains(&"contact_relationship"));
+                return Ok(ModelStep::default());
+            }
+            assert_eq!(data[0]["tool"], "contact_relationship");
+            assert!(names.contains(&"contact_relationship"));
+            (
+                "contact_relationship",
+                json!({"reason":"invited","invited":true}),
+            )
+        };
+        Ok(ModelStep {
+            calls: vec![RequestedCall {
+                id: Some(name.into()),
+                name: name.into(),
+                arguments: Some(args),
+            }],
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn private_tools_remain_reachable_with_a_full_platform_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("state.sqlite")).await.unwrap();
+    for (id, kind, text) in [
+        ("denied", "direct", "hello"),
+        ("group", "group", "hello"),
+        ("invite", "direct", "有空来聊天呀"),
+        ("mute", "direct", "以后别主动找我了"),
+    ] {
+        let event = serde_json::from_value(json!({
+            "account":"a","conversation":if kind == "group" {"group"} else {"dm"},"actor":"u",
+            "kind":"message","conversation_kind":kind,"hint":"wake","external_event_id":id,"content":{"text":text}
+        })).unwrap();
+        inbox.publish("client", &event).await.unwrap();
+        run_with_catalog(
+            &inbox,
+            &Discover,
+            &Budget::default(),
+            (&Turn::default(), &Attention::default()),
+            ("day", false),
+            &Connected,
+            |_| async { panic!("builtins must never enter the outbox") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            inbox.relationship_routes().await.unwrap().len(),
+            usize::from(id == "invite")
+        );
+    }
+}

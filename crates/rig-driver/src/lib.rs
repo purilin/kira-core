@@ -271,30 +271,6 @@ fn json_body(raw: &str) -> &str {
     body.unwrap_or(raw)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_consolidation;
-
-    #[test]
-    fn parses_only_bare_or_fenced_memory_json() {
-        for raw in [
-            r#"{"items":[]}"#,
-            "  ```JSON\r\n{\"items\":[]}\r\n  ```  ",
-            "```\n{\"items\":[]}\n```",
-        ] {
-            assert!(parse_consolidation(raw).unwrap().items.is_empty(), "{raw}");
-        }
-        for raw in [
-            "```json\n{\"items\":[]} ",
-            "Here is the summary:\n```json\n{\"items\":[]}\n```",
-            "```python\n{\"items\":[]}\n```",
-            "```json\n{\"items\":[],\"unexpected\":true}\n```",
-        ] {
-            assert!(parse_consolidation(raw).is_err(), "{raw}");
-        }
-    }
-}
-
 pub async fn google_acp_models() -> Result<Vec<rig_core::serde_json::Value>, &'static str> {
     google_acp_models_with_key(None).await
 }
@@ -323,4 +299,28 @@ pub fn google_acp_login_command(
     let mut command = agent.command(workspace);
     command.args(["acp", "--login"]);
     Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_consolidation;
+
+    #[test]
+    fn parses_only_bare_or_fenced_memory_json() {
+        for raw in [
+            r#"{"items":[]}"#,
+            "  ```JSON\r\n{\"items\":[]}\r\n  ```  ",
+            "```\n{\"items\":[]}\n```",
+        ] {
+            assert!(parse_consolidation(raw).unwrap().items.is_empty(), "{raw}");
+        }
+        for raw in [
+            "```json\n{\"items\":[]} ",
+            "Here is the summary:\n```json\n{\"items\":[]}\n```",
+            "```python\n{\"items\":[]}\n```",
+            "```json\n{\"items\":[],\"unexpected\":true}\n```",
+        ] {
+            assert!(parse_consolidation(raw).is_err(), "{raw}");
+        }
+    }
 }

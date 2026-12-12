@@ -1,5 +1,7 @@
 //! Build the per-conversation tool catalog and route authorized actions to local or platform tools.
 
+mod authorization;
+
 use crate::{
     digest,
     platforms::{PlatformSessions, UPLOAD_TIMEOUT},
@@ -59,143 +61,6 @@ impl ToolRuntime {
 
     fn global_memory_enabled(&self) -> bool {
         self.settings.borrow().memory.cross_conversation_search
-    }
-
-    fn image_allowed(&self, client: &str, role: chat_core::permissions::Role) -> bool {
-        use chat_core::permissions::Mode;
-        let config = self.settings.borrow();
-        let policy = &config.permissions.internal;
-        let mut minimum = config.image_generation.min_role;
-        let mut role = role;
-        if policy.mode == Mode::Roles {
-            role = role.min(
-                policy
-                    .trusted_role_ceiling
-                    .get(client)
-                    .copied()
-                    .unwrap_or_default(),
-            );
-            if let Some(extra) = policy.min_role.get(crate::image_generation::TOOL) {
-                minimum = minimum.max(*extra);
-            }
-        }
-        config.image_generation.available() && role >= minimum
-    }
-
-    async fn authorize_action(&self, action: &mut Action) -> bool {
-        use crate::platforms::authorization::Check;
-        use chat_core::permissions::{ActionAuthorization, Mode, Role};
-        let target = action.target();
-        let origin = action.origin.as_ref().unwrap_or(&target).clone();
-        let internal =
-            target.client_id.starts_with("host:") || target.client_id.starts_with("plugin:");
-        let policy = self.settings.borrow().permissions.internal.clone();
-        let tool = action.tool.as_deref().unwrap_or("message.send");
-        let drawing = target.client_id == crate::image_generation::TARGET;
-        let transfer = match (target.client_id.as_str(), tool) {
-            (Workspace::TARGET, Workspace::UPLOAD) => Some(("file.upload", "workspace.read")),
-            (Workspace::TARGET, Workspace::SAVE_ATTACHMENT) => {
-                Some(("media.fetch", "workspace.write"))
-            }
-            _ => None,
-        };
-        let actual_target = if transfer.is_some() { &origin } else { &target };
-        let platform_operation = transfer.map_or(tool, |(operation, _)| operation);
-        let (Ok(origin_managed), Ok(target_managed)) = (
-            self.inbox.adapter_roles_required(&origin.client_id).await,
-            self.inbox
-                .adapter_roles_required(&actual_target.client_id)
-                .await,
-        ) else {
-            return false;
-        };
-        if !drawing
-            && !origin_managed
-            && !target_managed
-            && (!internal || policy.mode == Mode::Legacy)
-        {
-            return true;
-        }
-        if !internal && origin != *actual_target {
-            let granted = if origin_managed && target_managed {
-                self.platforms.route_is_open(&origin, actual_target).await
-            } else {
-                matches!(
-                    self.inbox.tool_allowed(&origin, actual_target, tool).await,
-                    Ok(true)
-                )
-            };
-            if !granted {
-                return false;
-            }
-        }
-        let Ok(actors) = self.inbox.action_actors(action.action_id).await else {
-            return false;
-        };
-        if actors.len() > 32 {
-            return false;
-        }
-        let query = |operation: &str| Check {
-            origin: origin.clone(),
-            actors: actors.clone(),
-            target: actual_target.clone(),
-            operation: operation.into(),
-            arguments: (!internal).then(|| action.arguments.clone()).flatten(),
-            action_id: Some(action.action_id),
-        };
-        let origin_role = if origin_managed && (internal || origin != *actual_target) {
-            let operation = if internal {
-                "core.role"
-            } else {
-                platform_operation
-            };
-            let Some(result) = self.platforms.check(&origin, query(operation)).await else {
-                return false;
-            };
-            if !result.allowed {
-                return false;
-            }
-            result.role
-        } else {
-            Role::Guest
-        };
-        if drawing {
-            return tool == crate::image_generation::TOOL
-                && self.image_allowed(&origin.client_id, origin_role);
-        }
-        if internal
-            && (!policy.allows(&origin.client_id, origin_role, tool)
-                || transfer.is_some_and(|(_, permission)| {
-                    !policy.allows(&origin.client_id, origin_role, permission)
-                }))
-        {
-            return false;
-        }
-        if target_managed {
-            let Some(min) = self
-                .platforms
-                .minimum(actual_target, platform_operation)
-                .await
-            else {
-                return false;
-            };
-            let Some(result) = self
-                .platforms
-                .check(actual_target, query(platform_operation))
-                .await
-            else {
-                return false;
-            };
-            if !result.allowed || result.role < min {
-                return false;
-            }
-            action.authority = Some(ActionAuthorization {
-                origin,
-                actors,
-                revision: result.revision,
-            });
-        }
-        true
     }
 
     pub(crate) async fn dispatch(&self, mut action: Action) -> ActionStatus {
@@ -602,6 +467,9 @@ impl CatalogProvider for ToolRuntime {
             return false;
         };
         if tool == "message_send" {
+            if !self.platforms.can_send_message(scope).await {
+                return false;
+            }
             if !managed {
                 return true;
             }
@@ -623,52 +491,35 @@ impl CatalogProvider for ToolRuntime {
         if policy.mode == Mode::Legacy && (tool != "image_open" || !managed) {
             return true;
         }
-        let mut actors: Vec<_> = events.iter().map(|event| event.actor.clone()).collect();
-        actors.sort_unstable();
-        actors.dedup();
-        let role = if managed {
-            let operation = if tool == "image_open" {
-                "media.fetch"
-            } else {
-                "core.role"
-            };
-            if tool == "image_open" && self.platforms.minimum(scope, operation).await.is_none() {
-                return false;
-            }
-            let Some(decision) = self
-                .platforms
-                .check(
-                    scope,
-                    crate::platforms::authorization::Check {
-                        origin: scope.clone(),
-                        actors,
-                        target: scope.clone(),
-                        operation: operation.into(),
-                        arguments: None,
-                        action_id: None,
-                    },
-                )
-                .await
-            else {
-                return false;
-            };
-            if !decision.allowed {
-                return false;
-            }
-            if tool == "image_open"
-                && self
-                    .platforms
-                    .minimum(scope, operation)
-                    .await
-                    .is_none_or(|min| decision.role < min)
-            {
-                return false;
-            }
-            decision.role
-        } else {
-            chat_core::permissions::Role::Guest
+        self.builtin_role(scope, events, managed, tool == "image_open")
+            .await
+            .is_some_and(|role| policy.allows(&scope.client_id, role, tool))
+    }
+
+    async fn permitted_internal(
+        &self,
+        scope: &Scope,
+        events: &[chat_core::event::Event],
+        names: &[&str],
+    ) -> Vec<String> {
+        let policy = self.settings.borrow().permissions.internal.clone();
+        let Ok(managed) = self.inbox.adapter_roles_required(&scope.client_id).await else {
+            return Vec::new();
         };
-        policy.allows(&scope.client_id, role, tool)
+        // Only the turn-local built-ins share this exact check. Media, cross-scope
+        // operations and outbox actions retain their individual authorizations.
+        let role = if policy.mode == chat_core::permissions::Mode::Legacy {
+            chat_core::permissions::Role::Guest
+        } else if let Some(role) = self.builtin_role(scope, events, managed, false).await {
+            role
+        } else {
+            return Vec::new();
+        };
+        names
+            .iter()
+            .filter(|name| policy.allows(&scope.client_id, role, name))
+            .map(|name| (*name).to_owned())
+            .collect()
     }
 
     async fn for_turn(
@@ -698,61 +549,69 @@ impl CatalogProvider for ToolRuntime {
             .unwrap_or_default();
         let policy = self.settings.borrow().permissions.internal.clone();
         let mut visible = Vec::new();
+        let mut routed = Vec::new();
         for tool in catalog.tools {
-            let allowed = if tool.target.client_id == GLOBAL_MEMORY_TARGET {
-                self.global_memory_enabled()
-            } else if tool.target.client_id == crate::image_generation::TARGET {
-                self.image_allowed(&scope.client_id, role)
-            } else if tool.target.client_id.starts_with("host:")
-                || tool.target.client_id.starts_with("plugin:")
-            {
-                let write_allowed = tool.spec.id != Workspace::SAVE_ATTACHMENT
-                    || (policy.allows(&scope.client_id, role, "workspace.write")
-                        && (!managed
-                            || self
-                                .platforms
-                                .minimum(scope, "media.fetch")
-                                .await
-                                .is_some_and(|minimum| revision.is_some() && role >= minimum)));
-                write_allowed && policy.allows(&scope.client_id, role, &tool.spec.id)
-            } else if &tool.target == scope && managed {
-                revision.is_some() && tool.spec.min_role.is_some_and(|minimum| role >= minimum)
-            } else if &tool.target != scope && (managed || tool.spec.min_role.is_some()) {
-                let mut actors: Vec<_> = events.iter().map(|event| event.actor.clone()).collect();
-                actors.sort_unstable();
-                actors.dedup();
-                let check = || crate::platforms::authorization::Check {
-                    origin: scope.clone(),
-                    actors: actors.clone(),
-                    target: tool.target.clone(),
-                    operation: tool.spec.id.clone(),
-                    arguments: None,
-                    action_id: None,
+            let allowed =
+                if tool.target.client_id == GLOBAL_MEMORY_TARGET {
+                    self.global_memory_enabled()
+                } else if tool.target.client_id == crate::image_generation::TARGET {
+                    self.image_allowed(&scope.client_id, role)
+                } else if tool.target.client_id.starts_with("host:")
+                    || tool.target.client_id.starts_with("plugin:")
+                {
+                    let transfer_allowed = match authorization::transfer_permissions(
+                        &tool.target.client_id,
+                        &tool.spec.id,
+                    ) {
+                        Some((operation, permission)) => {
+                            policy.allows(&scope.client_id, role, permission)
+                                && (!managed
+                                    || self.platforms.minimum(scope, operation).await.is_some_and(
+                                        |minimum| revision.is_some() && role >= minimum,
+                                    ))
+                        }
+                        None => true,
+                    };
+                    transfer_allowed && policy.allows(&scope.client_id, role, &tool.spec.id)
+                } else if &tool.target == scope && managed {
+                    revision.is_some() && tool.spec.min_role.is_some_and(|minimum| role >= minimum)
+                } else if &tool.target != scope && (managed || tool.spec.min_role.is_some()) {
+                    routed.push(tool);
+                    continue;
+                } else {
+                    true
                 };
-                let routed = !managed
-                    || tool.spec.min_role.is_none()
-                    || self.platforms.route_is_open(scope, &tool.target).await;
-                let origin_allows = !managed
-                    || self
-                        .platforms
-                        .check(scope, check())
-                        .await
-                        .is_some_and(|d| d.allowed);
-                routed
-                    && origin_allows
-                    && if let Some(min) = tool.spec.min_role {
-                        self.platforms
-                            .check(&tool.target, check())
-                            .await
-                            .is_some_and(|d| d.allowed && d.role >= min)
-                    } else {
-                        true
-                    }
-            } else {
-                true
-            };
             if allowed {
                 visible.push(tool);
+            }
+        }
+        if !routed.is_empty() {
+            visible.extend(self.visible_routes(scope, events, managed, routed).await);
+        }
+        // Only query and disclose unread counts for routes that survived filtering.
+        let mut targets = Vec::new();
+        for tool in &visible {
+            let target = &tool.target;
+            if target.client_id == scope.client_id
+                || target.client_id.starts_with("host:")
+                || target.client_id.starts_with("plugin:")
+                || targets.contains(&target)
+            {
+                continue;
+            }
+            targets.push(target);
+            catalog.activity.push(PlatformActivity {
+                platform: tool.platform.clone(),
+                account: target.account.clone(),
+                conversation: target.conversation.clone(),
+                unread: self
+                    .inbox
+                    .unread_count(target)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            });
+            if catalog.activity.len() == 8 {
+                break;
             }
         }
         catalog.tools = visible;
@@ -844,7 +703,9 @@ impl CatalogProvider for ToolRuntime {
                 ..scope.clone()
             };
             let mut specs = Workspace::specs();
-            specs.push(Workspace::save_attachment_spec());
+            if self.platforms.supports_attachment_fetch(scope).await {
+                specs.push(Workspace::save_attachment_spec());
+            }
             if self.platforms.supports_upload(scope).await {
                 specs.push(Workspace::upload_spec());
             }
@@ -866,43 +727,10 @@ impl CatalogProvider for ToolRuntime {
                     .iter()
                     .all(|plugin| plugin.tools_filter(scope, tool))
         });
-        let mut targets = Vec::new();
-        let mut activity = Vec::new();
-        for tool in &tools {
-            let target = &tool.target;
-            if target.client_id == scope.client_id
-                || target.client_id.starts_with("plugin:")
-                || matches!(
-                    target.client_id.as_str(),
-                    Workspace::TARGET
-                        | "host:history"
-                        | GLOBAL_MEMORY_TARGET
-                        | crate::image_generation::TARGET
-                )
-                || targets.contains(&target)
-            {
-                continue;
-            }
-            targets.push(target);
-            let unread = self
-                .inbox
-                .unread_count(target)
-                .await
-                .map_err(|error| error.to_string())?;
-            activity.push(PlatformActivity {
-                platform: tool.platform.clone(),
-                account: target.account.clone(),
-                conversation: target.conversation.clone(),
-                unread,
-            });
-            if activity.len() == 8 {
-                break;
-            }
-        }
         Ok(Catalog {
             platforms,
             tools,
-            activity,
+            activity: Vec::new(),
         })
     }
 

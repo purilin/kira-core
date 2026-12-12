@@ -992,6 +992,15 @@ async fn focus_prioritizes_a_named_group_and_disinterest_puts_a_busy_group_to_sl
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
     let inbox = Inbox::open(&path).await.unwrap();
+    inbox.issue("ws", "chat", "digest").await.unwrap();
+    inbox
+        .set_actor_scope(
+            "ws",
+            &["bot".to_owned()].into(),
+            chat_core::inbox::ActorScope::Account,
+        )
+        .await
+        .unwrap();
     let driver = Script(Mutex::new(Vec::new()));
     let options = Attention {
         group_quiet_ms: 0,

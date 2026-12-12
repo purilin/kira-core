@@ -185,6 +185,12 @@ impl Inbox {
                 _ => {}
             }
             let data = match effect {
+                Effect::Focus { target, .. }
+                    if Self::conversation_blocked_on(&mut txn, target).await? =>
+                {
+                    status = "conversation_unavailable";
+                    None
+                }
                 Effect::Focus { target, seconds } => Some(
                     Self::set_conversation_focus(&mut txn, target, now_ms, *seconds)
                         .await?

@@ -1,0 +1,521 @@
+//! Checks at discovery, dispatch and when handing results back to the model.
+use super::{CatalogTool, ToolRuntime, Workspace};
+use chat_core::{catalog::Scope, permissions::Role, turn::Action};
+
+/// Both sides of a file transfer must be allowed. Use the same mapping for
+/// catalog filtering and for the live permission check at dispatch.
+pub(super) fn transfer_permissions(
+    client: &str,
+    tool: &str,
+) -> Option<(&'static str, &'static str)> {
+    match (client, tool) {
+        (Workspace::TARGET, Workspace::UPLOAD) => {
+            Some((crate::platforms::FILE_UPLOAD, "workspace.read"))
+        }
+        (Workspace::TARGET, Workspace::SAVE_ATTACHMENT) => Some(("media.fetch", "workspace.write")),
+        _ => None,
+    }
+}
+
+fn actors(events: &[chat_core::event::Event]) -> Vec<String> {
+    let mut actors: Vec<_> = events.iter().map(|event| event.actor.clone()).collect();
+    actors.sort_unstable();
+    actors.dedup();
+    actors
+}
+
+impl ToolRuntime {
+    pub(super) async fn builtin_role(
+        &self,
+        scope: &Scope,
+        events: &[chat_core::event::Event],
+        managed: bool,
+        image: bool,
+    ) -> Option<Role> {
+        if !managed {
+            return Some(Role::Guest);
+        }
+        let operation = if image { "media.fetch" } else { "core.role" };
+        if image {
+            self.platforms.minimum(scope, operation).await?;
+        }
+        let decision = self
+            .platforms
+            .check(
+                scope,
+                crate::platforms::authorization::Check {
+                    origin: scope.clone(),
+                    actors: actors(events),
+                    target: scope.clone(),
+                    operation: operation.into(),
+                    arguments: None,
+                    action_id: None,
+                },
+            )
+            .await?;
+        if !decision.allowed
+            || (image && decision.role < self.platforms.minimum(scope, operation).await?)
+        {
+            return None;
+        }
+        Some(decision.role)
+    }
+
+    /// Check a bounded number of routed operations concurrently. A slow
+    /// destination must not stall local chat for a timeout per capability.
+    pub(super) async fn visible_routes(
+        &self,
+        scope: &Scope,
+        events: &[chat_core::event::Event],
+        managed: bool,
+        tools: Vec<CatalogTool>,
+    ) -> Vec<CatalogTool> {
+        use futures_util::{StreamExt, stream};
+        use tokio::time::{Duration, Instant, timeout_at};
+        let actors = actors(events);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut checks = stream::iter(tools)
+            .map(|tool| {
+                let actors = &actors;
+                async move {
+                    let min = tool.spec.min_role;
+                    if managed
+                        && min.is_some()
+                        && !self.platforms.route_is_open(scope, &tool.target).await
+                    {
+                        return None;
+                    }
+                    let check = || crate::platforms::authorization::Check {
+                        origin: scope.clone(),
+                        actors: actors.clone(),
+                        target: tool.target.clone(),
+                        operation: tool.spec.id.clone(),
+                        arguments: None,
+                        action_id: None,
+                    };
+                    if managed && !self.platforms.check(scope, check()).await?.allowed {
+                        return None;
+                    }
+                    if let Some(min) = min {
+                        let decision = self.platforms.check(&tool.target, check()).await?;
+                        if !decision.allowed || decision.role < min {
+                            return None;
+                        }
+                    }
+                    Some(tool)
+                }
+            })
+            .buffer_unordered(4);
+        let mut visible = Vec::new();
+        loop {
+            match timeout_at(deadline, checks.next()).await {
+                Ok(Some(Some(tool))) => visible.push(tool),
+                Ok(Some(None)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        event = "catalog.route_check_timeout",
+                        visible = visible.len()
+                    );
+                    break;
+                }
+            }
+        }
+        visible
+    }
+
+    pub(super) fn image_allowed(&self, client: &str, role: chat_core::permissions::Role) -> bool {
+        use chat_core::permissions::Mode;
+        let config = self.settings.borrow();
+        let policy = &config.permissions.internal;
+        let mut minimum = config.image_generation.min_role;
+        let mut role = role;
+        if policy.mode == Mode::Roles {
+            role = role.min(
+                policy
+                    .trusted_role_ceiling
+                    .get(client)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            if let Some(extra) = policy.min_role.get(crate::image_generation::TOOL) {
+                minimum = minimum.max(*extra);
+            }
+        }
+        config.image_generation.available() && role >= minimum
+    }
+
+    pub(super) async fn authorize_action(&self, action: &mut Action) -> bool {
+        use crate::platforms::authorization::Check;
+        use chat_core::permissions::{ActionAuthorization, Mode, Role};
+        let target = action.target();
+        let origin = action.origin.as_ref().unwrap_or(&target).clone();
+        let internal =
+            target.client_id.starts_with("host:") || target.client_id.starts_with("plugin:");
+        let policy = self.settings.borrow().permissions.internal.clone();
+        let tool = action.tool.as_deref().unwrap_or("message.send");
+        let drawing = target.client_id == crate::image_generation::TARGET;
+        let transfer = transfer_permissions(&target.client_id, tool);
+        let actual_target = if transfer.is_some() { &origin } else { &target };
+        let platform_operation = transfer.map_or(tool, |(operation, _)| operation);
+        let (Ok(origin_managed), Ok(target_managed)) = (
+            self.inbox.adapter_roles_required(&origin.client_id).await,
+            self.inbox
+                .adapter_roles_required(&actual_target.client_id)
+                .await,
+        ) else {
+            return false;
+        };
+        if !drawing
+            && !origin_managed
+            && !target_managed
+            && (!internal || policy.mode == Mode::Legacy)
+        {
+            return true;
+        }
+        if !internal && origin != *actual_target {
+            let granted = if origin_managed && target_managed {
+                self.platforms.route_is_open(&origin, actual_target).await
+            } else {
+                matches!(
+                    self.inbox.tool_allowed(&origin, actual_target, tool).await,
+                    Ok(true)
+                )
+            };
+            if !granted {
+                return false;
+            }
+        }
+        let Ok(actors) = self.inbox.action_actors(action.action_id).await else {
+            return false;
+        };
+        if actors.len() > 32 {
+            return false;
+        }
+        let query = |operation: &str| Check {
+            origin: origin.clone(),
+            actors: actors.clone(),
+            target: actual_target.clone(),
+            operation: operation.into(),
+            arguments: (!internal).then(|| action.arguments.clone()).flatten(),
+            action_id: Some(action.action_id),
+        };
+        let origin_role = if origin_managed && (internal || origin != *actual_target) {
+            let operation = if internal {
+                "core.role"
+            } else {
+                platform_operation
+            };
+            let Some(result) = self.platforms.check(&origin, query(operation)).await else {
+                return false;
+            };
+            if !result.allowed {
+                return false;
+            }
+            result.role
+        } else {
+            Role::Guest
+        };
+        if drawing {
+            return tool == crate::image_generation::TOOL
+                && self.image_allowed(&origin.client_id, origin_role);
+        }
+        if internal
+            && (!policy.allows(&origin.client_id, origin_role, tool)
+                || transfer.is_some_and(|(_, permission)| {
+                    !policy.allows(&origin.client_id, origin_role, permission)
+                }))
+        {
+            return false;
+        }
+        if target_managed {
+            let Some(min) = self
+                .platforms
+                .minimum(actual_target, platform_operation)
+                .await
+            else {
+                return false;
+            };
+            let Some(result) = self
+                .platforms
+                .check(actual_target, query(platform_operation))
+                .await
+            else {
+                return false;
+            };
+            if !result.allowed || result.role < min {
+                return false;
+            }
+            action.authority = Some(ActionAuthorization {
+                origin,
+                actors,
+                revision: result.revision,
+            });
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platforms::{
+        PlatformSessions, Session,
+        authorization::{Decision, Query},
+    };
+    use chat_core::{
+        catalog::Catalog, config::Config, event::Event, inbox::Inbox, turn::CatalogProvider,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, oneshot, watch};
+
+    fn session(label: &str) -> (Session, mpsc::Receiver<Query>) {
+        let (queries, receive) = mpsc::channel(16);
+        let auth = serde_json::from_value(json!({
+            "version":1,"revision":"r1","standard":{"file.upload":"user","message.send":"user"}
+        }))
+        .unwrap();
+        (
+            Session {
+                id: uuid::Uuid::new_v4(),
+                replaced: oneshot::channel().0,
+                actions: mpsc::channel(1).0,
+                media: Default::default(),
+                media_requests: mpsc::channel(1).0,
+                file_upload: true,
+                message_send: false,
+                label: label.into(),
+                accounts: ["bot".into()].into(),
+                capabilities: Default::default(),
+                authorization: Some((auth, queries)),
+                conversation_guidance: Default::default(),
+            },
+            receive,
+        )
+    }
+
+    #[tokio::test]
+    async fn visibility_checks_both_sides_of_transfers_and_batches_internal_role_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let inbox = Inbox::open(&path).await.unwrap();
+        inbox.issue("source", "source", "test").await.unwrap();
+        inbox.require_adapter_roles("source").await.unwrap();
+        let (session, mut queries) = session("source");
+        let session_id = session.id;
+        let platforms = PlatformSessions::default();
+        platforms.register("source".into(), session).await;
+        let config = Config::parse(
+            r#"
+            [permissions.internal]
+            mode="roles"
+            [permissions.internal.trusted_role_ceiling]
+            source="admin"
+            [permissions.internal.min_role]
+            "workspace.upload"="guest"
+            "workspace.save_attachment"="guest"
+            "workspace.write"="guest"
+            memory_manage="user"
+            contact_remember="admin"
+            attention_focus="guest"
+        "#,
+        )
+        .unwrap();
+        let (update, settings) = watch::channel(config);
+        let runtime = ToolRuntime::new(
+            inbox,
+            platforms,
+            Default::default(),
+            Some(Arc::new(Workspace::open(dir.path()).unwrap())),
+            settings,
+            Arc::new(crate::model_credentials::ModelCredentials::load(&path)),
+        );
+        let origin = Scope {
+            client_id: "source".into(),
+            account: "bot".into(),
+            conversation: "dm".into(),
+        };
+        let event = |role| {
+            serde_json::from_value::<Event>(json!({
+                "account":"bot","conversation":"dm","actor":"speaker","external_event_id":"one",
+                "kind":"message","content":{},"authz":{"role":role,"revision":"r1"}
+            }))
+            .unwrap()
+        };
+        let admin = [event("admin")];
+        let has_upload = |catalog: Catalog| {
+            catalog
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == Workspace::UPLOAD)
+        };
+        assert!(
+            !runtime
+                .permits_builtin(&origin, &admin, "message_send")
+                .await
+        );
+        assert!(
+            !runtime
+                .for_scope(&origin)
+                .await
+                .unwrap()
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == Workspace::SAVE_ATTACHMENT)
+        );
+        runtime
+            .platforms
+            .current("source", session_id)
+            .await
+            .unwrap()
+            .media
+            .attachments = true;
+        let local = runtime.for_scope(&origin).await.unwrap();
+        let matches = local
+            .find(None, None, None, None, chat_core::catalog::ATTACHMENT_SAVE)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].spec.id, Workspace::SAVE_ATTACHMENT);
+        let restricted = runtime.for_turn(&origin, &admin).await.unwrap();
+        assert!(
+            !restricted
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == Workspace::SAVE_ATTACHMENT)
+        );
+        assert!(!has_upload(restricted));
+        update.send_modify(|config| {
+            config
+                .permissions
+                .internal
+                .min_role
+                .insert("workspace.read".into(), Role::Guest);
+        });
+        assert!(has_upload(runtime.for_turn(&origin, &admin).await.unwrap()));
+        assert!(!has_upload(
+            runtime
+                .for_turn(&origin, &[event("admin"), event("guest")])
+                .await
+                .unwrap()
+        ));
+        let answer = async {
+            let query = queries.recv().await.unwrap();
+            assert_eq!(query.check.operation, "core.role");
+            assert_eq!(query.check.actors, ["speaker"]);
+            assert!(
+                query
+                    .reply
+                    .send(Decision {
+                        role: Role::User,
+                        allowed: true,
+                        revision: "r1".into()
+                    })
+                    .is_ok()
+            );
+        };
+        let (allowed, _) = tokio::join!(
+            runtime.permitted_internal(
+                &origin,
+                &admin,
+                &["memory_manage", "contact_remember", "attention_focus"]
+            ),
+            answer
+        );
+        assert_eq!(allowed, ["memory_manage", "attention_focus"]);
+        assert!(queries.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cross_platform_counts_require_a_visible_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let inbox = Inbox::open(&path).await.unwrap();
+        let platforms = PlatformSessions::default();
+        let origin = Scope {
+            client_id: "source".into(),
+            account: "bot".into(),
+            conversation: "dm".into(),
+        };
+        let target = Scope {
+            client_id: "target".into(),
+            account: "bot".into(),
+            conversation: "other".into(),
+        };
+        let (mut source, mut origin_queries) = session("source");
+        source
+            .authorization
+            .as_mut()
+            .unwrap()
+            .0
+            .routes
+            .push(target.clone());
+        let (mut dest, mut target_queries) = session("target");
+        for name in ["feed.read", "poll.read"] {
+            dest.capabilities.insert(name.into(),serde_json::from_value(json!({
+                "id":name,"category":"read","description":"read","effect":"read","min_role":"user",
+                "input_schema":{"type":"object"},"output_schema":{"type":"object"}
+            })).unwrap());
+        }
+        for (name, session) in [("source", source), ("target", dest)] {
+            inbox.issue(name, name, name).await.unwrap();
+            inbox.require_adapter_roles(name).await.unwrap();
+            platforms.register(name.into(), session).await;
+        }
+        let runtime = ToolRuntime::new(
+            inbox,
+            platforms,
+            Default::default(),
+            None,
+            watch::channel(Config::default()).1,
+            Arc::new(crate::model_credentials::ModelCredentials::load(&path)),
+        );
+        for allow in [false, true] {
+            let respond = async {
+                // Both queries should arrive without waiting for the other's result.
+                let a = origin_queries.recv().await.unwrap();
+                let b = origin_queries.recv().await.unwrap();
+                for query in [b, a] {
+                    assert!(
+                        query
+                            .reply
+                            .send(Decision {
+                                role: Role::User,
+                                allowed: true,
+                                revision: "r1".into()
+                            })
+                            .is_ok()
+                    );
+                }
+                for _ in 0..2 {
+                    let query = target_queries.recv().await.unwrap();
+                    assert!(
+                        query
+                            .reply
+                            .send(Decision {
+                                role: Role::User,
+                                allowed: allow && query.check.operation == "poll.read",
+                                revision: "r1".into()
+                            })
+                            .is_ok()
+                    );
+                }
+            };
+            let (catalog, _) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::join!(runtime.for_turn(&origin, &[]), respond)
+            })
+            .await
+            .unwrap();
+            let catalog = catalog.unwrap();
+            assert_eq!(
+                catalog
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.target == target)
+                    .count(),
+                usize::from(allow)
+            );
+            assert_eq!(catalog.activity.len(), usize::from(allow));
+        }
+    }
+}

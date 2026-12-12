@@ -1,6 +1,8 @@
+mod tools;
+
 use crate::{
     attention::{Candidate, Decision, DefaultAttention},
-    catalog::{Catalog, CatalogTool, Scope, contact_tools, matches_schema, offer_tools},
+    catalog::{Catalog, CatalogTool, Scope, matches_schema, offer_tools},
     config::{Attention, Budget, Turn},
     context::{HistoryItem, TurnContext},
     inbox::{Continuation, Inbox, MemoryDependencies, StepResult},
@@ -11,10 +13,7 @@ use crate::{
 // Compatibility with drivers that import the model contract from turn.
 pub use crate::model::{ModelDriver, ModelStep, RequestedCall};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashMap},
-    future::Future,
-};
+use std::{collections::HashMap, future::Future};
 
 pub(crate) struct StepCommit<'a> {
     pub image_sources: &'a [ImageSource],
@@ -274,6 +273,30 @@ pub trait CatalogProvider {
         _tool: &str,
     ) -> impl Future<Output = bool> + Send {
         std::future::ready(true)
+    }
+    /// Tools sharing the same core.role check may be authorized together for this batch.
+    fn permitted_internal(
+        &self,
+        scope: &Scope,
+        events: &[crate::event::Event],
+        names: &[&str],
+    ) -> impl Future<Output = Vec<String>> + Send {
+        let checks = names
+            .iter()
+            .map(|name| {
+                let check = self.permits_builtin(scope, events, name);
+                async move { check.await.then(|| (*name).to_owned()) }
+            })
+            .collect::<Vec<_>>();
+        async move {
+            let mut allowed = Vec::new();
+            for check in checks {
+                if let Some(name) = check.await {
+                    allowed.push(name);
+                }
+            }
+            allowed
+        }
     }
     fn filter_results(
         &self,
@@ -544,7 +567,7 @@ where
             )
             .await,
     );
-    let direct_chat = pending.event.kind == "message"
+    let private_context = pending.event.is_conversational_event()
         && batch.iter().all(|entry| {
             entry.event.actor == pending.event.actor
                 && matches!(
@@ -552,7 +575,10 @@ where
                     Some(crate::event::ConversationKind::Direct)
                 )
         });
-    if direct_chat
+    // Interactions can use the same speaker's profile, but only a message
+    // can anchor durable private writes and proactive contact decisions.
+    let direct_chat = private_context && pending.event.kind == "message";
+    if private_context
         && !proactive
         && unread.iter().any(asks_conversation_status)
         && let Some(status) = inbox
@@ -613,7 +639,7 @@ where
             .await
             .map_err(|error| error.to_string())?,
     );
-    if direct_chat {
+    if private_context {
         recent.extend(
             inbox
                 .private_memory_context(
@@ -709,8 +735,8 @@ where
             content: json!({"thought":text, "usage":"Something you previously wanted to bring up. Only mention it if it fits what the person is saying now."}),
         });
     }
-    let catalog = catalog_for.for_turn(&origin, &unread).await?;
-    if direct_chat
+    let mut catalog = catalog_for.for_turn(&origin, &unread).await?;
+    if private_context
         && !proactive
         && catalog.tools.iter().any(|tool| {
             tool.target.client_id == crate::inbox::GLOBAL_MEMORY_TARGET
@@ -730,187 +756,48 @@ where
         history: &recent,
         timezone: &timezone,
     };
-    let mut selection = resume_selection(&catalog, &exchanges);
-    catalog.select_attachment_tools(&unread, &mut selection);
+    let mut internal = vec!["attention_watch", "attention_focus"];
+    if direct_chat {
+        internal.push("memory_manage");
+    }
+    if contact_person.is_some() {
+        internal.extend([
+            "contact_preference",
+            "contact_relationship",
+            "contact_remember",
+        ]);
+    }
+    let allowed = catalog_for
+        .permitted_internal(&origin, &unread, &internal)
+        .await;
+    let allow_wait = allowed.iter().any(|name| name == "attention_watch");
+    let allow_focus = allowed.iter().any(|name| name == "attention_focus");
+    let has_local = catalog.tools.iter().any(|tool| !tool.is_adapter());
+    let private = tools::register_private(&mut catalog, &origin, &allowed);
+    let mut selection = tools::select(&catalog, &unread, &exchanges, config.turn.max_visible_tools);
     let has_adapter = catalog.tools.iter().any(CatalogTool::is_adapter)
         || exchanges
             .iter()
             .flat_map(|step| &step.calls)
             .any(|call| matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL));
-    let has_local = catalog.tools.iter().any(|tool| !tool.is_adapter());
-    if exchanges.is_empty() && config.turn.max_visible_tools >= 2 {
-        let text = unread
-            .iter()
-            .map(|event| event.content.to_string().to_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let asks_activity = [
-            "你今天干嘛",
-            "你今天在干嘛",
-            "你今天都干",
-            "你今天都做",
-            "你今天有做",
-            "你今天做",
-            "你今天忙",
-            "你昨天干嘛",
-            "你昨天都干",
-            "你昨天都做",
-            "你昨天做",
-            "你昨天忙",
-            "你昨晚做",
-            "你昨晚都干",
-            "你刚刚在干嘛",
-            "你刚才在干嘛",
-            "你最近在忙",
-            "你后来回",
-            "你后来有回",
-            "你回他了吗",
-            "你回她了吗",
-            "你有没有回",
-            "你都看了哪些群",
-            "你看了哪些群",
-            "你发了什么",
-            "你的活动足迹",
-            "what did you do",
-            "what have you been up to",
-        ]
-        .iter()
-        .any(|cue| text.contains(cue));
-        let mut activity_offered = false;
-        if asks_activity
-            && let Some(tool) = catalog
-                .tools
-                .iter()
-                .find(|tool| tool.model_name == crate::inbox::GLOBAL_MEMORY_TOOL)
-        {
-            if !selection
-                .iter()
-                .any(|selected| selected.model_name == tool.model_name)
-            {
-                selection.insert(0, tool.clone());
-            }
-            activity_offered = true;
-        }
-        let desired = [
-            (
-                crate::inbox::GLOBAL_MEMORY_TOOL,
-                &[
-                    "跨会话",
-                    "跨平台",
-                    "其他平台",
-                    "别的会话",
-                    "其他会话",
-                    "另一个账号",
-                    "别的账号",
-                    "换账号",
-                    "刚才在别处",
-                    "刚刚在别处",
-                    "另一个号",
-                    "小号",
-                    "别人和你",
-                    "across conversations",
-                    "another platform",
-                    "other chat",
-                ][..],
-            ),
-            (
-                "history_search",
-                &[
-                    "历史",
-                    "上次",
-                    "昨晚",
-                    "昨天",
-                    "前天",
-                    "刚才说",
-                    "之前说",
-                    "翻聊天",
-                    "history",
-                    "earlier conversation",
-                    "last time",
-                ][..],
-            ),
-            (
-                crate::catalog::IMAGE_GENERATE,
-                &[
-                    "画一",
-                    "画个",
-                    "画张",
-                    "绘制",
-                    "生成图",
-                    "做一张图",
-                    "draw ",
-                    "generate an image",
-                    "create an image",
-                ][..],
-            ),
-            (
-                "web_search",
-                &[
-                    "联网",
-                    "网上查",
-                    "搜一下",
-                    "网上搜",
-                    "web search",
-                    "search the web",
-                    "look up online",
-                ][..],
-            ),
-        ];
-        for (name, cues) in desired {
-            if config.turn.max_visible_tools >= 5
-                && !(activity_offered && name == "history_search")
-                && cues.iter().any(|cue| text.contains(cue))
-                && !selection.iter().any(|selected| selected.model_name == name)
-                && let Some(tool) = catalog.tools.iter().find(|tool| tool.model_name == name)
-            {
-                selection.push(tool.clone());
-            }
-        }
-    }
-    if exchanges.last().is_some_and(|exchange| {
-        exchange
-            .calls
-            .iter()
-            .zip(&exchange.results)
-            .any(|(call, result)| {
-                call.name == crate::catalog::IMAGE_GENERATE && result["status"] == "succeeded"
-            })
-    }) && let Some(upload) = catalog
-        .tools
-        .iter()
-        .find(|tool| tool.spec.id == "workspace.upload")
-        && !selection
-            .iter()
-            .any(|tool| tool.model_name == upload.model_name)
-    {
-        selection.insert(0, upload.clone());
-    }
     let mut remaining = config
         .turn
         .max_tool_calls
         .saturating_sub(exchanges.iter().map(|step| step.calls.len()).sum::<usize>());
     let mut sent = has_actions;
     let mut prepared = false;
-    let allow_images = catalog_for
-        .permits_builtin(&origin, &unread, "image_open")
-        .await;
+    let allow_images = (driver.supports_images() || driver.opens_images_on_demand())
+        && catalog_for
+            .permits_builtin(&origin, &unread, "image_open")
+            .await;
     let on_demand = allow_images && driver.opens_images_on_demand();
     let allow_send = catalog_for
         .permits_builtin(&origin, &unread, "message_send")
-        .await;
-    let allow_wait = catalog_for
-        .permits_builtin(&origin, &unread, "attention_watch")
-        .await;
-    let allow_focus = catalog_for
-        .permits_builtin(&origin, &unread, "attention_focus")
         .await;
     let allow_disengage = proactive
         && config.attention.group_sleep_minutes > 0
         && pending.event.conversation_options.conversation_kind
             == Some(crate::event::ConversationKind::Group);
-    let allow_memory = catalog_for
-        .permits_builtin(&origin, &unread, "memory_manage")
-        .await;
     let mut media = None;
 
     while attempts < config.turn.max_model_calls && remaining > 0 {
@@ -1003,6 +890,7 @@ where
                 .map_err(|e| e.to_string())?;
             prepared = true;
         }
+        tools::prefer_upload(&catalog, &exchanges, &mut selection);
         let limit = config.turn.max_visible_tools;
         let offer_image = on_demand
             && limit >= 3
@@ -1030,11 +918,10 @@ where
         let legacy_platform_step = selection.iter().any(CatalogTool::is_adapter);
         let offer_platform =
             has_adapter && slots >= 3 + usize::from(!selection.is_empty()) && !legacy_platform_step;
-        let mut offered = offer_tools(
-            &selection,
-            slots - 2 * usize::from(offer_platform),
-            has_local,
-        );
+        let local_slots = slots - 2 * usize::from(offer_platform);
+        let discover = has_local || (!private.is_empty() && private.len() + 2 > local_slots);
+        let mut offered = offer_tools(&selection, local_slots, discover);
+        tools::discovery_hints(&catalog, &mut offered);
         if offer_platform {
             offered.extend(platform_api::offered_tools());
         }
@@ -1054,18 +941,9 @@ where
         if show_attention {
             offered.push(crate::catalog::attention_tool(allow_disengage));
         }
-        if allow_memory && direct_chat && offered.len() < limit {
-            offered.push(crate::catalog::memory_tool());
-        }
-        if contact_person.is_some() {
-            for tool in contact_tools() {
-                if offered.len() < limit
-                    && catalog_for
-                        .permits_builtin(&origin, &unread, &tool.name)
-                        .await
-                {
-                    offered.push(tool);
-                }
+        for tool in &private {
+            if offered.len() < limit && !offered.iter().any(|other| other.name == tool.name) {
+                offered.push(tool.clone());
             }
         }
         if step_no > 0
@@ -1166,14 +1044,12 @@ where
                     None => Effect::Failed("invalid_arguments"),
                 }
             } else if call.name == "tools_find" {
-                find_tools(
-                    call,
-                    &catalog,
-                    slots - 2 * usize::from(offer_platform),
-                    &mut next_selection,
-                )
+                tools::find_tools(call, &catalog, local_slots, &mut next_selection)
             } else if call.name == "attention_focus" {
                 resolve_focus(inbox, &origin, &unread, &catalog, call).await?
+            } else if private.iter().any(|tool| tool.name == call.name) {
+                // A discovered built-in still commits in the same transaction.
+                builtin_effect(call)
             } else if let Some(tool) = selection.iter().find(|tool| tool.model_name == call.name) {
                 call.arguments
                     .as_ref()
@@ -1407,142 +1283,6 @@ fn asks_conversation_status(event: &crate::event::Event) -> bool {
     ]
     .iter()
     .any(|cue| text.contains(cue))
-}
-
-fn resume_selection(catalog: &Catalog, exchanges: &[ToolExchange]) -> Vec<CatalogTool> {
-    exchanges
-        .iter()
-        .rev()
-        .find_map(|exchange| {
-            let selected = selection_from_exchange(catalog, exchange);
-            (!selected.is_empty()).then_some(selected)
-        })
-        .unwrap_or_default()
-}
-
-fn selection_from_exchange(catalog: &Catalog, exchange: &ToolExchange) -> Vec<CatalogTool> {
-    let mut selected = Vec::new();
-    for (call, result) in exchange.calls.iter().zip(&exchange.results) {
-        if call.name != "tools_find" {
-            continue;
-        }
-        let data = &result["data"];
-        let items = data.as_array().or_else(|| data["matches"].as_array());
-        for item in items.into_iter().flatten() {
-            if let Some(tool) = catalog.tools.iter().find(|tool| {
-                item["tool"].as_str().is_some_and(|name| {
-                    name == tool.model_name
-                        || tool
-                            .model_name
-                            .split_once('_')
-                            .zip(tool.model_name.rsplit_once('_'))
-                            .is_some_and(|((prefix, _), (_, suffix))| {
-                                matches!(prefix, "platform" | "local")
-                                    && suffix.len() == 24
-                                    && name == format!("{prefix}_{suffix}")
-                            })
-                })
-            }) && !selected
-                .iter()
-                .any(|existing: &CatalogTool| existing.model_name == tool.model_name)
-            {
-                selected.push(tool.clone());
-            }
-        }
-    }
-    selected
-}
-
-fn find_tools(
-    call: &RequestedCall,
-    catalog: &Catalog,
-    limit: usize,
-    selected: &mut Vec<CatalogTool>,
-) -> Effect {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Search {
-        platform: Option<String>,
-        category: Option<String>,
-        account: Option<String>,
-        conversation: Option<String>,
-        query: Option<String>,
-    }
-    let Some(search) = call
-        .arguments
-        .clone()
-        .and_then(|args| serde_json::from_value::<Search>(args).ok())
-    else {
-        return Effect::Skip("invalid_arguments");
-    };
-    if [
-        &search.platform,
-        &search.category,
-        &search.query,
-        &search.account,
-        &search.conversation,
-    ]
-    .iter()
-    .any(|field| field.as_ref().is_some_and(|value| value.len() > 256))
-    {
-        return Effect::Skip("invalid_arguments");
-    }
-    let query = search.query.as_deref().unwrap_or("").trim();
-    let candidates = catalog.find_local(
-        search.platform.as_deref(),
-        search.category.as_deref(),
-        search.account.as_deref(),
-        search.conversation.as_deref(),
-        query,
-    );
-    let total_matches = candidates.len();
-    let new_matches = candidates
-        .iter()
-        .filter(|tool| {
-            !selected
-                .iter()
-                .any(|existing| existing.model_name == tool.model_name)
-        })
-        .count();
-    let capacity = limit.saturating_sub(1);
-    // Reserve a discovery slot when this search would overflow, so the next
-    // step can refine it. With two slots, a broad query returns the summary.
-    let max_candidates = if new_matches > capacity.saturating_sub(selected.len()) {
-        capacity.saturating_sub(1)
-    } else {
-        capacity
-    };
-    let mut categories = BTreeMap::new();
-    let mut matches = Vec::new();
-    for tool in candidates {
-        if query.is_empty() {
-            *categories.entry(&tool.spec.category).or_insert(0usize) += 1;
-        }
-        if !selected
-            .iter()
-            .any(|existing| existing.model_name == tool.model_name)
-        {
-            if selected.len() >= max_candidates {
-                continue;
-            }
-            selected.push(tool.clone());
-        }
-        matches.push(json!({"tool":tool.model_name,"platform":tool.platform,"capability":tool.spec.id,
-            "target":{"account":tool.target.account,"conversation":tool.target.conversation},"category":tool.spec.category,"description":tool.spec.description,"usage":tool.spec.usage,"input_schema":tool.spec.input_schema}));
-    }
-    if matches.len() == total_matches {
-        return Effect::Found(json!(matches));
-    }
-    let mut data = json!({
-        "matches":matches,
-        "truncated":true,
-        "total_matches":total_matches,
-        "hint":"More authorized tools matched than this step can show. Use tools_find with a more specific tool name or category to refine the search."
-    });
-    if query.is_empty() {
-        data["categories"] = json!(categories);
-    }
-    Effect::Found(data)
 }
 
 pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
@@ -1779,85 +1519,4 @@ where
         status = result.as_str()
     );
     Ok(true)
-}
-
-#[cfg(test)]
-mod discovery_tests {
-    use super::*;
-    use crate::catalog::ToolSpec;
-
-    #[test]
-    fn truncated_discovery_can_be_refined_and_resumed() {
-        let catalog = Catalog {
-            tools: [
-                ("host:history", "history_search", "history"),
-                ("plugin:notes", "notes_read", "files"),
-                ("plugin:notes", "notes_list", "files"),
-                ("adapter", "remote_read", "remote"),
-            ]
-            .map(|(client, name, category)| CatalogTool {
-                model_name: name.into(),
-                platform: client.into(),
-                target: Scope {
-                    client_id: client.into(),
-                    account: "bot".into(),
-                    conversation: "room".into(),
-                },
-                spec: serde_json::from_value::<ToolSpec>(json!({
-                    "id":name,"category":category,"description":name,
-                    "input_schema":{"type":"object"},"output_schema":{"type":"object"},"effect":"read"
-                }))
-                .unwrap(),
-            })
-            .to_vec(),
-            ..Catalog::default()
-        };
-        let call = |arguments| RequestedCall {
-            id: Some("find".into()),
-            name: "tools_find".into(),
-            arguments: Some(arguments),
-        };
-        let mut selected = Vec::new();
-        let broad = call(json!({"query":"  "}));
-        let Effect::Found(data) = find_tools(&broad, &catalog, 3, &mut selected) else {
-            panic!("expected discovery results");
-        };
-        assert_eq!(data["truncated"], true);
-        assert_eq!(data["total_matches"], 3);
-        assert_eq!(data["categories"], json!({"files":2,"history":1}));
-        assert_eq!(data["matches"][0]["tool"], "history_search");
-        let resumed = selection_from_exchange(
-            &catalog,
-            &ToolExchange {
-                calls: vec![broad.clone()],
-                results: vec![json!({"data":data})],
-            },
-        );
-        assert_eq!(resumed.len(), 1);
-        assert!(
-            offer_tools(&resumed, 3, true)
-                .iter()
-                .any(|tool| tool.name == "tools_find")
-        );
-
-        selected.clear();
-        let Effect::Found(data) = find_tools(&broad, &catalog, 2, &mut selected) else {
-            panic!("expected discovery summary");
-        };
-        assert_eq!(data["matches"], json!([]));
-        assert!(selected.is_empty());
-        let narrow = call(json!({"category":"files","query":"notes_read"}));
-        let Effect::Found(data) = find_tools(&narrow, &catalog, 2, &mut selected) else {
-            panic!("expected a single match");
-        };
-        assert_eq!(data[0]["tool"], "notes_read");
-        assert_eq!(selected.len(), 1);
-
-        let filtered = call(json!({"query":"notes","category":"files"}));
-        let Effect::Found(data) = find_tools(&filtered, &catalog, 2, &mut selected) else {
-            panic!("expected a truncated filtered result");
-        };
-        assert_eq!(data["total_matches"], 2);
-        assert!(data.get("categories").is_none());
-    }
 }

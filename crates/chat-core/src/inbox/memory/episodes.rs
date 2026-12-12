@@ -427,20 +427,19 @@ impl Inbox {
             if let Some(seq) = group_relationship
                 .as_ref()
                 .and_then(|edge| edge.supporting_name_seq)
+                && !sources.contains(&seq)
             {
-                if !sources.contains(&seq) {
-                    let valid: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM group_person_messages WHERE seq=?)",
-                    )
-                    .bind(seq)
-                    .fetch_one(&mut *conn)
-                    .await?;
-                    if !valid {
-                        continue;
-                    }
-                    sources.push(seq);
-                    sources.sort_unstable();
+                let valid: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM group_person_messages WHERE seq=?)",
+                )
+                .bind(seq)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !valid {
+                    continue;
                 }
+                sources.push(seq);
+                sources.sort_unstable();
             }
             let (topic, summary) = if inferred || with_kira {
                 let edge = group_relationship

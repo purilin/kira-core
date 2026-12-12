@@ -199,6 +199,15 @@ mod tests {
         publish(&db, "hello", "dm", "direct", "早上好").await;
         run(&db, Some("回复两三句就好"), None).await;
 
+        let gesture = serde_json::from_value(json!({
+            "account":"bot","conversation":"dm","actor":"speaker","external_event_id":"gesture",
+            "kind":"interaction","conversation_kind":"direct","hint":"interactive",
+            "content":{"type":"wave","label":"挥手"}
+        }))
+        .unwrap();
+        db.publish("client", &gesture).await.unwrap();
+        run(&db, Some("回复两三句就好"), None).await;
+
         publish(&db, "batch-first", "dm", "direct", "对了还有件事").await;
         let correction = publish(
             &db,

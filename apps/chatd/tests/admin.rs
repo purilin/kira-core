@@ -102,6 +102,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     assert_eq!(initial["effective"]["image_generation.enabled"], false);
     assert_eq!(initial["image_generation_usage"]["used"], 0);
     assert!(initial["prompt_layers"]["conversation"]["group"].is_string());
+    assert!(initial["prompt_layers"]["conversation"]["own_activity"].is_string());
     assert!(initial["prompt_layers"]["step"]["continuation"].is_string());
     assert!(initial["adapter_guidance"].is_null());
     assert_eq!(initial["effective"]["attention.group_sleep_minutes"], 15);

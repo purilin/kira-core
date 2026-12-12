@@ -91,6 +91,7 @@ impl From<sqlx::Error> for AdminMemoryError {
     }
 }
 
+type ScopeRow = (String, String, String, String, i64, Option<String>, bool);
 type LibraryRow = (
     i64,
     String,
@@ -161,7 +162,7 @@ impl Inbox {
         &self,
         cursor: Option<i64>,
     ) -> Result<Value, sqlx::Error> {
-        let entries: Vec<(String, String, String, String, i64, Option<String>, bool)> = sqlx::query_as(
+        let entries: Vec<ScopeRow> = sqlx::query_as(
             "SELECT e.client_id,coalesce(c.label,e.client_id),e.account,e.payload ->> '$.conversation',max(e.seq),e.payload ->> '$.conversation_title', b.client_id IS NOT NULL
              FROM events e LEFT JOIN clients c ON c.id=e.client_id
              LEFT JOIN blocked_conversations b ON b.client_id=e.client_id AND b.account=e.account

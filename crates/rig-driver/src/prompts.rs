@@ -15,7 +15,7 @@ const SEND: &str = "Each message_send queues one message in call order. Keep pri
 const NO_SEND: &str = "Sending a chat message is unavailable in this step.";
 const WATCH: &str =
     "Use attention_watch to wait for a specific actor or event, then finish the current turn.";
-const DISCOVERY: &str = "When needed, find local or plugin tools with tools_find, for example history_search, memory_search, or attachment_save. Call a returned tool with its declared arguments.";
+const DISCOVERY: &str = "When a local tool is missing, use tools_find. Search by the suggested name or category, refine truncated results and call the returned tool with its declared arguments.";
 const ATTACHMENT: &str = "Save received files with attachment_save and the conversation attachment ID. Use history_search to find an earlier ID when available. Explain if the adapter cannot supply the bytes.";
 const IMAGE: &str = "Image status placeholders are metadata. Use attached visual content as evidence, and open a relevant image by ID when image_open is offered.";
 const PLATFORM: &str = "Use platform_docs to find an authorized adapter operation and platform_call to execute it. Mention other platform activity only when relevant.";
@@ -23,7 +23,7 @@ const PLATFORM: &str = "Use platform_docs to find an authorized adapter operatio
 pub(crate) fn chat_prompt_layers() -> rig_core::serde_json::Value {
     rig_core::serde_json::json!({
         "common": {"chat": CHAT},
-        "conversation": {"direct": DIRECT, "group": GROUP, "interaction": INTERACTION},
+        "conversation": {"direct": DIRECT, "group": GROUP, "interaction": INTERACTION, "own_activity": OWN_ACTIVITY},
         "step": {
             "plain_reply": PLAIN_REPLY, "explicit_reply": EXPLICIT_REPLY, "send": SEND,
             "no_send": NO_SEND, "watch": WATCH, "discovery": DISCOVERY,

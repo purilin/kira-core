@@ -1,6 +1,6 @@
 # Kira 平台接入
 
-适配器连接 `/v1/connect`，HTTP 握手附 `Authorization: Bearer <token>`。通过 `chatd clients issue <label>` 签发令牌。连接后客户端先发 hello，再等待 hello_ack。平台凭据由适配器管理，模型凭据由 chatd 的 `OPENAI_API_KEY` 提供。
+适配器连接 `/v1/connect`，HTTP 握手附 `Authorization: Bearer <token>`。通过 `chatd clients issue <label>` 签发令牌。连接后客户端先发 hello，再等待 hello_ack。平台凭据由适配器管理，模型凭据由 chatd 管理，参见[运行配置](architecture.md)和 [Google ACP](google-acp.md)。
 
 适配器可在 `hello` 中声明 `"media":{"fetch":true}`，用 `content.parts` 上报图文并响应 Core 的按需取图。握手、分块格式和模型配置见 [多模态接入](multimodal-protocol.md)。
 
@@ -15,6 +15,8 @@
 如果一个登录账号下的 `actor` 在私聊和各群之间都稳定且唯一，可以在 `hello` 添加 `"actor_scope":"account"`。请在消息和 mention 段使用同一套 ID。Core 在 `hello_ack.actor_scope` 回显设置，并按 `(client_id, account, actor)` 合并关系图节点与识别群内熟人，已有记录也会生效。省略字段等同于 `"conversation"`。设置会为本次声明的账号保留，直到该账号收到新的声明。
 
 已有的手动身份绑定仍可关联不同账号或平台。同一个账号内的 ID 若出现相互冲突的手动绑定，Core 保留各会话里的手动绑定，未绑定的会话使用账号内节点。普通会话记忆的可见范围、工具权限和主动联系资格继续按原规则处理。
+
+`attention_focus` 可以选择当前会话和本轮已授权的目标。要从私聊按群名查找自己发言过的群，同一适配器账号需要声明 `actor_scope: "account"`，或为两个会话中的发言人显式绑定同一身份。仅有相同的会话内 ID 不会匹配。黑名单会话不会进入候选。关注只调整阅读时机。
 
 ```json
 {"type":"event","account":"bot","conversation":"team","external_event_id":"42","kind":"message","actor":"alice","hint":"interactive","delivery":"conversational","conversation_kind":"group","content":{"text":"先等等，我再补一条"}}
@@ -99,7 +101,7 @@ Core 在已授权能力中按平台、类别和查询词筛选，并返回操作
 
 模型用 `attachment_save({"id":"att_42_0","path":"作业/周一.pdf"})` 把当前会话的原件存进共享工作目录。Core 创建缺少的父目录，目标已存在时返回 `already_exists`。模型可以从消息或同会话 `history_search` 获得 ID，保存结果只有相对路径和字节数。启用角色模式时，保存同时受 Core 的 `workspace.save_attachment`、`workspace.write` 和适配器的 `media.fetch` 权限约束。
 
-支持文件发送的适配器可在 hello 的 `tools` 中加入 `file.upload`。Kira 通过 `tools_find` 查找 `workspace.upload` 时，Core 会检查当前会话的适配器是否支持上传。
+支持文件发送的适配器可在 hello 的 `tools` 中加入 `file.upload`。Kira 通过 `tools_find` 查找 `workspace.upload` 时，Core 会检查当前会话的适配器是否支持上传。严格角色模式还要求 `workspace.upload` 与 `workspace.read` 同时获准。使用适配器授权时，`authorization.standard` 需要声明 `file.upload` 的最低角色。
 
 ```json
 {"type":"action","action_id":75,"account":"bot","conversation":"team","tool":"file.upload","arguments":{"filename":"report.txt","size_bytes":15,"download_path":"/v1/files/11b9b49c-be09-42a0-b6c7-fdf4709ebe63"}}
@@ -155,6 +157,8 @@ Core 把派生文字限制在每段至多 1400 UTF-8 字节，继续按段数、
 适配器可在 `hello` 声明 `authorization:{"version":1,"revision":"r1","standard":{"message.send":"guest"}}`，扩展能力各声明 `min_role`。角色由低到高为 `guest`、`user`、`admin`。平台为事件附加 `authz:{"role":"user","revision":"r1"}`。策略改变时发送 `{"type":"authz.changed","account":"bot","revision":"r2"}`，修订适用于当前连接的整个清单。
 
 Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数组、目标、操作、参数和动作号。判断整组发言人，返回最低角色及交集许可。空发言人数组表示 Kira 主动执行。查询宿主工具角色使用操作 `core.role`。适配器回复 `{"type":"authz.result","request_id":"同一请求ID","role":"user","allowed":true,"revision":"r2"}`。角色模式的 `action.authorization` 带来源、主体和修订，适配器根据实际参数在执行前再次检查。宿主管理员可在 `[permissions.internal]` 启用 `mode="roles"`，通过 `min_role` 和 `trusted_role_ceiling` 两个子表管理本地工具。
+
+同一批消息的注意力、记忆和主动联系内置工具共用一次 `core.role` 查询。媒体、跨会话和出站操作各自复核。跨会话目录筛选最多并发四个操作，总等待上限三秒。适配器可按 `request_id` 乱序回复。超时或拒绝的操作不会进入本轮目录。
 
 角色模式的 `authorization.routes` 可声明最多八个允许访问的目标，每项包含 `client_id`、`account`、`conversation`。两端均启用角色模式时，由双方分别确认该目标与操作。同一连接的 `authorization.conversation_results` 可列出允许结果进入群聊上下文的能力 ID。
 

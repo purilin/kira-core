@@ -5,7 +5,8 @@ use sqlx::SqliteConnection;
 
 impl Inbox {
     /// Conversation titles are presentation data. Only match scopes already
-    /// visible to this turn, or groups the requesting actor has spoken in.
+    /// visible to this turn, or groups where the requester's identity is known.
+    /// A bare actor ID is conversation-local unless the account opted in.
     pub(crate) async fn focus_targets(
         &self,
         origin: &Scope,
@@ -20,10 +21,15 @@ impl Inbox {
                 SELECT ?1 AS client_id, ?2 AS account, ?3 AS conversation
                 UNION SELECT value ->> '$.client_id', value ->> '$.account',
                     value ->> '$.conversation' FROM json_each(?4)
-                UNION SELECT e.client_id, e.account, json_extract(e.payload, '$.conversation')
-                FROM events e WHERE e.client_id=?1 AND e.account=?2
-                    AND e.payload ->> '$.actor'=?5
-                    AND e.payload ->> '$.conversation_kind'='group'
+                UNION SELECT m.client_id, m.account, m.conversation
+                FROM account_actor_scopes s JOIN group_person_messages m USING(client_id,account)
+                WHERE s.client_id=?1 AND s.account=?2 AND m.actor=?5
+                UNION SELECT linked.client_id, linked.account, linked.conversation
+                FROM memory_identities origin JOIN memory_identities linked USING(person_id,client_id,account)
+                WHERE (origin.client_id,origin.account,origin.conversation,origin.actor)=(?1,?2,?3,?5)
+                  AND EXISTS (SELECT 1 FROM group_person_messages m
+                    WHERE (m.client_id,m.account,m.conversation,m.actor)=
+                      (linked.client_id,linked.account,linked.conversation,linked.actor))
             ), rooms AS (
                 SELECT v.*, (SELECT e.payload ->> '$.conversation_title' FROM events e
                     WHERE e.client_id=v.client_id AND e.account=v.account
@@ -31,6 +37,8 @@ impl Inbox {
                       AND e.payload ->> '$.conversation_title' IS NOT NULL
                     ORDER BY e.seq DESC LIMIT 1) AS title
                 FROM visible v
+                WHERE NOT EXISTS (SELECT 1 FROM blocked_conversations b
+                    WHERE (b.client_id,b.account,b.conversation)=(v.client_id,v.account,v.conversation))
             )
             SELECT client_id,account,conversation,title FROM rooms
             WHERE (?6='' AND client_id=?1 AND account=?2 AND conversation=?3)
@@ -224,3 +232,63 @@ const SLEEPING_BACKLOG: &str = "SELECT p.seq FROM conversation_attention a
                             AND w.conversation=a.conversation AND w.actor=p.actor
                             AND (w.event_kind IS NULL OR w.event_kind=p.kind)
                             AND p.seq>w.after_seq AND w.expires_at>unixepoch())";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::{ActorScope, MemoryIdentity};
+
+    #[tokio::test]
+    async fn group_focus_requires_scope_or_binding_and_respects_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("focus.db")).await.unwrap();
+        db.issue("c", "client", "test").await.unwrap();
+        let dm = Scope {
+            client_id: "c".into(),
+            account: "a".into(),
+            conversation: "dm".into(),
+        };
+        let group = Scope {
+            conversation: "group".into(),
+            ..dm.clone()
+        };
+        for (room, actor) in [("dm", "42"), ("group", "42"), ("group", "member")] {
+            let event=serde_json::from_value(json!({
+                "kind":"message","actor":actor,"external_event_id":format!("{room}-{actor}"),
+                "account":"a","conversation":room,"conversation_title":room,
+                "conversation_kind": if room=="dm" {"direct"} else {"group"},"content":{"text":"hello"}
+            })).unwrap();
+            db.publish("c", &event).await.unwrap();
+        }
+        let search = || db.focus_targets(&dm, Some("42"), &[], "group");
+        assert!(search().await.unwrap().is_empty());
+        let granted = || db.focus_targets(&dm, None, std::slice::from_ref(&group), "group");
+        assert_eq!(granted().await.unwrap().len(), 1);
+        let accounts = ["a".to_owned()].into();
+        db.set_actor_scope("c", &accounts, ActorScope::Account)
+            .await
+            .unwrap();
+        assert_eq!(search().await.unwrap().len(), 1);
+        db.set_actor_scope("c", &accounts, ActorScope::Conversation)
+            .await
+            .unwrap();
+        assert!(search().await.unwrap().is_empty());
+        for (scope, actor) in [(&dm, "42"), (&group, "member")] {
+            assert!(
+                db.link_memory_identity(
+                    "same",
+                    &MemoryIdentity {
+                        scope: scope.clone(),
+                        actor: actor.into()
+                    }
+                )
+                .await
+                .unwrap()
+            );
+        }
+        assert_eq!(search().await.unwrap().len(), 1);
+        db.set_conversation_blocked(&group, true).await.unwrap();
+        assert!(search().await.unwrap().is_empty());
+        assert!(granted().await.unwrap().is_empty());
+    }
+}
