@@ -333,6 +333,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         .register(
             client.clone(),
             Session {
+                actor_scope,
                 turn_status: turn_status.then(|| signal_tx.clone()),
                 processing: processing.then_some(signal_tx),
                 message_send: tools.contains("message.send"),
@@ -340,6 +341,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     stickers: message_send.stickers,
                     voice: message_send.voice,
                     prefer_voice: false,
+                    voice_block: None,
                 },
                 id: session,
                 replaced: sender,

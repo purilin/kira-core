@@ -30,7 +30,7 @@ pub struct InternalPermissions {
     pub trusted_role_ceiling: BTreeMap<String, Role>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
@@ -39,16 +39,24 @@ pub enum Mode {
 }
 
 impl InternalPermissions {
+    pub fn effective_role(&self, client: &str, reported: Role) -> Role {
+        match self.mode {
+            Mode::Legacy => reported,
+            Mode::Roles => reported.min(
+                self.trusted_role_ceiling
+                    .get(client)
+                    .copied()
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
     pub fn allows(&self, client: &str, role: Role, tool: &str) -> bool {
         self.mode == Mode::Legacy
-            || self.min_role.get(tool).is_some_and(|minimum| {
-                role.min(
-                    self.trusted_role_ceiling
-                        .get(client)
-                        .copied()
-                        .unwrap_or_default(),
-                ) >= *minimum
-            })
+            || self
+                .min_role
+                .get(tool)
+                .is_some_and(|minimum| self.effective_role(client, role) >= *minimum)
     }
 }
 

@@ -55,6 +55,38 @@ def immediate_interaction(account, conversation, native_id, actor, action, summa
                        conversation_kind="direct" if direct else "group")
 
 
+class AccountRoles:
+    """One authenticated adapter. Key roles by (bot account, stable platform user ID).
+    For same-conversation standard actions only. Supply custom authorization for routes.
+    """
+    levels = ("guest", "user", "admin")
+
+    def __init__(self, assignments, standard=None):
+        self.assignments = dict(assignments)
+        self.standard = dict(standard if standard is not None else {"message.send": "guest"})
+        if any(role not in self.levels for role in [*self.assignments.values(), *self.standard.values()]):
+            raise ValueError("invalid role")
+        self.revision = uuid.uuid4().hex
+
+    def stamp(self, event):
+        role = self.assignments.get((event["account"], event["actor"]), "guest")
+        return dict(event, authz={"role": role, "revision": self.revision})
+
+    async def check(self, check):
+        origin, target = check["origin"], check["target"]
+        same = all(target.get(key, origin[key]) == origin[key] for key in ("account", "conversation"))
+        if "client_id" in target and target["client_id"] != origin.get("client_id"):
+            same = False
+        roles = (self.assignments.get((origin["account"], actor), "guest") for actor in check["actors"])
+        role = min(roles, key=self.levels.index, default="guest")
+        operation = check["operation"]
+        minimum = self.standard.get(operation)
+        # core.role is evaluated by the origin, even when the target is a host tool.
+        allowed = operation == "core.role" or (same and minimum is not None
+                   and self.levels.index(role) >= self.levels.index(minimum))
+        return dict(allowed=allowed, role=role, revision=self.revision)
+
+
 class PlatformRejected(Exception):
     """The platform explicitly rejected the action and did not publish it."""
 
@@ -62,7 +94,7 @@ class PlatformRejected(Exception):
 class KiraClient:
     def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, resolve_attachment=None,
                  upload_file=None, send_structured=None, authorization=None, authorize=None, capabilities=(), invoke=None,
-                 send_sticker=None, send_voice=None):
+                 send_sticker=None, send_voice=None, account_roles=None):
         endpoint = urlsplit(base_url)
         if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.path not in ("", "/"):
             raise ValueError("base_url must be the HTTP(S) gateway origin")
@@ -75,6 +107,12 @@ class KiraClient:
         self.resolve_image = resolve_image
         self.resolve_attachment = resolve_attachment
         self.upload_file = upload_file
+        self.account_roles = account_roles
+        if account_roles is not None:
+            if authorization or authorize or capabilities:
+                raise ValueError("use account_roles or a custom authorization policy")
+            authorization = dict(version=1, revision=account_roles.revision, standard=account_roles.standard)
+            authorize = account_roles.check
         self.authorization = authorization
         self.authorize = authorize
         self.capabilities = list(capabilities)
@@ -90,6 +128,8 @@ class KiraClient:
                 hello = dict(type="hello", version=1, accounts=self.accounts,
                              tools=tools, media={"fetch": self.resolve_image is not None},
                              message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)})
+                if self.account_roles:
+                    hello["actor_scope"] = "account"
                 if on_turn_status:
                     hello["turn_status"] = True
                 if self.media_senders["sticker"]:
@@ -109,7 +149,7 @@ class KiraClient:
 
                 async def publish():
                     async for event in events:
-                        await socket.send_json(event)
+                        await socket.send_json(self.account_roles.stamp(event) if self.account_roles else event)
 
                 tasks = {asyncio.create_task(publish())}
 

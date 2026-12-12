@@ -8,6 +8,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/admin/console.css">
   <script src="/admin/console.js" defer></script>
+  <script src="/admin/permissions.js" defer></script>
   <script src="/admin/memory.js" defer></script>
   <script src="/admin/operations.js" defer></script>
   <link rel="stylesheet" href="/admin/design.css">
@@ -134,6 +135,7 @@
             <input id="settings-search" type="search" autocomplete="off" placeholder="搜索设置…" aria-label="搜索设置">
             <kbd>/</kbd>
           </div>
+          <button type="button" class="button secondary" id="permission-view" aria-pressed="false">全部权限</button>
           <label class="filter"><input type="checkbox" id="modified-only">仅看已设置</label>
         </div>
         <nav id="groups" class="groups" aria-label="配置分类"></nav>

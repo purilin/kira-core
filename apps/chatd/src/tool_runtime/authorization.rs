@@ -33,17 +33,7 @@ fn local_allowed(
     direct: bool,
 ) -> bool {
     let policy = &config.permissions.internal;
-    let role = if policy.mode == chat_core::permissions::Mode::Roles {
-        role.min(
-            policy
-                .trusted_role_ceiling
-                .get(client)
-                .copied()
-                .unwrap_or_default(),
-        )
-    } else {
-        role
-    };
+    let role = policy.effective_role(client, role);
     let allows = |name| policy.allows(client, role, name);
     let options = &config.tools;
     if !allows(tool) {
@@ -85,6 +75,37 @@ fn local_allowed(
 impl ToolRuntime {
     pub(super) fn local_allowed(&self, client: &str, role: Role, tool: &str, direct: bool) -> bool {
         local_allowed(&self.settings.borrow(), client, role, tool, direct)
+    }
+
+    /// A stale stamp is not a grant. Ask the authenticated adapter for this
+    /// account and these actors again, never reuse another room's privileges.
+    pub(super) async fn reported_role(
+        &self,
+        scope: &Scope,
+        events: &[chat_core::event::Event],
+    ) -> Role {
+        let Some(revision) = self.platforms.role_revision(scope).await else {
+            return Role::Guest;
+        };
+        if events.is_empty() {
+            return Role::Guest;
+        }
+        let mut role = Role::Admin;
+        for event in events {
+            let Some(auth) = event
+                .conversation_options
+                .authz
+                .as_ref()
+                .filter(|v| v.revision == revision)
+            else {
+                return self
+                    .builtin_role(scope, events, true, false)
+                    .await
+                    .unwrap_or_default();
+            };
+            role = role.min(auth.role);
+        }
+        role
     }
 
     pub(super) async fn builtin_role(
@@ -187,24 +208,10 @@ impl ToolRuntime {
     }
 
     pub(super) fn image_allowed(&self, client: &str, role: chat_core::permissions::Role) -> bool {
-        use chat_core::permissions::Mode;
         let config = self.settings.borrow();
-        let policy = &config.permissions.internal;
-        let mut minimum = config.image_generation.min_role;
-        let mut role = role;
-        if policy.mode == Mode::Roles {
-            role = role.min(
-                policy
-                    .trusted_role_ceiling
-                    .get(client)
-                    .copied()
-                    .unwrap_or_default(),
-            );
-            if let Some(extra) = policy.min_role.get(crate::image_generation::TOOL) {
-                minimum = minimum.max(*extra);
-            }
-        }
-        config.image_generation.available() && role >= minimum
+        config.image_generation.available()
+            && config.permissions.internal.effective_role(client, role)
+                >= config.image_generation.min_role
     }
 
     pub(super) async fn authorize_action(&self, action: &mut Action) -> bool {
@@ -573,6 +580,7 @@ mod tests {
                 file_upload: true,
                 message_send: false,
                 reply_media: Default::default(),
+                actor_scope: Default::default(),
                 turn_status: None,
                 processing: None,
                 label: label.into(),
@@ -828,6 +836,42 @@ mod tests {
         );
         assert_eq!(allowed, ["memory_manage", "attention_focus"]);
         assert!(queries.try_recv().is_err());
+        // A current guest claim beats any prior private-chat role. Stale claims
+        // require the authenticated session to decide for the current actors.
+        assert_eq!(
+            runtime.reported_role(&origin, &[event("guest")]).await,
+            Role::Guest
+        );
+        let mut stale = event("admin");
+        stale.conversation_options.authz.as_mut().unwrap().revision = "expired".into();
+        let refresh = async {
+            let query = queries.recv().await.unwrap();
+            assert_eq!(query.check.operation, "core.role");
+            assert_eq!(query.check.origin, origin);
+            assert_eq!(query.check.actors, ["speaker"]);
+            assert!(
+                query
+                    .reply
+                    .send(Decision {
+                        role: Role::User,
+                        allowed: true,
+                        revision: "r1".into()
+                    })
+                    .is_ok()
+            );
+        };
+        let events = [stale];
+        let (role, _) = tokio::join!(runtime.reported_role(&origin, &events), refresh);
+        assert_eq!(role, Role::User);
+        runtime
+            .platforms
+            .current("source", session_id)
+            .await
+            .unwrap()
+            .file_upload = false;
+        let catalog = runtime.for_turn(&origin, &admin).await.unwrap();
+        assert_eq!(catalog.blocked["workspace_upload"], "platform_unsupported");
+        assert!(!has_upload(catalog));
     }
 
     #[tokio::test]

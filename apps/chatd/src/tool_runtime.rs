@@ -131,7 +131,8 @@ impl ToolRuntime {
                 .run(&self.inbox, workspace, &self.settings, &action)
                 .await
         } else if action.client_id == crate::web_fetch::TARGET {
-            crate::web_fetch::run(&action).await
+            let browse = self.settings.borrow().tools.web_browse;
+            crate::web_fetch::run(action, browse).await
         } else if action.client_id == "host:search" {
             let Some(search) = &self.search else {
                 return ActionStatus::Rejected;
@@ -554,17 +555,9 @@ impl CatalogProvider for ToolRuntime {
             let Some(minimum) = self.platforms.minimum(scope, "message.send").await else {
                 return false;
             };
-            let revision = self.platforms.role_revision(scope).await;
-            return revision.is_some()
-                && events.iter().all(|event| {
-                    event
-                        .conversation_options
-                        .authz
-                        .as_ref()
-                        .filter(|auth| revision.as_deref() == Some(&auth.revision))
-                        .map_or(chat_core::permissions::Role::Guest, |auth| auth.role)
-                        >= minimum
-                });
+            return self.platforms.role_revision(scope).await.is_some()
+                && (minimum == chat_core::permissions::Role::Guest
+                    || self.reported_role(scope, events).await >= minimum);
         }
         if policy.mode == Mode::Legacy && (tool != "image_open" || !managed) {
             return true;
@@ -605,7 +598,6 @@ impl CatalogProvider for ToolRuntime {
         scope: &Scope,
         events: &[chat_core::event::Event],
     ) -> Result<Catalog, String> {
-        use chat_core::permissions::Role;
         let mut catalog = self.for_scope(scope).await?;
         let revision = self.platforms.role_revision(scope).await;
         let managed = self
@@ -613,18 +605,7 @@ impl CatalogProvider for ToolRuntime {
             .adapter_roles_required(&scope.client_id)
             .await
             .map_err(|err| err.to_string())?;
-        let role = events
-            .iter()
-            .map(|event| {
-                event
-                    .conversation_options
-                    .authz
-                    .as_ref()
-                    .filter(|auth| revision.as_deref() == Some(&auth.revision))
-                    .map_or(Role::Guest, |auth| auth.role)
-            })
-            .min()
-            .unwrap_or_default();
+        let role = self.reported_role(scope, events).await;
         let policy = self.settings.borrow().permissions.internal.clone();
         let direct = !events.is_empty()
             && events.iter().all(|e| {
@@ -667,6 +648,19 @@ impl CatalogProvider for ToolRuntime {
                 };
             if allowed {
                 visible.push(tool);
+            } else if tool.target.client_id.starts_with("host:") {
+                let reason = if !direct
+                    && matches!(
+                        tool.spec.id.as_str(),
+                        "runtime_status" | Workspace::EXEC | Workspace::ORGANIZE
+                    ) {
+                    "private_only"
+                } else if policy.effective_role(&scope.client_id, role) < role {
+                    "adapter_role_ceiling"
+                } else {
+                    "permission_denied"
+                };
+                catalog.blocked.insert(tool.model_name, reason);
             }
         }
         if !routed.is_empty() {
@@ -770,7 +764,7 @@ impl CatalogProvider for ToolRuntime {
                     client_id: crate::web_fetch::TARGET.into(),
                     ..scope.clone()
                 },
-                spec: crate::web_fetch::spec(),
+                spec: crate::web_fetch::spec(self.settings.borrow().tools.web_browse),
             });
         }
         if self.search_configured() && self.settings.borrow().tools.web_search_enabled {
@@ -798,6 +792,7 @@ impl CatalogProvider for ToolRuntime {
                 });
             }
         }
+        let mut blocked = std::collections::BTreeMap::new();
         if self.workspace.is_some() {
             let drawing = self.settings.borrow().image_generation.clone();
             if drawing.available() {
@@ -829,9 +824,16 @@ impl CatalogProvider for ToolRuntime {
                 } else {
                     Workspace::save_attachment_spec()
                 });
+            } else {
+                blocked.insert(
+                    chat_core::catalog::ATTACHMENT_SAVE.into(),
+                    "platform_unsupported",
+                );
             }
             if self.platforms.supports_upload(scope).await {
                 specs.push(Workspace::upload_spec());
+            } else {
+                blocked.insert("workspace_upload".into(), "platform_unsupported");
             }
             tools.extend(specs.into_iter().map(|spec| CatalogTool {
                 model_name: if spec.id == Workspace::SAVE_ATTACHMENT {
@@ -851,9 +853,56 @@ impl CatalogProvider for ToolRuntime {
                     .iter()
                     .all(|plugin| plugin.tools_filter(scope, tool))
         });
+        let settings = self.settings.borrow();
+        if self.workspace.is_none() {
+            for spec in Workspace::specs() {
+                blocked.insert(spec.id.replace('.', "_"), "workspace_disabled");
+            }
+            blocked.insert(
+                chat_core::catalog::ATTACHMENT_SAVE.into(),
+                "workspace_disabled",
+            );
+            blocked.insert("workspace_upload".into(), "workspace_disabled");
+        }
+        if !settings.tools.workspace_commands || self.workspace.is_none() {
+            blocked.insert("workspace_exec".into(), "disabled");
+        }
+        if !settings.tools.workspace_commands
+            || !settings.tools.workspace_organize
+            || self.workspace.is_none()
+        {
+            blocked.insert("workspace_organize".into(), "disabled");
+        }
+        if !settings.tools.web_fetch_enabled {
+            blocked.insert("web_fetch".into(), "disabled");
+        }
+        if !settings.tools.web_search_enabled || !self.search_configured() {
+            blocked.insert(
+                "web_search".into(),
+                if settings.tools.web_search_enabled {
+                    "not_configured"
+                } else {
+                    "disabled"
+                },
+            );
+        }
+        if !settings.image_generation.available() || self.workspace.is_none() {
+            blocked.insert(
+                crate::image_generation::TOOL.into(),
+                if !settings.image_generation.enabled {
+                    "disabled"
+                } else if self.workspace.is_none() {
+                    "workspace_disabled"
+                } else {
+                    "daily_limit"
+                },
+            );
+        }
         Ok(Catalog {
             platforms,
             tools,
+            blocked,
+            web_browse: settings.tools.web_browse,
             activity: Vec::new(),
         })
     }

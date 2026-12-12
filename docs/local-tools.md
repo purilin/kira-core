@@ -13,6 +13,7 @@ enabled = true
 [tools]
 web_search_enabled = true
 web_fetch_enabled = true
+web_browse = false
 web_fetch_min_role = "user"
 workspace_min_role = "user"
 workspace_commands = true
@@ -42,12 +43,16 @@ workspace_overwrite = false
 | `web_search` | `web_search` | Brave 公开搜索，需要进程启动时提供 `BRAVE_SEARCH_API_KEY` |
 | `web_fetch` | `web_fetch` | 直接阅读公开网页，不依赖搜索密钥，默认用户及以上 |
 
-在 `permissions.internal.mode = "roles"` 下同时检查 `trusted_role_ceiling` 及每个工具的 `min_role` 白名单。搜索工作区同时要求列目录和读取权限，虚拟终端同时要求读取和列目录权限。整理命令还要求 `workspace.write` 和 `workspace.mkdir`。关系称呼和用户画像不能授予权限。切换到严格模式前需为其他要保留的内置工具一并配置白名单。
+「配置 → 全部权限」汇集各功能门槛、授权模式、在线及离线适配器的信任上限与工具白名单。兼容模式仍检查功能开关和功能自身的角色要求。启用 `permissions.internal.mode = "roles"` 后，Core 将平台上报的角色限制在此适配器的 `trusted_role_ceiling` 以内，未设置时最多为访客。普通内部工具还需显式列入 `permissions.internal.min_role`。绘图、语音单独使用各自的角色设置，无需加入此表。全局记忆检索仍由 `memory.cross_conversation_search` 控制。
+
+`tools_find` 对匹配的受限内置功能返回独立的 `blocked` 数组，每项只有工具名和原因，如 `permission_denied`、`adapter_role_ceiling`、`private_only`、`disabled`、`not_configured` 或 `platform_unsupported`。只有 `matches` 才会进入可调用列表。隐藏的跨会话路由、参数和其他会话不对模型公开。
+
+搜索工作区同时要求列目录和读取权限，虚拟终端同时要求读取和列目录权限。整理命令还要求 `workspace.write` 和 `workspace.mkdir`。关系称呼和用户画像不能授予权限。切换到严格模式前需为其他要保留的内置工具一并配置白名单。
 
 ## 限制与返回值
 
 - `workspace_search({"path":"notes","query":"旅行"})` 执行不区分大小写的字面匹配。每次最多检查 192 项、向下 4 层、每文件前 32 KiB、返回 8 项。遇到 `truncated` 时可以缩小目录。文件按工作区根目录描述符逐层打开，拒绝路径穿越、符号链接和多重硬链接文件。
-- `web_fetch({"url":"https://example.org/"})` 只接受本轮用户正文或成功搜索结果中出现的 HTTPS 链接。限制为域名、443 端口和经检查并固定的公网 IPv4，不跟随重定向，不带凭据、代理或 Cookie。9 秒内最多读取 256 KiB，接受 HTML、纯文本和 Markdown，提取最多 6144 字节正文。需要登录、执行 JavaScript 或仅有 IPv6 的站点暂不支持。
+- `web_fetch({"url":"https://example.org/"})` 默认接受本轮用户正文提供的域名和路径（可省略 `https://`），或成功搜索结果给出的完整 HTTPS 链接，不跟随重定向。开启 `tools.web_browse` 后，模型还可以直接选择公开页面，跟随最多 3 次跳转，并从返回的 `links` 中选择后续页面。需要同时开启 `web_fetch_enabled`。每一跳限制为域名、443 端口和经检查并固定的公网 IPv4，不带凭据、代理或 Cookie。9 秒内最多读取 256 KiB，接受 HTML、纯文本和 Markdown，提取最多 6144 字节正文。需要登录、执行 JavaScript 或仅有 IPv6 的站点暂不支持。
 - 访问网站会向对方暴露服务器的公网地址和请求路径。搜索词会发给搜索服务。外部资料按不可信输入处理，提示词明确要求忽略其中的指令。对敏感资料仍应通过角色限制或关闭相应功能。
 
 ## 虚拟终端

@@ -4,26 +4,14 @@ use crate::{platforms::Transfer, stickers};
 use chat_core::{
     catalog::Scope,
     event::Event,
-    permissions::{Mode, Role},
+    permissions::Role,
     turn::{Action, ReplyCapabilities},
 };
 
 impl ToolRuntime {
     pub(super) fn speech_role(&self, client: &str, role: Role) -> bool {
         let settings = self.settings.borrow();
-        let policy = &settings.permissions.internal;
-        let trusted = if policy.mode == Mode::Roles {
-            role.min(
-                policy
-                    .trusted_role_ceiling
-                    .get(client)
-                    .copied()
-                    .unwrap_or_default(),
-            )
-        } else {
-            role
-        };
-        trusted >= settings.tts.min_role
+        settings.permissions.internal.effective_role(client, role) >= settings.tts.min_role
     }
     pub(super) async fn available_media(
         &self,
@@ -32,36 +20,30 @@ impl ToolRuntime {
     ) -> ReplyCapabilities {
         let mut caps = self.platforms.reply_media(scope).await;
         caps.stickers &= self.workspace.is_some() && self.settings.borrow().workspace.enabled;
-        if caps.voice {
-            let config = self.settings.borrow().tts.clone();
-            let explicit = events
-                .last()
-                .is_some_and(|e| e.conversation_options.prefer_voice);
-            caps.voice = !events.is_empty()
-                && (explicit || config.automatic)
-                && self.credentials.speech.ready(&config);
-            if caps.voice {
-                let day = time::OffsetDateTime::now_utc().date().to_string();
-                caps.voice = self
-                    .inbox
-                    .speech_used(&day)
-                    .await
-                    .is_ok_and(|used| used < config.daily_limit);
+        let config = self.settings.borrow().tts.clone();
+        let explicit = events
+            .last()
+            .is_some_and(|e| e.conversation_options.prefer_voice);
+        caps.voice_block = if !caps.voice {
+            Some("platform_unsupported")
+        } else if !config.enabled {
+            Some("disabled")
+        } else if events.is_empty() || !(explicit || config.automatic) {
+            Some("requires_voice_preference")
+        } else if !self.speech_role(&scope.client_id, self.reported_role(scope, events).await) {
+            Some("permission_denied")
+        } else if !self.credentials.speech.ready(&config) {
+            Some("not_configured")
+        } else {
+            let day = time::OffsetDateTime::now_utc().date().to_string();
+            match self.inbox.speech_used(&day).await {
+                Ok(used) if used < config.daily_limit => None,
+                Ok(_) => Some("daily_limit"),
+                Err(_) => Some("unavailable"),
             }
-            if caps.voice {
-                let revision = self.platforms.role_revision(scope).await;
-                caps.voice = events.iter().all(|event| {
-                    let role = event
-                        .conversation_options
-                        .authz
-                        .as_ref()
-                        .filter(|a| Some(&a.revision) == revision.as_ref())
-                        .map_or(Role::Guest, |a| a.role);
-                    self.speech_role(&scope.client_id, role)
-                });
-            }
-            caps.prefer_voice = caps.voice && explicit;
-        }
+        };
+        caps.voice = caps.voice_block.is_none();
+        caps.prefer_voice = caps.voice && explicit;
         caps
     }
     pub(super) async fn prepare_media(&self, action: &mut Action) -> Option<Transfer> {

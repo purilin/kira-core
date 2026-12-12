@@ -86,6 +86,7 @@ impl ConversationGuidance {
 }
 
 pub(crate) struct Session {
+    pub(crate) actor_scope: chat_core::inbox::ActorScope,
     pub(crate) id: Uuid,
     pub(crate) replaced: oneshot::Sender<()>,
     pub(crate) actions: mpsc::Sender<Dispatch>,
@@ -201,6 +202,7 @@ impl PlatformSessions {
                     id,
                     serde_json::json!({
                         "id":id,"label":session.label,"account_count":session.accounts.len(),
+                        "actor_scope":session.actor_scope,"roles":session.authorization.is_some(),
                         "message_send":session.message_send,"media_fetch":session.media.fetch,
                         "attachment_fetch":session.media.attachments,
                         "file_upload":session.file_upload,"stickers":session.reply_media.stickers,"voice":session.reply_media.voice,"capabilities":tools,
@@ -558,6 +560,7 @@ mod guidance_tests {
             file_upload: false,
             message_send: false,
             reply_media: Default::default(),
+            actor_scope: Default::default(),
             turn_status: None,
             processing: None,
             label: label.into(),

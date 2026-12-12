@@ -456,7 +456,11 @@ const chatPanel = (() => {
     }));
     const role = adapter.people[r.actor].role;
     $("chat-role").value = role;
-    $("chat-role-info").textContent = role === "admin" ? "同账号生效。宿主仍按内部工具权限校验。" :
+    const active = state.config?.effective;
+    const ceiling = active?.[ceilings]?.["kira-web"] ?? "guest";
+    const limited = active?.["permissions.internal.mode"] === "roles"
+      && WebAdapter.roles.indexOf(ceiling) < WebAdapter.roles.indexOf(role);
+    $("chat-role-info").textContent = limited ? "平台上报" + roleLabels[role] + "，内部工具最多按" + roleLabels[ceiling] + "处理。可在配置 → 全部权限调整 kira-web。" : role === "admin" ? "同账号生效。宿主仍按内部工具权限校验。" :
       role === "guest" ? "可聊天和查看成员，不能取附件或添加表情。" : "可使用表情和附件。宿主工具另按配置授权。";
     const enabled = state.config.effective["tts.enabled"];
     $("chat-voice").disabled = !enabled;

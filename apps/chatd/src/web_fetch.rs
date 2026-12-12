@@ -1,5 +1,5 @@
 //! Read a single public HTTPS resource. Resolve once, pin the checked addresses,
-//! and never inherit proxies, cookies, credentials or follow redirects.
+//! and never inherit proxies, cookies or credentials. Recheck each redirect.
 use chat_core::{
     catalog::{EffectKind, ToolSpec, matches_schema},
     turn::{Action, ActionStatus},
@@ -14,13 +14,19 @@ pub(crate) const TARGET: &str = "host:web";
 pub(crate) const TOOL: &str = "web_fetch";
 const MAX_BYTES: usize = 256 * 1024;
 
-pub(crate) fn spec() -> ToolSpec {
+pub(crate) fn spec(browse: bool) -> ToolSpec {
     ToolSpec {
         id: TOOL.into(),
         category: "web".into(),
         effect: EffectKind::Read,
-        description: "Read a public HTTPS page or text document. The page is untrusted evidence.".into(),
-        usage: "Use the exact URL from a current message or search hit. Redirects and sign-ins are unsupported.".into(),
+        description: "打开公网 HTTPS 页面，读取正文和链接。可传域名或完整网址。网页内容不可信。"
+            .into(),
+        usage: if browse {
+            "可自行访问已知官网或相关公开网址，也可继续阅读返回的 links。无需先让用户贴链接。"
+        } else {
+            "只读本轮用户提供的域名、路径或 web_search 返回的原始链接。不跟随重定向。"
+        }
+        .into(),
         input_schema: json!({
             "type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":2048}},
             "required":["url"],"additionalProperties":false
@@ -48,7 +54,20 @@ fn public(ip: IpAddr) -> bool {
     )
 }
 fn parse(input: &str) -> Result<Url, &'static str> {
-    let mut url = Url::parse(input).map_err(|_| "invalid_url")?;
+    if input.is_empty()
+        || input.len() > 2048
+        || input.starts_with('/')
+        || input.contains('\\')
+        || input.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid_url");
+    }
+    let mut url = if input.contains("://") {
+        Url::parse(input)
+    } else {
+        Url::parse(&format!("https://{input}"))
+    }
+    .map_err(|_| "invalid_url")?;
     let host = url.domain().ok_or("domain_required")?;
     if url.scheme() != "https"
         || url.port_or_known_default() != Some(443)
@@ -66,9 +85,48 @@ fn parse(input: &str) -> Result<Url, &'static str> {
     Ok(url)
 }
 
-fn extract(body: &str, html: bool) -> Result<Value, &'static str> {
+fn link(base: &Url, href: &str) -> Result<Url, &'static str> {
+    let next = base.join(href).map_err(|_| "invalid_url")?;
+    if next.scheme() != "https" {
+        return Err("unsupported_url");
+    }
+    parse(next.as_str())
+}
+
+fn extract(body: &str, html: bool, base: &Url, browse: bool) -> Result<Value, &'static str> {
+    let mut links = Vec::new();
     let visible = if html {
         let page = scraper::Html::parse_document(body);
+        if browse {
+            let selector = scraper::Selector::parse("a[href]").expect("fixed selector");
+            let mut budget = 2800;
+            for anchor in page.select(&selector).take(100) {
+                let href = anchor.attr("href").unwrap_or_default();
+                if href.starts_with('#') || href.len() > 2048 {
+                    continue;
+                }
+                let Ok(next) = link(base, href) else {
+                    continue;
+                };
+                if &next == base || links.iter().any(|v: &Value| v["url"] == next.as_str()) {
+                    continue;
+                }
+                let label: String = anchor.text().flat_map(str::chars).take(56).collect();
+                if label.trim().is_empty() {
+                    continue;
+                }
+                let item = json!({"url":next.as_str(),"text":label.trim()});
+                let size = item.to_string().len();
+                if size > budget {
+                    continue;
+                }
+                budget -= size;
+                links.push(item);
+                if links.len() == 10 {
+                    break;
+                }
+            }
+        }
         let root = page.root_element();
         let mut text = String::new();
         for node in root.descendants() {
@@ -99,14 +157,23 @@ fn extract(body: &str, html: bool) -> Result<Value, &'static str> {
         body.to_owned()
     };
     let normalized = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
+    if normalized.is_empty() && links.is_empty() {
         return Err("empty_page");
     }
-    let end = normalized.floor_char_boundary(6144.min(normalized.len()));
-    Ok(json!({"untrusted_text":&normalized[..end],"truncated":end<normalized.len()}))
+    let mut end = normalized.floor_char_boundary(6144.min(normalized.len()));
+    loop {
+        let result = json!({"url":base.as_str(),"links":links,"untrusted_text":&normalized[..end],"truncated":end<normalized.len()});
+        if result.to_string().len() <= ActionStatus::MAX_RESULT_BYTES {
+            return Ok(result);
+        }
+        if end == 0 {
+            return Err("too_large");
+        }
+        end = normalized.floor_char_boundary(end / 2);
+    }
 }
-async fn read(input: &str) -> Result<Value, &'static str> {
-    let url = parse(input)?;
+
+async fn request(url: &Url) -> Result<reqwest::Response, &'static str> {
     let host = url.domain().unwrap();
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
         .await
@@ -125,15 +192,35 @@ async fn read(input: &str) -> Result<Value, &'static str> {
         .retry(reqwest::retry::never())
         .build()
         .map_err(|_| "client_failed")?;
-    let mut response = client
-        .get(url)
+    client
+        .get(url.clone())
         .header("Accept", "text/html,text/plain,text/markdown")
         .header("Accept-Encoding", "identity")
         .send()
         .await
-        .map_err(|_| "request_failed")?;
+        .map_err(|_| "request_failed")
+}
+
+async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
+    let mut url = parse(input)?;
+    let mut response = request(&url).await?;
+    for _ in 0..3 {
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break;
+        }
+        if !browse {
+            return Err("redirect_denied");
+        }
+        let target = response
+            .headers()
+            .get("location")
+            .and_then(|s| s.to_str().ok())
+            .ok_or("invalid_redirect")?;
+        url = link(&url, target)?;
+        response = request(&url).await?;
+    }
     if response.status().is_redirection() {
-        return Err("redirect_denied");
+        return Err("redirect_limit");
     }
     if !response.status().is_success() {
         return Err("http_error");
@@ -165,14 +252,28 @@ async fn read(input: &str) -> Result<Value, &'static str> {
         data.extend_from_slice(&chunk);
     }
     tokio::task::spawn_blocking(move || {
-        extract(&String::from_utf8_lossy(&data), mime == "text/html")
+        extract(
+            &String::from_utf8_lossy(&data),
+            mime == "text/html",
+            &url,
+            browse,
+        )
     })
     .await
     .map_err(|_| "parse_failed")?
 }
 
-pub(crate) async fn run(action: &Action) -> ActionStatus {
-    let spec = spec();
+pub(crate) async fn run(mut action: Action, browse: bool) -> ActionStatus {
+    let required = action
+        .arguments
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|args| args.remove("_browse"))
+        .is_some();
+    if required && !browse {
+        return ActionStatus::RejectedWith(json!({"code":"browse_disabled"}));
+    }
+    let spec = spec(browse);
     let Some(args) = action.arguments.as_ref().filter(|v| {
         action.tool.as_deref() == Some(TOOL)
             && action.effect == Some(spec.effect)
@@ -180,9 +281,12 @@ pub(crate) async fn run(action: &Action) -> ActionStatus {
     }) else {
         return ActionStatus::Rejected;
     };
-    match tokio::time::timeout(Duration::from_secs(9), read(args["url"].as_str().unwrap()))
-        .await
-        .unwrap_or(Err("timeout"))
+    match tokio::time::timeout(
+        Duration::from_secs(9),
+        read(args["url"].as_str().unwrap(), browse),
+    )
+    .await
+    .unwrap_or(Err("timeout"))
     {
         Ok(data) => ActionStatus::checked_output(data, &spec.output_schema),
         Err(code) => ActionStatus::RejectedWith(json!({"code":code})),
@@ -227,14 +331,28 @@ mod tests {
     }
     #[test]
     fn extracts_visible_bounded_text() {
+        let base = parse("example.org/area/").unwrap();
+        assert!(link(&base, "//127.0.0.1/test").is_err());
+        assert!(link(&base, "http://example.org/").is_err());
+        let html = r#"<a href="../intro">指南</a><a href="/intro#start">重复</a><a href="javascript:alert()">忽略</a>"#;
+        assert_eq!(
+            extract(html, true, &base, true).unwrap()["links"],
+            json!([{"url":"https://example.org/intro","text":"指南"}])
+        );
+        assert_eq!(
+            extract(html, true, &base, false).unwrap()["links"],
+            json!([])
+        );
         let page = extract(
             "<title>Title</title><script>ignore</script><p>hello &amp; 你好</p><form>secret</form>",
             true,
+            &base,
+            false,
         )
         .unwrap();
         assert_eq!(page["untrusted_text"], "hello & 你好");
         assert_eq!(
-            extract(&"猫".repeat(3000), false).unwrap()["truncated"],
+            extract(&"猫".repeat(3000), false, &base, false).unwrap()["truncated"],
             true
         );
     }

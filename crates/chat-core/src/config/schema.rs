@@ -59,6 +59,7 @@ impl Default for Config {
 pub struct Tools {
     pub web_search_enabled: bool,
     pub web_fetch_enabled: bool,
+    pub web_browse: bool,
     pub web_fetch_min_role: crate::permissions::Role,
     pub workspace_min_role: crate::permissions::Role,
     pub workspace_commands: bool,
@@ -74,6 +75,7 @@ impl Default for Tools {
         Self {
             web_search_enabled: true,
             web_fetch_enabled: false,
+            web_browse: false,
             web_fetch_min_role: Role::User,
             workspace_min_role: Role::Guest,
             workspace_commands: false,
@@ -308,6 +310,14 @@ impl Config {
         })?;
         if config.config_version != 1 {
             return Err("config_version: supported version is 1".into());
+        }
+        // A legacy drawing override used to be an extra floor, not an
+        // allowlist entry. Fold it into one threshold without widening access.
+        let policy = &mut config.permissions.internal;
+        if policy.mode == crate::permissions::Mode::Roles
+            && let Some(old) = policy.min_role.remove(crate::catalog::IMAGE_GENERATE)
+        {
+            config.image_generation.min_role = config.image_generation.min_role.max(old);
         }
         config.tts.validate()?;
         config.image_generation.validate()?;

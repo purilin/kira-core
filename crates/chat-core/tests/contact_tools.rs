@@ -208,7 +208,17 @@ impl ModelDriver for Discover {
         } else {
             let data = &request.exchanges[0].results[0]["data"];
             if id != "invite" {
-                assert_eq!(*data, json!([]));
+                if id == "denied" {
+                    assert_eq!(data["matches"], json!([]));
+                    assert_eq!(
+                        data["blocked"],
+                        json!([{
+                            "tool":"contact_relationship", "reason":"permission_denied"
+                        }])
+                    );
+                } else {
+                    assert_eq!(*data, json!([]));
+                }
                 assert!(!names.contains(&"contact_relationship"));
                 return Ok(ModelStep::default());
             }

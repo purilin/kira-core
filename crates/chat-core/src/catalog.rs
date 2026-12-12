@@ -87,6 +87,9 @@ pub struct Catalog {
     pub platforms: Vec<String>,
     pub activity: Vec<PlatformActivity>,
     pub tools: Vec<CatalogTool>,
+    /// Only public names of built-in features, never schemas, plugin or route details.
+    pub blocked: std::collections::BTreeMap<String, &'static str>,
+    pub web_browse: bool,
 }
 
 impl Catalog {
@@ -388,7 +391,7 @@ pub fn offer_tools(selection: &[CatalogTool], limit: usize, discover: bool) -> V
     if discover && limit.saturating_sub(1) > selection.len() {
         tools.push(OfferedTool {
             name: "tools_find".into(),
-            description: "Find authorized Core and plugin tools by category, tool name or search term. Use the returned input_schema and call the tool on the next step.".into(),
+            description: "按分类、名称或关键词查找本地工具。只可调用 matches 中的工具。blocked 说明已有功能为何不可用，不要重试或绕过。".into(),
             schema: json!({"type":"object","properties":{"platform":{"type":"string"},
                 "category":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}),
         });

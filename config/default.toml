@@ -128,6 +128,8 @@ semantic_calls_per_day = 0
 # 搜索需要设置 BRAVE_SEARCH_API_KEY。网页读取独立开关，仅访问公网 HTTPS 正文。
 web_search_enabled = true
 web_fetch_enabled = false
+# 关闭时只读用户给出的域名、链接或搜索结果。开启后可自主选择公网 HTTPS 网站并跟进链接。
+web_browse = false
 web_fetch_min_role = "user"
 # 所有会话共用工作区。旧适配器按 guest 处理。命令仅私聊可用，最低 user。
 workspace_min_role = "guest"
@@ -138,6 +140,20 @@ workspace_organize = false
 organize_min_role = "admin"
 # 普通文件写入默认只新建，允许管理员私聊显式请求替换文件。终端命令始终不能覆盖。
 workspace_overwrite = false
+
+# 配置 → 全部权限可以修改这些规则。默认 legacy 沿用各功能自身的门槛。
+# 启用 roles 后，平台上限默认 guest，未列入白名单的普通内部工具默认不可用。
+# 绘图与语音只在 image_generation.min_role 和 tts.min_role 设置门槛，仍受平台上限约束。
+# [permissions.internal]
+# mode = "roles"
+# [permissions.internal.trusted_role_ceiling]
+# "your-client-id" = "user"
+# [permissions.internal.min_role]
+# history_search = "guest"
+# web_search = "user"
+# web_fetch = "user"
+# "workspace.list" = "user"
+# "workspace.read" = "user"
 
 [workspace]
 # 各平台和会话共享。修改后重启生效。

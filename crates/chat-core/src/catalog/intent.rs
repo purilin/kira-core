@@ -24,7 +24,35 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
         "读", "打开", "看", "总结", "概括", "讲", "内容", "read", "open", "summar", "review",
     ]);
     let web = has(&["网页", "链接", "网址", "网站", "url", "link", "web page"]);
-    let url = text.contains("https://");
+    let url = text.contains("https://")
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'))
+            .any(|s| {
+                s.rsplit_once('.').is_some_and(|(host, tld)| {
+                    !host.is_empty()
+                        && matches!(
+                            tld,
+                            "com"
+                                | "org"
+                                | "net"
+                                | "cn"
+                                | "io"
+                                | "dev"
+                                | "ai"
+                                | "rs"
+                                | "me"
+                                | "edu"
+                                | "gov"
+                                | "app"
+                                | "co"
+                                | "info"
+                                | "xyz"
+                                | "gg"
+                                | "moe"
+                        )
+                })
+            });
+    let open = open || has(&["访问", "官网", "主页", "逛", "browse", "visit"]);
     let current = has(&["最新", "今天", "现在", "实时", "recent", "latest", "today"]);
     let info = has(&[
         "新闻", "天气", "价格", "版本", "发布", "news", "weather", "price", "release",
@@ -102,7 +130,16 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
         ),
         (
             "web_fetch",
-            if url && open {
+            if url && open
+                || has(&[
+                    "访问官网",
+                    "打开官网",
+                    "去官网",
+                    "打开网站",
+                    "访问网站",
+                    "浏览网页",
+                ])
+            {
                 10
             } else if url || web && open || text == "url" {
                 7
@@ -197,6 +234,7 @@ mod tests {
             ("看看 https://example.org 到底讲啥", "web_fetch"),
             ("这份日志一共有多少行", "workspace_exec"),
             ("今天杭州天气如何", "web_search"),
+            ("去 github.com 看看", "web_fetch"),
             ("你昨天吃完饭在忙什么", "memory_search"),
         ] {
             assert_eq!(rank(text).first(), Some(&first));

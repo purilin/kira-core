@@ -200,6 +200,17 @@ Core 把派生文字限制在每段至多 1400 UTF-8 字节，继续按段数、
 
 适配器可在 `hello` 声明 `authorization:{"version":1,"revision":"r1","standard":{"message.send":"guest"}}`，扩展能力各声明 `min_role`。角色由低到高为 `guest`、`user`、`admin`。平台为事件附加 `authz:{"role":"user","revision":"r1"}`。策略改变时发送 `{"type":"authz.changed","account":"bot","revision":"r2"}`，修订适用于当前连接的整个清单。
 
+平台用户 ID 在机器人账号范围稳定时，声明 `actor_scope:"account"`，并在私聊、群聊中使用同一 `actor`。使用认证的 `client_id` 隔离平台，再以 `(account, actor)` 查角色。不要使用群昵称、群号或另一平台的同名 ID。身份记忆绑定不授予权限。若用户 ID 只在会话内稳定，请保留默认会话范围和会话内授权。
+
+[Python 示例](../examples/adapter/kira_client.py) 对只需要同会话标准操作的适配器提供快捷配置。每个平台单独创建一份，示例只开放发送普通消息。平台扩展工具、跨会话操作或更细的群策略仍使用自定义授权回调。
+
+```python
+roles = AccountRoles({("bot", "42"): "admin"})
+client = KiraClient(base_url, token, ["bot"], send_message, account_roles=roles)
+```
+
+不同角色或授权修订的消息会分开合批。平台漏报或修订过期时，Core 尝试用当前连接的 `core.role` 复核工具可见性，无法确认时按访客处理。有效的访客声明不会被以往私聊的管理员角色覆盖。
+
 Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数组、目标、操作、参数和动作号。判断整组发言人，返回最低角色及交集许可。空发言人数组表示 Kira 主动执行。查询宿主工具角色使用操作 `core.role`。适配器回复 `{"type":"authz.result","request_id":"同一请求ID","role":"user","allowed":true,"revision":"r2"}`。角色模式的 `action.authorization` 带来源、主体和修订，适配器根据实际参数在执行前再次检查。宿主管理员可在 `[permissions.internal]` 启用 `mode="roles"`，通过 `min_role` 和 `trusted_role_ceiling` 两个子表管理本地工具。
 
 同一批消息的注意力、记忆和主动联系内置工具共用一次 `core.role` 查询。媒体、跨会话和出站操作各自复核。跨会话目录筛选最多并发四个操作，总等待上限三秒。适配器可按 `request_id` 乱序回复。超时或拒绝的操作不会进入本轮目录。

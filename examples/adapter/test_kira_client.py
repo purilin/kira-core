@@ -1,7 +1,7 @@
 import struct
 import unittest
 import uuid
-from kira_client import KiraClient, PlatformRejected, event_key, chat_message, interaction, immediate_interaction
+from kira_client import AccountRoles, KiraClient, PlatformRejected, event_key, chat_message, interaction, immediate_interaction
 
 
 class AdapterMapping(unittest.TestCase):
@@ -24,6 +24,20 @@ class AdapterMapping(unittest.TestCase):
 
 
 class AdapterCallbacks(unittest.IsolatedAsyncioTestCase):
+    async def test_roles_follow_only_the_same_adapter_account_and_actor(self):
+        roles = AccountRoles({("bot", "42"): "admin"})
+        for room in ("dm", "group"):
+            event = chat_message("bot", room, "1", "42", [], direct=room == "dm")
+            self.assertEqual(roles.stamp(event)["authz"]["role"], "admin")
+            self.assertEqual(roles.stamp(dict(event, account="other"))["authz"]["role"], "guest")
+            self.assertEqual(AccountRoles({}).stamp(event)["authz"]["role"], "guest")
+        check = dict(origin={"account":"bot","conversation":"dm"},target={"account":"bot","conversation":"group"},
+                     actors=["42"],operation="message.send")
+        self.assertFalse((await roles.check(check))["allowed"])
+        check["operation"] = "core.role"
+        self.assertEqual((await roles.check(check))["role"],"admin")
+        self.assertEqual((await roles.check(dict(check,actors=["42","99"])))["role"],"guest")
+
     async def test_media_response_uses_negotiated_binary_chunks(self):
         frames = []
 

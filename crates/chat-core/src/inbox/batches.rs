@@ -67,7 +67,9 @@ impl Inbox {
                     && old.event.conversation_options.conversation_kind == kind
                     && authority(&old.event) == authority(&entry.event)
             };
-            let fresh_group = !has_exchanges && kind == Some(crate::event::ConversationKind::Group);
+            let fresh_group = !has_exchanges
+                && kind == Some(crate::event::ConversationKind::Group)
+                && authority(&entry.event) == authority(&trigger.event);
             if kind != trigger.event.conversation_options.conversation_kind
                 || (!fresh_group && !batch.iter().any(same_authority))
             {
@@ -172,6 +174,13 @@ impl Inbox {
                 received_ms,
             )?]
         };
+        // An unrelated speaker must neither downgrade nor borrow the trigger's
+        // authority. Leave other role/revision cohorts pending for their own turn.
+        batch.retain(|entry| {
+            authority(&entry.event) == authority(&trigger.event)
+                && entry.event.conversation_options.conversation_kind
+                    == trigger.event.conversation_options.conversation_kind
+        });
         batch.sort_unstable_by_key(|entry| entry.seq);
         let snapshot_seq = sqlx::query_scalar("SELECT max(seq) FROM events")
             .fetch_one(&mut *txn)
@@ -218,6 +227,50 @@ fn authority(event: &crate::event::Event) -> Option<(crate::permissions::Role, &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn group_turn_and_refresh_keep_other_roles_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("role.db")).await.unwrap();
+        let post = |actor: &str, role: &str, hint: &str| {
+            serde_json::from_value(serde_json::json!({
+            "account":"bot","conversation":"group","actor":actor,"external_event_id":actor,
+            "kind":"message","conversation_kind":"group","delivery":"conversational","hint":hint,
+            "authz":{"role":role,"revision":"1"},"content":{"text":"hello"}
+        })).unwrap()
+        };
+        db.publish("app", &post("one", "guest", "background"))
+            .await
+            .unwrap();
+        db.publish("app", &post("two", "admin", "wake"))
+            .await
+            .unwrap();
+        let options = Attention {
+            group_quiet_ms: 0,
+            ..Attention::default()
+        };
+        let chosen = db.next_for_turn(false, &options).await.unwrap().unwrap();
+        assert_eq!(chosen.entries.len(), 1);
+        assert_eq!(chosen.entries[0].event.actor, "two");
+        db.publish("app", &post("three", "guest", "interactive"))
+            .await
+            .unwrap();
+        let mut conn = db.0.acquire().await.unwrap();
+        assert!(
+            Inbox::new_chat(
+                &mut conn,
+                &chosen.trigger,
+                &chosen.entries,
+                false,
+                chosen.snapshot_seq,
+                32
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(db.pending(10).await.unwrap().len(), 3);
+    }
 
     #[tokio::test]
     async fn immediate_interaction_cannot_absorb_later_chat_after_tools() {

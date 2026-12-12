@@ -44,13 +44,15 @@ const groups = [
     ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
   ] },
   { id: "tools", title: "工具与权限", icon: "key", sections: [
-    ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_fetch_min_role"]],
+    ["身份与授权", ["permissions.internal.mode", "permissions.internal.trusted_role_ceiling"]],
+    ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_browse", "tools.web_fetch_min_role"]],
     ["共享工作区", ["workspace.enabled", "tools.workspace_min_role", "tools.workspace_overwrite"]],
     ["虚拟终端", ["tools.workspace_commands", "tools.command_min_role", "tools.workspace_organize", "tools.organize_min_role"]],
+    ["工具白名单", ["permissions.internal.min_role"]],
   ] },
   { id: "expression", title: "语音与表情", icon: "sound", sections: [
-    ["语音回复", ["tts.enabled", "tts.provider", "tts.voice", "tts.automatic"]],
-    ["合成选项", ["tts.model", "tts.base_url", "tts.speed", "tts.daily_limit", "tts.min_role", "tts.timeout_secs"]],
+    ["语音回复", ["tts.enabled", "tts.provider", "tts.voice", "tts.automatic", "tts.min_role", "tts.daily_limit"]],
+    ["合成选项", ["tts.model", "tts.base_url", "tts.speed", "tts.timeout_secs"]],
   ]},
   { id: "drawing", title: "图像生成", icon: "spark", sections: [
     ["画图工具", ["image_generation.enabled", "image_generation.provider", "image_generation.daily_limit", "image_generation.min_role"]],
@@ -73,9 +75,13 @@ const groups = [
 
 const descriptions = {
   "turn.parallel_conversations": ["并行会话数", "同时等待模型回复的会话数。同一会话始终按顺序处理。", 1, 4],
+  "permissions.internal.mode": ["授权模式", "兼容模式只检查各功能自身的权限。逐项授权还会限制平台可上报的最高角色，未授权的内部工具默认关闭。"],
+  "permissions.internal.trusted_role_ceiling": ["平台信任上限", "限制每个适配器可授予的最高角色。实际身份由平台按机器人账号和用户 ID 核实。"],
+  "permissions.internal.min_role": ["内部工具白名单", "选择最低角色即授权，留空表示禁用。绘图和语音各有独立权限，无需在这里重复授权。"],
+  "tools.web_browse": ["自主浏览", "关闭时只读本轮提供的网址或搜索结果。开启后可自主选择公开网站和跟进链接，最多跟随 3 次安全跳转。请求会向所选网站暴露访问 IP 和网址参数。"],
   "tools.web_search_enabled": ["搜索公开网页", "使用 Brave Search 查找资料。启动前需设置 BRAVE_SEARCH_API_KEY。"],
-  "tools.web_fetch_enabled": ["阅读链接", "直接提取公网 HTTPS 网页正文，无需搜索密钥。不会跟随跳转或登录。"],
-  "tools.web_fetch_min_role": ["阅读链接的最低角色", "未声明角色的适配器按访客处理。"],
+  "tools.web_fetch_enabled": ["阅读链接", "直接提取公网 HTTPS 网页正文，无需搜索密钥。支持省略 https://，不携带登录凭据。"],
+  "tools.web_fetch_min_role": ["网页阅读权限", "未声明角色的适配器按访客处理。"],
   "workspace.enabled": ["启用工作区", "对所有会话共用。关闭后也无法保存附件、上传文件或生成图片。修改后需重启。"],
   "tools.workspace_min_role": ["文件操作的最低角色", "影响列目录、搜索、读写、保存附件、上传和文件命令。工作区中的文件可被其他获准会话读取。"],
   "tools.workspace_overwrite": ["允许覆盖文件", "仅限已验证的管理员私聊，且必须在写文件时明确请求。关闭后只可新建。虚拟终端始终禁止覆盖。"],
@@ -91,12 +97,12 @@ const descriptions = {
   "tts.base_url": ["兼容 API 地址", "留空使用 OpenAI，或填写含 /v1 的 HTTPS 地址。本机可用 HTTP。"],
   "tts.speed": ["朗读速度", "1 为原速，支持 0.5 到 2 倍速。ElevenLabs 会限制在 0.7 到 1.2。",0.5,2],
   "tts.daily_limit": ["每日合成次数", "试听与聊天共用，按 UTC 日重置。请求发出即计数，0 暂停。",0,10000],
-  "tts.min_role": ["最低角色", "只对该角色及以上开放，未声明角色视作访客。"],
+  "tts.min_role": ["语音回复权限", "只对该角色及以上开放，未声明角色视作访客。"],
   "tts.timeout_secs": ["合成超时", "等待合成服务的秒数。",3,60],
   "image_generation.enabled": ["启用画图", "让符合权限的会话调用画图工具。生成的图片保存到工作区 generated/。"],
   "image_generation.provider": ["画图供应商", "独立于聊天模型，可在保存后切换。"],
   "image_generation.daily_limit": ["每日上限", "全局共享，按 UTC 日重置。供应商请求发出后计入额度。设为 0 暂停画图。", 0, 10000],
-  "image_generation.min_role": ["最低角色", "适配器提供用户角色；未提供角色的会话按访客处理。"],
+  "image_generation.min_role": ["绘图权限", "未上报角色时按访客处理。发送生成的图片还需要工作区上传权限。"],
   "image_generation.model": ["绘图模型", "OpenAI 兼容接口的图像模型 ID，留空使用 gpt-image-1。"],
   "image_generation.agy_model": ["AGY 会话模型", "留空由 AGY 自动选择。实际绘图由 AGY 内置图像模型完成。"],
   "image_generation.base_url": ["API 地址", "填写 API 根地址，如 https://api.openai.com/v1。留空使用 OpenAI。"],
@@ -141,6 +147,7 @@ const descriptions = {
 
 const roles = [["guest", "访客及以上"], ["user", "用户及以上"], ["admin", "仅管理员"]];
 const options = {
+  "permissions.internal.mode": [["legacy","兼容模式"],["roles","逐项授权"]],
   "attention.legacy_message_delivery": [["as_hint","按唤醒提示兼容旧行为"],["conversational","统一按自然对话合批"]],
   "tools.web_fetch_min_role": roles,
   "tools.workspace_min_role": roles,
@@ -445,6 +452,10 @@ function valuesEqual(left, right) {
   if (Array.isArray(left) && Array.isArray(right)) {
     return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
   }
+  if (left && right && typeof left === "object" && typeof right === "object") {
+    return Object.keys(left).length === Object.keys(right).length
+      && Object.keys(left).every(key => Object.hasOwn(right,key) && left[key] === right[key]);
+  }
   return left === right;
 }
 
@@ -530,6 +541,7 @@ function renderField(path) {
   const choices = thinkingLevel ? [[null, "沿用模型默认值"]] : options[path];
   const keywords = path === "attention.wake_keywords";
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
+  if (schema.type === "object") return permissionMap(path, title, detail, readOnly);
   const field = el("div", "field" + (schema.multiline || keywords ? " wide" : ""));
   field.dataset.path = path;
   const info = el("div");
@@ -538,6 +550,7 @@ function renderField(path) {
   const note = el("p", "", detail);
   note.id = path + "-hint";
   info.append(label, note);
+  permissionHints(info, path, readOnly);
   if (schema.redacted) {
     info.append(el("p", "", "使用写令牌连接后可查看和编辑此项。"));
     field.append(info);
@@ -658,6 +671,11 @@ function renderField(path) {
       return;
     }
     updateDraft(path, value, invalid);
+    if (path === "permissions.internal.mode") {
+      renderSettings();
+      $(path)?.focus();
+      return;
+    }
     if (path.startsWith("tts.")) document.querySelector(".speech-controls.expression-body")?.dispatchEvent(new Event("draftchange"));
     if (path === "tts.provider") {
       for (const key of ["tts.model","tts.voice","tts.speed"]) updateDraft(key,null);
@@ -919,9 +937,10 @@ function renderToolStatus() {
   const grid = el("div", "tool-grid");
   const commands = status.commands || [];
   const files = status.workspace_enabled;
+  const unlisted = key => status.permissions === "roles" && !active[toolRoles]?.[key] && "未授权";
   for (const [symbol, title, enabled, missing] of [
-    ["search", "网页搜索", active["tools.web_search_enabled"], !status.search_key_configured && "缺少密钥"],
-    ["network", "阅读链接", active["tools.web_fetch_enabled"]],
+    ["search", "网页搜索", active["tools.web_search_enabled"], unlisted("web_search") || (!status.search_key_configured && "缺少密钥")],
+    ["network", "阅读链接", active["tools.web_fetch_enabled"], unlisted("web_fetch")],
     ["stack", "共享工作区", files],
     ["terminal", "虚拟终端", active["tools.workspace_commands"], !files ? "需工作区" : !commands.length && "命令不可用"],
   ]) {
@@ -967,9 +986,11 @@ function renderSettings() {
   });
   $("groups").replaceChildren(...nav);
   const search = $("settings-search").value.trim().toLowerCase();
+  $("permission-view").setAttribute("aria-pressed", String(search === "权限"));
   const modifiedOnly = $("modified-only").checked;
   const configured = state.config.configured_paths || [];
   const contents = [];
+  let accessList;
   for (const group of groups) {
     if (group.id !== state.group && !search && !modifiedOnly) continue;
     if (group.id === "attention" && !search && !modifiedOnly) contents.push(readingGuide());
@@ -979,13 +1000,15 @@ function renderSettings() {
     for (const [title, paths] of group.sections) {
       const matches = paths.filter((path) => state.schema.has(path) && settingApplies(path)
         && (!modifiedOnly || configured.includes(path) || state.draft.has(path))
-        && (!search || [path, group.title, title, ...getDescription(path)].join(" ").toLowerCase().includes(search)));
+        && (!search || (search === "权限" ? path.includes("min_role") || path.startsWith("permissions.")
+          : [path, group.title, title, ...getDescription(path), ...permissionKeywords(path)].join(" ").toLowerCase().includes(search))));
       if (!matches.length) continue;
       const section = el("section", "card");
       const heading = el("div", "panel-heading");
       heading.append(el("h2", "", title));
       section.append(heading, ...matches.map(renderField));
-      contents.push(section);
+      if (search === "权限" && matches.includes(toolRoles)) accessList = section;
+      else contents.push(section);
       if (matches.includes("persona.system_prompt") && state.config.prompt_layers && !modifiedOnly) {
         contents.push(renderPromptLayers());
       }
@@ -1009,6 +1032,7 @@ function renderSettings() {
       contents.push(renderPromptLayers());
     }
   }
+  if (accessList) contents.push(accessList);
   if (!contents.length) contents.push(el("div", "card timeline-empty", "没有符合条件的设置。"));
   $("settings-content").replaceChildren(...contents);
   renderSettingsStatus();
@@ -1193,6 +1217,10 @@ async function inspectTurn(id) {
       el("small", "", "输入 " + (data.input_tokens ?? "—") + " / 输出 " + (data.output_tokens ?? "—") + " tokens"));
     const scope = el("div", "timeline-row");
     scope.append(el("strong", "", "会话"), el("small", "", [data.platform, data.account, data.conversation].filter(Boolean).join(" / ") || "—"));
+    if (data.reported_roles?.length) {
+      const claims = [...new Set(data.reported_roles.map(role => roleLabels[role] || "未声明"))];
+      scope.append(el("small", "", (data.client_id || "平台") + " 上报 · " + claims.join("、") + "（执行时再次核验）"));
+    }
     const sends = actions.filter(action => action.tool === "message.send");
     const sent = sends.filter(action => action.status === "succeeded").length;
     const first = data.model_attempts?.[0];

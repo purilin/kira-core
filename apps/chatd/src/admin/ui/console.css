@@ -432,3 +432,21 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
   #settings-content > .card { animation: panel-enter .18s ease-out; }
   @keyframes panel-enter { from { opacity: .55; transform: translateY(4px); } }
 }
+
+#permission-view[aria-pressed=true] { background:var(--primary); color:var(--on-primary) }
+.permission-panel { padding:17px 20px; border-top:1px solid var(--border); font-size:13px }
+.permission-heading,.permission-add,.permission-item,.permission-grant { display:flex; gap:9px; align-items:center; justify-content:space-between }
+.permission-grant { justify-content:flex-start; margin-top:9px }
+.permission-panel p { margin:6px 0; color:var(--muted); line-height:1.65 }
+.permission-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); column-gap:24px; margin-top:14px }
+.permission-item { padding:10px 0; border-top:1px solid var(--border); overflow-wrap:anywhere }
+.permission-item small { display:block; font-size:11px; color:var(--muted); margin-top:4px }
+.permission-panel select { width:118px; flex-shrink:0; font-size:13px }
+.permission-add { margin-top:12px }
+.permission-add input { flex:1; min-width:0 }
+.field p.permission-warn { color:var(--warn); background:var(--warn-bg); padding:7px 10px; border-radius:7px; margin-top:9px }
+@media(max-width:600px) {
+  .settings-header,.permission-add { flex-wrap:wrap }
+  .settings-header .search-wrap,.permission-add input { flex:1 0 100% }
+  .permission-panel { padding:14px }
+}

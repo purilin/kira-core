@@ -102,6 +102,62 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
     }
 }
 
+// Keep denied capabilities separate from the executable selection, including
+// on a resumed turn. Only report relevant local names and coarse reasons.
+fn relevant(name: &str, query: &str) -> bool {
+    let aliases: &[&str] = match name {
+        "image_generate" => &[
+            "画",
+            "绘",
+            "生图",
+            "生成图",
+            "图片生成",
+            "draw",
+            "image",
+            "illustrat",
+        ],
+        "voice" => &["语音", "朗读", "念给", "tts", "voice", "speech"],
+        "web_fetch" => &[
+            "网页", "网址", "链接", "网站", "打开", "访问", "url", "https://", "browse",
+        ],
+        "web_search" => &["搜索", "联网", "上网", "搜一下", "网上", "search"],
+        "history_search" => &["聊天记录", "历史"],
+        "attachment_save" => &["附件", "保存图片"],
+        "workspace_upload" => &["上传", "发送文件", "发文件", "upload"],
+        "workspace_exec" => &["终端", "命令", "terminal"],
+        "image_open" => &["看图", "识图"],
+        "runtime_status" => &["预算", "运行状态", "额度"],
+        _ => &[],
+    };
+    query.contains(name) || aliases.iter().any(|term| query.contains(term))
+}
+
+pub(super) fn access_hints(catalog: &Catalog, unread: &[Event], offered: &mut [OfferedTool]) {
+    if catalog.blocked.is_empty() {
+        return;
+    }
+    let text = reply_topic(unread).to_lowercase();
+    let mut hints = Vec::new();
+    for (name, reason) in &catalog.blocked {
+        if relevant(name, &text)
+            || (name == "voice"
+                && unread
+                    .last()
+                    .is_some_and(|e| e.conversation_options.prefer_voice))
+        {
+            hints.push(format!("{name}={reason}"));
+        }
+    }
+    if !hints.is_empty()
+        && let Some(tool) = offered.iter_mut().find(|t| t.name == "message_send")
+    {
+        tool.description.push_str(&format!(
+            " 本轮不可用：{}。若对方明确请求，简短说明受限原因，勿误称没有这个功能。",
+            hints.join(", ")
+        ));
+    }
+}
+
 fn message_text(event: &Event) -> impl Iterator<Item = &str> {
     event.content["text"].as_str().into_iter().chain(
         event.content["parts"]
@@ -114,22 +170,45 @@ fn message_text(event: &Event) -> impl Iterator<Item = &str> {
     )
 }
 
-/// Do not let untrusted content construct a destination or add query parameters.
-/// A fetched page, a file, another conversation or the model itself cannot supply a link.
+/// Restricted mode allows a literal link or bare domain/path, never parameters
+/// invented by the model. An optional scheme and trailing root slash are benign.
 pub(super) fn supplied_url(url: &str, unread: &[Event], exchanges: &[ToolExchange]) -> bool {
-    if !url.starts_with("https://") || url.len() > 2048 || url.chars().any(char::is_whitespace) {
+    let bare = url.strip_prefix("https://").unwrap_or(url);
+    if bare.is_empty()
+        || bare.contains("://")
+        || bare.starts_with('/')
+        || url.len() > 2048
+        || url.chars().any(char::is_whitespace)
+    {
         return false;
     }
+    let bare = if bare.trim_end_matches('/').contains('/') || bare.contains(['?', '#']) {
+        bare
+    } else {
+        bare.strip_suffix('/').unwrap_or(bare)
+    };
     unread
         .iter()
-        .filter(|e| matches!(e.kind.as_str(), "message" | "message.edit"))
+        .filter(|e| matches!(e.kind.as_str(), "message" | "message.edit" | "interaction"))
         .flat_map(message_text)
         .any(|text| {
-            text.match_indices(url).any(|(start, _)| {
-                text[start + url.len()..]
+            text.match_indices(bare).any(|(start, _)| {
+                let prefix = text[..start]
+                    .strip_suffix("https://")
+                    .unwrap_or(&text[..start]);
+                let suffix = &text[start + bare.len()..];
+                let suffix = if bare.contains('/') {
+                    suffix
+                } else {
+                    suffix.strip_prefix('/').unwrap_or(suffix)
+                };
+                prefix
                     .chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace() || "。，！；、）】》？’”]>)`\"".contains(c))
+                    .next_back()
+                    .is_none_or(|c| c.is_whitespace() || !c.is_ascii() || "([<`\"'".contains(c))
+                    && suffix.chars().next().is_none_or(|c| {
+                        c.is_whitespace() || "。，！；、）】》？’”]>)`\"'".contains(c)
+                    })
             })
         })
         || exchanges.iter().any(|step| {
@@ -498,6 +577,49 @@ pub(super) fn find_tools(
         matches.push(json!({"tool":tool.model_name,"platform":tool.platform,"capability":tool.spec.id,
             "target":{"account":tool.target.account,"conversation":tool.target.conversation},"category":tool.spec.category,"description":tool.spec.description,"usage":tool.spec.usage,"input_schema":tool.spec.input_schema}));
     }
+    let lower = query.to_lowercase();
+    let ranked = crate::catalog::intent::rank(&lower);
+    let mut blocked = Vec::new();
+    for (name, reason) in &catalog.blocked {
+        let category = match name.as_str() {
+            "image_generate" | "image_open" => "images",
+            "voice" => "voice",
+            "web_search" | "web_fetch" => "web",
+            "history_search" => "history",
+            "runtime_status" => "status",
+            "memory_manage" => "memory",
+            name if name.starts_with("attention_") => "attention",
+            name if name.starts_with("contact_") => "contact",
+            _ => "files",
+        };
+        let filter = search
+            .category
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let fits = filter.is_empty()
+            || filter == category
+            || relevant(name, &filter)
+            || matches!(
+                (category, filter.as_str()),
+                ("files", "workspace" | "工作区" | "文件") | ("web", "联网" | "网页")
+            );
+        if fits
+            && (lower.is_empty()
+                || relevant(name, &lower)
+                || ranked.contains(&name.as_str())
+                || name.contains(&lower)
+                || lower == category)
+        {
+            blocked.push(json!({"tool":name,"reason":reason}));
+        }
+    }
+    if !blocked.is_empty() {
+        return Effect::Found(json!({"matches":matches,"total_matches":total_matches,
+            "truncated":matches.len()<total_matches,"categories":categories,"blocked":blocked,
+            "hint":"blocked 是当前受限的功能。权限不足、服务未配置、平台不支持与没有此工具不同。不要尝试绕过。"}));
+    }
     if matches.len() == total_matches {
         return Effect::Found(json!(matches));
     }
@@ -526,6 +648,12 @@ mod discovery_tests {
         assert!(supplied_url("https://example.org/a", &events, &[]));
         assert!(!supplied_url("https://example.org/a?extra=1", &events, &[]));
         assert!(!supplied_url("https://example.org", &events, &[]));
+        assert!(!supplied_url("https://ample.org/a", &events, &[]));
+        let bare: Event =
+            serde_json::from_value(json!({"account":"bot","actor":"a","kind":"message",
+            "external_event_id":"e","conversation":"room","content":{"text":"看看example.org。"}}))
+            .unwrap();
+        assert!(supplied_url("https://example.org/", &[bare], &[]));
         let mut exchange = ToolExchange {
             calls: vec![RequestedCall {
                 id: Some("1".into()),
@@ -543,6 +671,34 @@ mod discovery_tests {
         ));
         exchange.calls[0].name = "web_fetch".into();
         assert!(!supplied_url("https://example.org/b", &events, &[exchange]));
+    }
+
+    #[test]
+    fn blocked_discovery_explains_denial_without_granting_or_disclosing_schema() {
+        let mut catalog = Catalog::default();
+        catalog
+            .blocked
+            .insert("image_generate".into(), "permission_denied");
+        let mut selection = Vec::new();
+        let call = RequestedCall {
+            id: Some("1".into()),
+            name: "tools_find".into(),
+            arguments: Some(json!({"query":"画图"})),
+        };
+        let Effect::Found(data) = find_tools(&call, &catalog, 5, &mut selection) else {
+            panic!()
+        };
+        assert_eq!(data["blocked"][0]["reason"], "permission_denied");
+        assert!(selection.is_empty());
+        assert!(!data.to_string().contains("input_schema"));
+        let resumed = selection_from_exchange(
+            &catalog,
+            &ToolExchange {
+                calls: vec![call],
+                results: vec![json!({"status":"succeeded","data":data})],
+            },
+        );
+        assert!(resumed.is_empty());
     }
 
     #[test]

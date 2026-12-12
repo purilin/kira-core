@@ -12,6 +12,7 @@ pub struct ReplyCapabilities {
     pub stickers: bool,
     pub voice: bool,
     pub prefer_voice: bool,
+    pub voice_block: Option<&'static str>,
 }
 #[derive(Default)]
 pub struct ReplyOptions {

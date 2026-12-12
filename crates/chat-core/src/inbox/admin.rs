@@ -18,6 +18,7 @@ type TurnSummaryRow = (
 );
 type TurnDetailRow = (
     String,
+    String,
     Option<i64>,
     Option<i64>,
     i64,
@@ -183,7 +184,7 @@ impl Inbox {
 
     pub async fn admin_turn(&self, event_seq: i64) -> Result<Option<Value>, sqlx::Error> {
         let row: Option<TurnDetailRow> = sqlx::query_as(
-            "SELECT t.outcome,t.input_tokens,t.output_tokens,e.received_ms,
+            "SELECT e.client_id,t.outcome,t.input_tokens,t.output_tokens,e.received_ms,
                     coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),''), e.payload ->> '$.conversation_title',
                     EXISTS(SELECT 1 FROM turn_continuations WHERE turn_id=t.event_seq)
              FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
@@ -193,6 +194,7 @@ impl Inbox {
         .fetch_optional(&self.0)
         .await?;
         let Some((
+            client_id,
             outcome,
             input,
             output,
@@ -206,12 +208,14 @@ impl Inbox {
         else {
             return Ok(None);
         };
-        let events: Vec<i64> = sqlx::query_scalar(
-            "SELECT event_seq FROM turn_events WHERE turn_id=? ORDER BY event_seq",
+        let members: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT t.event_seq,e.payload ->> '$.authz.role' FROM turn_events t
+             JOIN events e ON e.seq=t.event_seq WHERE t.turn_id=? ORDER BY t.event_seq",
         )
         .bind(event_seq)
         .fetch_all(&self.0)
         .await?;
+        let (events, reported_roles): (Vec<_>, Vec<_>) = members.into_iter().unzip();
         let rows: Vec<ActionRow> = sqlx::query_as(
             "SELECT action_id, event_seq, step_no, ordinal, status, completed_ms, payload ->> '$.tool'
              FROM actions WHERE event_seq=? ORDER BY step_no,ordinal",
@@ -240,6 +244,7 @@ impl Inbox {
         }).collect();
         Ok(Some(json!({
             "id": event_seq, "trigger_received_ms": received_ms, "outcome": outcome,
+            "client_id":client_id, "reported_roles":reported_roles,
             "input_tokens": input, "output_tokens": output, "event_seqs": events,
             "platform":platform,"account":account,"conversation":conversation,"title":title,
             "action_ids": action_ids, "actions": actions, "tools": tools, "model_attempts": attempts,

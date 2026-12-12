@@ -831,6 +831,9 @@ where
     let mut replies = ReplyOptions::default();
     if allow_send {
         let caps = catalog_for.reply_capabilities(&origin, &unread).await;
+        if let Some(reason) = caps.voice_block {
+            catalog.blocked.insert("voice".into(), reason);
+        }
         let text = if caps.stickers {
             tools::reply_topic(&unread)
         } else {
@@ -861,7 +864,13 @@ where
         .await;
     let allow_wait = allowed.iter().any(|name| name == "attention_watch");
     let allow_focus = allowed.iter().any(|name| name == "attention_focus");
-    let has_local = catalog.tools.iter().any(|tool| !tool.is_adapter());
+    for &name in &internal {
+        if !allowed.iter().any(|id| id == name) {
+            catalog.blocked.insert(name.into(), "permission_denied");
+        }
+    }
+    let has_local =
+        !catalog.blocked.is_empty() || catalog.tools.iter().any(|tool| !tool.is_adapter());
     let private = tools::register_private(&mut catalog, &origin, &allowed);
     let mut selection = tools::select(&catalog, &unread, &exchanges, config.turn.max_visible_tools);
     let has_adapter = catalog.tools.iter().any(CatalogTool::is_adapter)
@@ -879,6 +888,11 @@ where
         && catalog_for
             .permits_builtin(&origin, &unread, "image_open")
             .await;
+    if !allow_images && (driver.supports_images() || driver.opens_images_on_demand()) {
+        catalog
+            .blocked
+            .insert("image_open".into(), "permission_denied");
+    }
     let on_demand = allow_images && driver.opens_images_on_demand();
     let allow_disengage = proactive
         && config.attention.group_sleep_minutes > 0
@@ -1024,6 +1038,7 @@ where
         let mut offered = offer_tools(candidates, local_slots, discover);
         replies.decorate(&mut offered);
         tools::discovery_hints(&catalog, &mut offered);
+        tools::access_hints(&catalog, &unread, &mut offered);
         if offer_platform {
             offered.extend(platform_api::offered_tools());
         }
@@ -1158,7 +1173,11 @@ where
             } else if index >= remaining {
                 Effect::Skip("tool_limit")
             } else if !offered.iter().any(|tool| tool.name == call.name) {
-                Effect::Skip("tool_not_offered")
+                if let Some(reason) = catalog.blocked.get(&call.name) {
+                    Effect::Failed(reason)
+                } else {
+                    Effect::Skip("tool_not_offered")
+                }
             } else if matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL) {
                 match call.arguments.as_ref() {
                     Some(args) if call.name == platform_api::DOCS => {
@@ -1168,13 +1187,14 @@ where
                     None => Effect::Failed("invalid_arguments"),
                 }
             } else if call.name == "web_fetch"
+                && !catalog.web_browse
                 && !call
                     .arguments
                     .as_ref()
                     .and_then(|args| args["url"].as_str())
                     .is_some_and(|url| tools::supplied_url(url, &unread, &exchanges))
             {
-                Effect::Failed("use_exact_url_from_current_message_or_web_search")
+                Effect::Failed("自主浏览未开启，请用本轮给出的域名、链接或 web_search 返回的网址")
             } else if call.name == "tools_find" {
                 tools::find_tools(call, &catalog, local_slots, &mut next_selection)
             } else if call.name == "attention_focus" {
@@ -1190,7 +1210,16 @@ where
                             && matches_schema(args, &tool.spec.input_schema)
                     })
                     .map_or(Effect::Skip("invalid_arguments"), |args| {
-                        Effect::External(Box::new((tool.clone(), args.clone())))
+                        let mut args = args.clone();
+                        // Host-only provenance marker. Never accept this from a model.
+                        if tool.target.client_id == "host:web"
+                            && !args["url"]
+                                .as_str()
+                                .is_some_and(|url| tools::supplied_url(url, &unread, &exchanges))
+                        {
+                            args["_browse"] = json!(true);
+                        }
+                        Effect::External(Box::new((tool.clone(), args)))
                     })
             } else {
                 builtin_effect(call)

@@ -20,6 +20,7 @@ enum ValueType {
     Integer,
     Number,
     StringList,
+    RoleMap,
     Text,
 }
 
@@ -29,7 +30,29 @@ struct Field {
     get: fn(&Config) -> Value,
 }
 
+const ROLE_MAP: &str = "permissions.internal.min_role";
+const CEILINGS: &str = "permissions.internal.trusted_role_ceiling";
 const FIELDS: &[Field] = &[
+    Field {
+        path: "permissions.internal.mode",
+        kind: ValueType::Text,
+        get: |c| json!(c.permissions.internal.mode),
+    },
+    Field {
+        path: ROLE_MAP,
+        kind: ValueType::RoleMap,
+        get: |c| json!(c.permissions.internal.min_role),
+    },
+    Field {
+        path: CEILINGS,
+        kind: ValueType::RoleMap,
+        get: |c| json!(c.permissions.internal.trusted_role_ceiling),
+    },
+    Field {
+        path: "tools.web_browse",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.web_browse),
+    },
     Field {
         path: "tts.enabled",
         kind: ValueType::Bool,
@@ -98,7 +121,22 @@ const FIELDS: &[Field] = &[
     Field {
         path: "tools.web_fetch_min_role",
         kind: ValueType::Text,
-        get: |c| json!(c.tools.web_fetch_min_role),
+        get: |c| {
+            json!(
+                if c.permissions.internal.mode == chat_core::permissions::Mode::Roles {
+                    c.tools.web_fetch_min_role.max(
+                        c.permissions
+                            .internal
+                            .min_role
+                            .get("web_fetch")
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    c.tools.web_fetch_min_role
+                }
+            )
+        },
     },
     Field {
         path: "tools.workspace_min_role",
@@ -387,12 +425,12 @@ fn configured_paths(source: &str) -> Vec<&'static str> {
     };
     FIELDS
         .iter()
-        .filter(|field| match field.path.split_once('.') {
-            Some((section, name)) => document
-                .get(section)
-                .and_then(|value| value.get(name))
-                .is_some(),
-            None => document.get(field.path).is_some(),
+        .filter(|field| {
+            field
+                .path
+                .split('.')
+                .try_fold(document.as_item(), |v, k| v.get(k))
+                .is_some()
         })
         .map(|field| field.path)
         .collect()
@@ -416,6 +454,7 @@ pub(super) async fn view(
         .image_generation_used(&day)
         .await
         .map_err(ApiError::internal)?;
+    let adapters = state.platforms.admin_adapters().await;
     let (active, active_revision) = &*state.active.borrow();
     let mut redacted = vec!["model.base_url", "environment_credentials"];
     if !access.can_write {
@@ -426,7 +465,9 @@ pub(super) async fn view(
             "revision":revision, "active_revision":active_revision,
             "configured":parsed.as_ref().map(|config| values(config, access.can_write)),
             "effective":values(active, access.can_write),
-            "tool_status":{"workspace_enabled":active.workspace.enabled,
+            "tool_status":{"workspace_enabled":active.workspace.enabled,"adapters":adapters,
+                "legacy_drawing_rule":source.parse::<DocumentMut>().ok().and_then(|d|
+                    d.get("permissions")?.get("internal")?.get("min_role")?.get("image_generate")?.as_str().map(str::to_owned)),
                 "search_key_configured":crate::web_search::WebSearch::key().is_some(),
                 "commands":crate::workspace::Workspace::READ_COMMANDS,
                 "organize_commands":crate::workspace::Workspace::WRITE_COMMANDS,
@@ -456,7 +497,7 @@ pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResp
         let secret = matches!(field.path, PERSONA | IMAGE_ENDPOINT | TTS_ENDPOINT) && !access.can_write;
         json!({
             "path":field.path,
-            "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array",ValueType::Text=>"string" },
+            "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array", ValueType::RoleMap=>"object",ValueType::Text=>"string" },
             "default":if secret { Value::Null } else {(field.get)(&defaults)},
             "redacted":secret,"multiline":field.path == PERSONA,"reload":if field.path=="workspace.enabled" {"restart"} else {"hot"}
         })
@@ -467,6 +508,12 @@ pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResp
 type ApiResponseWithEtag = Result<Response, ApiError>;
 
 fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(), ApiError> {
+    let old_drawing = document
+        .get("permissions")
+        .and_then(|v| v.get("internal"))
+        .and_then(|v| v.get("min_role"))
+        .and_then(|v| v.get("image_generate"))
+        .cloned();
     for (key, value) in changes {
         let field = FIELDS
             .iter()
@@ -475,21 +522,59 @@ fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(),
         let invalid_field = || {
             ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field").with_field(field.path)
         };
-        let (table, name) = match key.split_once('.') {
-            Some((section, name)) => {
-                let entry = document.entry(section).or_insert(Item::Table(Table::new()));
-                (entry.as_table_like_mut().ok_or_else(invalid_field)?, name)
+        let mut path = key.split('.').peekable();
+        let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+        let name = loop {
+            let segment = path.next().ok_or_else(invalid_field)?;
+            if path.peek().is_none() {
+                break segment;
             }
-            None => (
-                document.as_table_mut() as &mut dyn toml_edit::TableLike,
-                key.as_str(),
-            ),
+            if !table.contains_key(segment) {
+                table.insert(segment, Item::Table(Table::new()));
+            }
+            table = table
+                .get_mut(segment)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(invalid_field)?;
         };
         if value.is_null() {
+            if key == ROLE_MAP
+                && let Some(old) = old_drawing.clone()
+            {
+                let mut roles = Table::new();
+                roles.insert("image_generate", old);
+                table.insert(name, Item::Table(roles));
+                continue;
+            }
             table.remove(name);
             continue;
         }
         let data = match field.kind {
+            ValueType::RoleMap => {
+                let entries = value.as_object().ok_or_else(invalid_field)?;
+                if entries.len() > 512 {
+                    return Err(invalid_field());
+                }
+                let mut roles = Table::new();
+                for (id, role) in entries {
+                    if id.is_empty()
+                        || id.len() > 256
+                        || id.chars().any(char::is_control)
+                        || !matches!(role.as_str(), Some("guest" | "user" | "admin"))
+                    {
+                        return Err(invalid_field());
+                    }
+                    roles.insert(id, toml_edit::value(role.as_str().unwrap()));
+                }
+                if key == ROLE_MAP {
+                    if let Some(old) = old_drawing.clone() {
+                        roles.insert("image_generate", old);
+                    } else if roles.contains_key("image_generate") {
+                        return Err(invalid_field());
+                    }
+                }
+                Some(Item::Table(roles))
+            }
             ValueType::Bool => value.as_bool().map(toml_edit::value),
             ValueType::Integer => value.as_i64().map(toml_edit::value),
             ValueType::Number => value.as_f64().map(toml_edit::value),
@@ -512,6 +597,30 @@ fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(),
         } else {
             table.insert(name, data);
         }
+    }
+    // A single web-reading selector controls both pre-existing floors.
+    // Never grant a missing strict allowlist entry implicitly.
+    if let Some(role) = changes.get("tools.web_fetch_min_role")
+        && let Some(internal) = document
+            .get_mut("permissions")
+            .and_then(|v| v.get_mut("internal"))
+        && internal.get("mode").and_then(Item::as_str) == Some("roles")
+        && let Some(entry) = internal
+            .get_mut("min_role")
+            .and_then(|v| v.get_mut("web_fetch"))
+    {
+        *entry = toml_edit::value(role.as_str().unwrap_or("user"));
+    }
+    // Only an explicit change of the drawing threshold may remove the old
+    // floor. Editing unrelated tools must not silently grant drawing access.
+    if changes.contains_key("image_generation.min_role")
+        && let Some(rules) = document
+            .get_mut("permissions")
+            .and_then(|v| v.get_mut("internal"))
+            .and_then(|v| v.get_mut("min_role"))
+            .and_then(Item::as_table_like_mut)
+    {
+        rules.remove("image_generate");
     }
     Ok(())
 }
@@ -584,6 +693,48 @@ pub(super) async fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_patch_preserves_legacy_floor_until_explicit_edit() {
+        let mut doc = "[permissions.internal]\nmode='roles'\n[permissions.internal.min_role]\nimage_generate='admin'\n[image_generation]\nmin_role='guest'\n".parse::<DocumentMut>().unwrap();
+        let read = |doc: &DocumentMut| Config::parse(&doc.to_string()).unwrap();
+        assert_eq!(json!(read(&doc).image_generation.min_role), "admin");
+        apply(&mut doc,json!({"permissions.internal.min_role":{"workspace.read":"user"},"permissions.internal.trusted_role_ceiling":{"app.a":"admin"}}).as_object().unwrap()).unwrap();
+        assert_eq!(json!(read(&doc).image_generation.min_role), "admin");
+        apply(
+            &mut doc,
+            json!({"image_generation.min_role":"guest"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let config = read(&doc);
+        assert_eq!(json!(config.image_generation.min_role), "guest");
+        assert!(!doc.to_string().contains("image_generate"));
+        assert!(
+            config
+                .permissions
+                .internal
+                .min_role
+                .contains_key("workspace.read")
+        );
+        assert!(
+            config
+                .permissions
+                .internal
+                .trusted_role_ceiling
+                .contains_key("app.a")
+        );
+        assert!(
+            apply(
+                &mut doc,
+                json!({"permissions.internal.min_role":{"workspace.read":"wrong"}})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn patch_preserves_disallowed_fields_and_plaintext_comments() {
