@@ -6,11 +6,10 @@ const chatPanel = (() => {
   const scroll = $("chat-scroll");
   const panel = $("chat-layout");
   const narrow = matchMedia("(max-width: 1080px)");
-  const deliveries = {
-    interactive:"等待短暂停顿，连续发言可能合并处理。",
-    immediate:"立即唤醒，跳过合批和回复节奏。",
-    wake:"唤醒休眠中的会话，保留正常合批。",
-    background:"交给注意力调度，可能暂时不读。"
+  const triggers = {
+    tap:{type:"tap",label:"轻触",summary:"轻轻碰了你一下"},
+    wake:{type:"wake",label:"唤醒",summary:"按下了唤醒按钮，想引起你的注意"},
+    hold:{type:"hold",label:"长按",summary:"按住你几秒钟后松开"}
   };
   const effects = {
     hello:"声明适配器能力",hello_ack:"已协商能力",receipt:"已收件",event:"发送事件",
@@ -20,7 +19,7 @@ const chatPanel = (() => {
   };
   const urls = new Set();
   const pending = new Map();
-  const roomState = () => ({actor:"me",delivery:"interactive",messages:[],draft:""});
+  const roomState = delivery => ({actor:"me",delivery,messages:[],draft:"",custom:""});
   let adapter, rooms, current, tipTimer;
   const room = () => rooms[current];
   const displayName = actor => actor === "assistant" ? "Kira" : adapter.people[actor]?.name || actor;
@@ -52,9 +51,10 @@ const chatPanel = (() => {
     const head = el("summary");
     let label = effects[frame.type] || frame.type;
     if (frame.type === "action") label = frame.tool;
-    if (frame.type === "processing" && !frame.active) label = "处理结束";
+    if (frame.type === "processing" && !frame.active) label = "本步模型请求结束";
+    if (frame.type === "turn.status") label = "回合 #"+frame.turn_id+" · "+turnLabel(frame);
     if (frame.type === "receipt") label += " #" + frame.seq;
-    if (frame.type === "event") label = WebAdapter.rooms[frame.conversation]+" · "+frame.kind;
+    if (frame.type === "event") label = WebAdapter.rooms[frame.conversation]+" · "+(frame.content.label || (frame.kind === "message" ? "消息" : frame.kind));
     if (frame.type === "authz.result") label = frame.allowed ? "已授权" : "拒绝授权";
     if (frame.type === "result") label = frame.ok ? (frame.data?.message_id ? "已送达" : "已执行") : "执行失败";
     head.append(el("span",direction,direction === "in" ? "↓" : "↑"),el("strong","",label),el("time","",stamp(Date.now())));
@@ -66,7 +66,34 @@ const chatPanel = (() => {
     if (list.childElementCount > 60) list.lastChild.remove();
     $("chat-count").textContent = list.childElementCount;
   }
+  function turnLabel(frame) {
+    if (frame.reply_count) return "已安排 "+frame.reply_count+" 条回复";
+    if (frame.outcome === "silent") return "已读 · 未回复";
+    if (frame.outcome === "waiting") return "已读 · 等待后续";
+    if (frame.outcome === "action_recorded") return "已处理 · 无消息";
+    return outcomes[frame.outcome] || "已处理";
+  }
+  function statusText(frame) {
+    const count = frame.event_seqs.length;
+    return (count > 1 ? "合读 "+count+" 条 · " : "") + turnLabel(frame);
+  }
   function event(frame) {
+    if (frame.type === "turn.status") {
+      const r = rooms[frame.conversation];
+      if (!r) return;
+      const ids = new Set(frame.event_seqs);
+      const status = statusText(frame);
+      for (const message of r.messages) {
+        if (!ids.has(message.seq) || message.removed || message.changing) continue;
+        message.status = status;
+        message.route = routeLabel(frame);
+        if (room() === r && message.inspect) {
+          message.inspect.textContent = status + " #" + message.seq;
+          message.inspect.title = message.route + " · 查看回合 #" + frame.turn_id;
+        }
+      }
+      return;
+    }
     if (frame.type === "processing") {
       const r = rooms[frame.conversation];
       if (!r) return;
@@ -97,30 +124,10 @@ const chatPanel = (() => {
         message.file = null;
       }
       if (change) Object.assign(message,change);
-      if (!change && r.delivery !== "background") track(r,message);
+      if (!change && message.hint === "background") message.status = "后台收件";
+      if (!change && message.delivery === "immediate") message.status = "即时收件";
     }
     if (room() === r) draw(false,false,change ? null : message);
-  }
-  // Only follow the latest submission per room. No continuous status polling.
-  function track(r,message) {
-    clearTimeout(r.poll);
-    const seq = message.seq;
-    const follow = async attempt => {
-      if (rooms?.[current] !== r || state.view !== "chat" || message.seq !== seq) return;
-      try {
-        const {data} = await request("/events/"+seq);
-        if (rooms?.[current] !== r || message.seq !== seq) return;
-        if (data.turn_id) {
-          const turn = (await request("/turns/"+data.turn_id)).data;
-          if (rooms?.[current] !== r || message.seq !== seq) return;
-          message.status = outcomes[turn.outcome] || "已处理";
-          draw(false,false,message);
-          if (!["waiting","waiting_for_actions"].includes(turn.outcome)) return;
-        }
-        if (attempt < 4) r.poll = setTimeout(() => follow(attempt+1), 1500 * 2**attempt);
-      } catch { /* The receipt remains a link to the event inspector. */ }
-    };
-    r.poll = setTimeout(() => follow(0),1400);
   }
   function deliver(id,message) {
     const r = rooms[id];
@@ -151,17 +158,24 @@ const chatPanel = (() => {
       const {data} = await request("/chat/history?room="+id+(older ? "&before="+encodeURIComponent(r.cursor) : ""));
       if (rooms?.[id] !== r) return;
       const previous = new Map(r.messages.map(m=>[m.id,m]));
+      const statuses = new Map();
+      for (const frame of data.turns || []) {
+        for (const id of frame.event_seqs) statuses.set(id,frame);
+      }
       const records = data.entries.reverse().map(item => {
         const eventId = item.external_event_id || item.id;
         const known = previous.get(eventId);
         const seq = item.id.startsWith("event_") ? Number(item.id.slice(6)) : null;
+        const frame = statuses.get(seq);
+        const result = frame ? {status:statusText(frame),route:routeLabel(frame)} : {};
         if (known) {
+          if (!known.changing && !known.removed) Object.assign(known,result);
           if (seq) known.seq = seq;
           if (seq && (known.status === "未收到回执" || !known.status)) known.status = "已收件";
           return known;
         }
-        return {id:eventId,actor:item.actor,time:item.time_ms,seq,kind:item.kind,history:true,historyTruncated:item.text_truncated,
-          text:item.text + (item.text_truncated ? "…" : ""), attachments:item.attachments,
+        return {...result,id:eventId,actor:item.actor,time:item.time_ms,seq,kind:item.kind,history:true,historyTruncated:item.text_truncated,
+          text:item.interaction?.summary || item.interaction?.label || item.text + (item.text_truncated ? "…" : ""), attachments:item.attachments,
           media:item.delivered?.message, original:item.edited_from, reply:item.reply_to || item.delivered?.message?.reply_to};
       });
       if (older) r.messages.unshift(...records.filter(m=>!previous.has(m.id)));
@@ -240,7 +254,7 @@ const chatPanel = (() => {
         const target = room().messages.find(t=>t.id === m.reply || t.original === m.reply);
         content.append(el("blockquote","",target && !target.removed ? displayName(target.actor)+" · "+excerpt(target) : "引用消息"));
       }
-      if (m.kind === "interaction") content.append(icon("wave")," 拍了拍 Kira");
+      if (m.kind === "interaction") content.append(icon("wave"),m.text ? " " : " 互动事件");
       if (!m.file && (m.media?.sticker || m.media?.voice))
         content.append(el("small","past-media",m.media.sticker ? "表情 #"+m.media.sticker.id : "语音转写"));
       if (m.text) content.append(el("span","",m.text));
@@ -255,13 +269,14 @@ const chatPanel = (() => {
         state.jumpEvent = m.seq;
         location.hash = "turns";
       });
-      inspect.title = "查看入站事件和回合";
+      m.inspect = inspect;
+      inspect.title = m.route ? m.route+" · 查看回合" : "查看入站事件和回合";
       bar.append(inspect);
     } else if (m.status) bar.append(m.status);
     if (!m.removed && !m.changing && (m.seq || m.actor === "assistant")) {
       bar.append(mini("reply","引用",()=>composeTarget("reply",m)));
       if (m.actor === room().actor) {
-        if (m.text && !m.file && !m.attachments?.length && !m.historyTruncated) bar.append(mini("edit","编辑",()=>composeTarget("edit",m)));
+        if (m.kind !== "interaction" && m.text && !m.file && !m.attachments?.length && !m.historyTruncated) bar.append(mini("edit","编辑",()=>composeTarget("edit",m)));
         bar.append(mini("undo","撤回",()=>changeMessage(m)));
       }
     }
@@ -292,7 +307,7 @@ const chatPanel = (() => {
     if (m.changing) return;
     if (!text && !confirm("确定撤回这条消息？已经送达的回复仍会保留。")) return;
     const kind = text ? "message.edit" : m.kind === "interaction" ? "interaction.cancel" : "message.retract";
-    const event = adapter.publish(current,m.actor,kind,text ? {text,reply_to:m.reply} : {},"interactive",m.original || m.id);
+    const event = adapter.publish(current,m.actor,kind,text ? {text,reply_to:m.reply} : {},{related:m.original || m.id});
     if (!event) return tip("请先连接适配器");
     const change = text ? {text,original:m.original || m.id,id:event.external_event_id} : {removed:true};
     m.changing = true;
@@ -339,7 +354,10 @@ const chatPanel = (() => {
     $("chat-mention").hidden = current !== "group" || !!r.edit;
     $("chat-mention").setAttribute("aria-pressed",String(!!r.mention));
     $("chat-send").disabled = !adapter.ready || (!input.value.trim() && (r.edit || !r.file));
-    $("chat-poke").disabled = !adapter.ready || !!r.edit;
+    $("chat-wake").hidden = !!r.edit || r.delivery === "immediate";
+    $("chat-wake").setAttribute("aria-pressed",String(!!r.wake));
+    for (const b of $("chat-interactions").querySelectorAll("button")) b.disabled = !adapter.ready || !!r.edit;
+    renderMode();
     $("chat-image").disabled = $("chat-file").disabled = !!r.edit;
     input.style.height = "auto";
     input.style.height = Math.min(140,input.scrollHeight)+"px";
@@ -356,37 +374,72 @@ const chatPanel = (() => {
     updateComposer();
     input.focus();
   }
-  function send(poke=false) {
+  function modeFor(r) {
+    if (r.delivery === "immediate") return "immediate";
+    return r.mention || r.wake ? "wake" : r.delivery;
+  }
+
+  function renderMode() {
     const r = room();
-    const collect = !poke && !r.edit && r.file && r.collect && imageType(r.file);
+    const mode = modeFor(r);
+    const key = [current,mode,r.delivery,!!r.edit].join("/");
+    if (panel.dataset.mode === key) return;
+    panel.dataset.mode = key;
+    for (const b of document.querySelectorAll("[data-delivery]")) {
+      b.hidden = b.dataset.delivery === "background" && current !== "group";
+      b.setAttribute("aria-pressed",String(b.dataset.delivery === r.delivery));
+      b.disabled = !!r.edit;
+    }
+    const instant = mode === "immediate";
+    $("chat-interactions").hidden = !instant || !!r.edit;
+    $("chat-delivery-info").textContent = r.edit ? "编辑已有消息，保留原消息引用。" : deliveryHint(current,mode);
+    $("chat-route-info").textContent = r.edit ? "编辑操作会关联原事件。" : instant ? "适合桌宠、按钮等交互。一次操作独立处理，Kira 可以选择沉默。" :
+      mode === "background" ? "普通群消息可由关注、聚焦或定期巡检带入。@Kira 可显式唤醒。" :
+      current === "group" ? "这条群消息会直接引起关注，等待短暂停顿后一起读。用后台阅读模拟普通群消息。" :
+      "私聊直接引起关注，等你说完一起读。Kira 可以选择沉默。";
+    const route = WebAdapter.route(current,r.edit ? "interactive" : mode);
+    $("chat-route-fields").textContent = JSON.stringify(route,null,2);
+    $("chat-welcome").querySelector("h2").textContent = instant ? "试试即时交互" : "和 Kira 聊聊";
+    $("chat-welcome").querySelector("p").textContent = instant ? "模拟一次操作，或直接发送消息。" :
+      mode === "background" ? "这是普通群聊。想叫 Kira 来看，可以点输入框下方的 @Kira。" :
+      "发一条消息，或选个话题试试。";
+    $("chat-welcome").querySelector(".chat-starters").hidden = instant || mode === "background";
+  }
+
+  function send(interaction=null) {
+    const r = room();
+    if (interaction && (r.edit || r.delivery !== "immediate")) return;
+    const collect = !interaction && !r.edit && r.file && r.collect && imageType(r.file);
     const text = input.value.trim() || (collect ? "请把这张表情包收藏起来，合适时可以用。" : "");
     if (r.edit) return text && changeMessage(r.edit,text);
-    const file = !poke && r.file;
-    if (!poke && !text && !file) return;
+    const file = !interaction && r.file;
+    if (!interaction && !text && !file) return;
     if (file && [...adapter.files.values()].reduce((v,item)=>v+item.file.size,0) + file.size > 64*1048576)
       return tip("本页附件已达 64 MB，请刷新后再发送。旧附件原件将失效。");
-    const mention = !poke && r.mention;
+    const mention = !interaction && r.mention;
     const parts = [];
     if (mention) parts.push({type:"mention",actor:"kira",name:"Kira"});
     if (text) parts.push({type:"text",text});
     if (file) parts.push({type:imageType(file) ? "image" : "file", name:file.name, mime:file.type || "application/octet-stream",
       media_ref:crypto.randomUUID(),size_bytes:file.size,...(collect ? {sticker:true} : {})});
-    const content = poke ? {type:"poke",label:"拍一拍",summary:"拍了拍 Kira"} :
+    const content = interaction ||
       {text:(mention ? "@Kira " : "")+text,parts,reply_to:r.reply?.id};
-    const delivery = mention && r.delivery !== "immediate" ? "wake" : r.delivery;
-    const event = adapter.publish(current,r.actor,poke ? "interaction" : "message",content,delivery,undefined,file,r.voice && !$("chat-voice").disabled);
+    const event = adapter.publish(current,r.actor,interaction ? "interaction" : "message",content,{
+      mode:modeFor(r),file,preferVoice:r.voice && !$("chat-voice").disabled
+    });
     if (!event) return tip("请先连接适配器");
-    const message = {id:event.external_event_id,actor:r.actor,time:event.sent_at_ms,kind:event.kind,text:content.text,
-      reply:content.reply_to,file,status:"发送中"};
+    const message = {id:event.external_event_id,actor:r.actor,time:event.sent_at_ms,kind:event.kind,text:content.summary || content.text,
+      delivery:event.delivery,hint:event.hint,reply:content.reply_to,file,status:"发送中"};
     pending.set(message.id,{message,r});
     deliver(current,message);
-    if (!poke) {
+    if (!interaction) {
       input.value = "";
-      r.mention = false;
+      r.mention = r.wake = false;
       r.file = r.reply = null;
       updateComposer();
+      input.focus();
     }
-    input.focus();
+    return true;
   }
   function scene() {
     const r = room();
@@ -409,14 +462,17 @@ const chatPanel = (() => {
     $("chat-voice").disabled = !enabled;
     $("chat-voice").checked = !!r.voice && enabled;
     $("chat-voice-info").textContent = enabled ? "本会话的短回复优先朗读，需满足角色与额度要求。" : "可在配置的「语音与表情」中启用。";
-    $("chat-delivery").value = r.delivery;
-    $("chat-delivery-info").textContent = deliveries[r.delivery];
+    delete panel.dataset.mode;
+    renderMode();
     const model = state.config.effective?.["model.name"];
     $("chat-model").textContent = model || "未配置模型";
     input.placeholder = current === "direct" ? "给 Kira 发消息…" : "以「"+displayName(r.actor)+"」发言…";
   }
   function selectRoom(id) {
-    if (current) room().draft = input.value;
+    if (current) {
+      room().draft = input.value;
+      room().custom = $("chat-custom-input").value;
+    }
     current = id;
     const r = room();
     for (const key of Object.keys(rooms)) $("chat-"+key).setAttribute("aria-pressed",String(id === key));
@@ -424,6 +480,8 @@ const chatPanel = (() => {
     $("chat-title").textContent = id === "direct" ? "Kira" : WebAdapter.rooms[id];
     $("chat-older").disabled = !!r.loading;
     input.value = r.draft;
+    $("chat-custom-input").value = r.custom;
+    showCustom(!!r.custom);
     scene();
     updateComposer();
     draw(true);
@@ -461,7 +519,37 @@ const chatPanel = (() => {
     else $("chat-speech").replaceChildren();
   };
   $("chat-role").onchange = event => { adapter.setRole(room().actor,event.target.value); scene(); };
-  $("chat-delivery").onchange = event => { room().delivery = event.target.value; scene(); };
+  for (const control of document.querySelectorAll("[data-delivery]")) control.onclick = () => {
+    const r = room();
+    r.delivery = control.dataset.delivery;
+    r.wake = false;
+    updateComposer();
+  };
+  $("chat-wake").onclick = () => {room().wake = !room().wake; updateComposer(); input.focus();};
+  for (const b of document.querySelectorAll("[data-trigger]")) b.onclick = () => send(triggers[b.dataset.trigger]);
+  function showCustom(open) {
+    $("chat-custom-form").hidden = !open;
+    $("chat-custom").setAttribute("aria-expanded",String(open));
+  }
+  $("chat-custom").onclick = () => {
+    showCustom($("chat-custom-form").hidden);
+    if (!$("chat-custom-form").hidden) $("chat-custom-input").focus();
+  };
+  $("chat-custom-form").onsubmit = event => {
+    event.preventDefault();
+    const summary = $("chat-custom-input").value.trim();
+    if (summary && send({type:"custom",label:"自定义操作",summary})) $("chat-custom-input").value = "";
+  };
+  panel.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (narrow.matches && !$("chat-side").hidden) {
+      showSide(false);
+      $("chat-panel-toggle").focus();
+    } else if (!$("chat-custom-form").hidden) showCustom(false);
+  });
+  panel.addEventListener("pointerdown", event => {
+    if (narrow.matches && !event.target.closest("#chat-side,#chat-panel-toggle")) showSide(false);
+  });
   $("chat-direct").onclick = () => selectRoom("direct");
   $("chat-group").onclick = () => selectRoom("group");
   $("chat-older").onclick = () => history(true);
@@ -471,7 +559,6 @@ const chatPanel = (() => {
   };
   $("chat-mention").onclick = () => {room().mention = !room().mention; updateComposer(); input.focus();};
   $("chat-send").onclick = () => send();
-  $("chat-poke").onclick = () => send(true);
   for (const mode of ["image","file"]) $("chat-"+mode).onclick = () => {
     const picker = $("chat-picker");
     picker.accept = mode === "image" ? "image/png,image/jpeg,image/webp" : "";
@@ -513,7 +600,6 @@ const chatPanel = (() => {
     adapter?.close();
     for (const r of Object.values(rooms || {})) {
       clearTimeout(r.timer);
-      clearTimeout(r.poll);
     }
     for (const url of urls) URL.revokeObjectURL(url);
     urls.clear();
@@ -524,7 +610,7 @@ const chatPanel = (() => {
     $("chat-alert").hidden = true;
     $("chat-count").textContent = "0";
     for (const id of ["chat-direct","chat-group"]) $(id).classList.remove("unread");
-    $("chat-picker").value = input.value = "";
+    $("chat-custom-input").value = $("chat-picker").value = input.value = "";
     tip("");
   }
   function open() {
@@ -535,7 +621,7 @@ const chatPanel = (() => {
     $("chat-preview").open = false;
     if (adapter) return selectRoom(current);
     adapter = new WebAdapter({trace,connection,react,deliver,event});
-    rooms = {direct:roomState(),group:roomState()};
+    rooms = {direct:roomState("interactive"),group:roomState("background")};
     showSide(!narrow.matches);
     showTrace(false);
     selectRoom("direct");

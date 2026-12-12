@@ -27,7 +27,7 @@ class WebAdapter {
     const object = properties => ({type:"object", properties, required:Object.keys(properties), additionalProperties:false});
     return {
       type:"hello", version:1, accounts:["kira"], actor_scope:"account",
-      tools:["message.send","file.upload"], processing:true,
+      tools:["message.send","file.upload"], processing:true, turn_status:true,
       message_send:{parts:true, reply:true, stickers:true, voice:true}, media:{fetch:true, attachments:true},
       authorization:{version:1, revision:this.revision,
         conversation_results:["room.info","message.react"],
@@ -190,14 +190,19 @@ class WebAdapter {
 
   members(room) { return room === "direct" ? ["me"] : Object.keys(this.people); }
 
-  publish(room,actor,kind,content,delivery,related,file,preferVoice=false) {
+  static route(room, mode = "interactive") {
+    const immediate = mode === "immediate";
+    const hint = immediate || mode === "wake" ? "wake" :
+      mode === "background" && room === "group" ? "background" : "interactive";
+    return {conversation_kind:room, hint, delivery:immediate ? "immediate" : "conversational"};
+  }
+
+  publish(room,actor,kind,content,{mode,related,file,preferVoice=false}={}) {
     if (!this.ready) return;
     const person = this.people[actor];
-    const event = {type:"event",account:"kira",conversation:room,conversation_kind:room,conversation_title:WebAdapter.rooms[room],
+    const event = {type:"event",account:"kira",conversation:room,...WebAdapter.route(room,mode),conversation_title:WebAdapter.rooms[room],
       actor,actor_name:person.name,authz:{revision:this.revision,role:person.role},kind,content,
-      sent_at_ms:Date.now(),external_event_id:crypto.randomUUID(),relates_to:related,
-      hint:delivery === "immediate" || delivery === "wake" ? "wake" : delivery === "background" ? "background" : "interactive",
-      delivery:delivery === "immediate" ? "immediate" : "conversational"};
+      sent_at_ms:Date.now(),external_event_id:crypto.randomUUID(),relates_to:related};
     if (preferVoice) event.prefer_voice = true;
     if (!this.send(event)) return;
     if (file) {

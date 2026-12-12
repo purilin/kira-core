@@ -57,7 +57,7 @@ const groups = [
     ["供应商设置", ["image_generation.agy_model", "image_generation.model", "image_generation.base_url", "image_generation.timeout_secs"]],
   ] },
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
-    ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
+    ["回复节奏", ["attention.legacy_message_delivery", "attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
     ["群聊注意力", ["attention.group_observation_calls_per_day", "attention.group_sleep_minutes", "attention.wake_keywords"]],
     ["回合限制", ["turn.parallel_conversations", "turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
     ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
@@ -113,6 +113,7 @@ const descriptions = {
   "model.presence_penalty": ["Presence penalty", "调整模型引入新话题的倾向。", -2, 2],
   "model.frequency_penalty": ["Frequency penalty", "调整模型重复已有措辞的倾向。", -2, 2],
   "persona.system_prompt": ["核心人格", "查看和编辑人格原文。保存后从后续回合生效。"],
+  "attention.legacy_message_delivery": ["旧适配器的消息处理", "仅影响没有指定 delivery 的聊天。新适配器可逐次指定自然对话或即时交互。"],
   "attention.pace_replies": ["启用回复节奏", "对合批会话按回复长度安排发送间隔。"],
   "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
@@ -132,7 +133,7 @@ const descriptions = {
   "turn.history_items": ["近期历史条数", "加入回合上下文的最大条数。", 1, 64],
   "turn.history_bytes": ["近期历史字节数", "加入回合上下文的大小上限。", 1024, 65536],
   "budget.total_cloud_calls_per_day": ["每日调用总额度", "按 UTC 日计数，包括前台、主动和后台调用。", 0],
-  "budget.proactive_cloud_calls_per_day": ["每日主动联系额度", "计入总额度。设为 0 时关闭主动联系。", 0],
+  "budget.proactive_cloud_calls_per_day": ["每日主动调用额度", "私聊主动联系和群聊巡检共用，计入总额度。0 关闭两者，仍可响应互动。", 0],
   "timezone": ["时区", "使用 IANA 时区名，例如 Asia/Shanghai。留空时沿用运行默认值。"],
   "server.write_action_timeout_secs": ["平台写入超时", "秒。用于等待平台确认写动作。", 1, 120],
   "logging.level": ["日志级别", "更详细的级别会记录更多运行元数据。"],
@@ -140,6 +141,7 @@ const descriptions = {
 
 const roles = [["guest", "访客及以上"], ["user", "用户及以上"], ["admin", "仅管理员"]];
 const options = {
+  "attention.legacy_message_delivery": [["as_hint","按唤醒提示兼容旧行为"],["conversational","统一按自然对话合批"]],
   "tools.web_fetch_min_role": roles,
   "tools.workspace_min_role": roles,
   "tools.command_min_role": roles.slice(1),
@@ -264,9 +266,9 @@ function loadView() {
     state.jumpTurn = null;
     if (source) {
       $("event-id").value = String(source);
-      loadTurns().then(() => { if (state.view === "turns") inspectIncoming(String(source)); });
+      loadTurns(false,false).then(() => { if (state.view === "turns") inspectIncoming(String(source)); });
     } else if (turn) {
-      loadTurns().then(() => { if (state.view === "turns") inspectTurn(turn); });
+      loadTurns(false,false).then(() => { if (state.view === "turns") inspectTurn(turn); });
     } else loadTurns();
   }
   else if (state.view === "settings") renderSettings();
@@ -370,7 +372,7 @@ $("disconnect").addEventListener("click", () => {
 
 function formatTime(ms) {
   if (!ms) return "—";
-  return new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium" }).format(ms);
+  return zonedTime(ms, { dateStyle: "short", timeStyle: "medium" });
 }
 
 const outcomes = {
@@ -382,6 +384,55 @@ const outcomes = {
   memory_source_invalid: "记忆来源已失效", waiting_for_actions: "等待动作",
   contact_claimed: "主动联系待处理", stopped: "已停止",
 };
+
+function routeLabel({delivery,read_reason}) {
+  const reason = {wake:"明确唤醒",interactive:"直接互动",private:"私聊自动关注",watched:"关注命中",focused:"会话聚焦",observation:"后台巡检"};
+  const mode = {immediate:"即时处理",conversational:"自然对话"};
+  return [reason[read_reason],mode[delivery]].filter(Boolean).join(" · ");
+}
+function timeSpan(ms) {
+  return ms < 1000 ? Math.max(0,ms)+" 毫秒" : +(ms/1000).toFixed(2)+" 秒";
+}
+function deliveryHint(room, mode, get = path => state.config.effective[path]) {
+  if (mode === "immediate") return "逐次处理，跳过合批和模拟打字。";
+  if (mode === "background") {
+    if (!get("attention.group_observation_calls_per_day")) return "群聊后台处理已关闭，可用 @Kira 唤醒。";
+    if (!get("budget.proactive_cloud_calls_per_day")) return "主动额度为 0，巡检关闭。关注、聚焦或 @ 仍可触发。";
+    const interval = get("attention.background_check_interval_secs");
+    return "可由关注或聚焦触发，巡检间隔至少 "+(interval%60 ? interval+" 秒" : interval/60+" 分钟")+"。";
+  }
+  const quiet = get("attention."+room+"_quiet_ms");
+  return (mode === "wake" ? "明确唤醒 · " : "") + (quiet ? "停顿 "+timeSpan(quiet)+" 后合读，最长等 "+timeSpan(get("attention.max_batch_wait_ms")) : "不等待停顿，可合读已到消息") +
+    (get("attention.pace_replies") ? "，按回复长度延迟发送。" : "，生成后直接发送。");
+}
+
+function readingGuide() {
+  const guide = el("section","card reading-guide");
+  const heading = el("div","panel-heading");
+  heading.append(el("h2","","如何读消息"));
+  const link = el("a","","去聊天测试 →");
+  link.href = "#chat";
+  heading.append(link);
+  guide.append(heading);
+  const list = el("div","read-paths");
+  for (const [title,room,mode,symbol] of [
+    ["自然私聊","direct","interactive","clock"],["群聊后台","group","background","inbox"],["即时交互","direct","immediate","spark"]
+  ]) {
+    const item = el("div");
+    const name = el("strong","",title);
+    name.prepend(icon(symbol));
+    const hint = el("p");
+    const refresh = () => {
+      hint.textContent = mode === "immediate" ? "由适配器逐次指定。桌宠等操作跳过合批与模拟打字，仍可沉默。" : deliveryHint(room,mode,draftValue);
+    };
+    refresh();
+    guide.addEventListener("draftchange",refresh);
+    item.append(name,hint);
+    list.append(item);
+  }
+  guide.append(list);
+  return guide;
+}
 
 function statusBadge(status) {
   const tone = status === "succeeded" || status === "action_recorded" ? "good"
@@ -460,6 +511,7 @@ function updateDraft(path, value, invalid = false) {
 }
 
 function updateSaveBar() {
+  document.querySelector(".reading-guide")?.dispatchEvent(new Event("draftchange"));
   const count = [...state.draft.keys()].filter(settingApplies).length;
   $("save-summary").textContent = state.saving ? "正在保存…"
     : state.stale ? count + " 项修改等待确认"
@@ -920,6 +972,7 @@ function renderSettings() {
   const contents = [];
   for (const group of groups) {
     if (group.id !== state.group && !search && !modifiedOnly) continue;
+    if (group.id === "attention" && !search && !modifiedOnly) contents.push(readingGuide());
     if (group.id === "tools" && !search && !modifiedOnly && state.config.tool_status) {
       contents.push(renderToolStatus());
     }
@@ -1043,7 +1096,7 @@ function renderTurnList() {
     entry.className = "turn-button";
     entry.setAttribute("aria-pressed", String(turn.id === state.selectedTurn));
     entry.append(el("strong", "", turn.title || turn.conversation || "会话"), statusBadge(turn.outcome),
-      el("small", "", [turn.platform, turn.account].filter(Boolean).join(" · ")),
+      el("small", "", [turn.platform, turn.account, routeLabel(turn)].filter(Boolean).join(" · ")),
       el("small", "", formatTime(turn.trigger_received_ms)));
     return entry;
   });
@@ -1052,7 +1105,7 @@ function renderTurnList() {
   $("next-turns").hidden = state.nextTurn === null;
 }
 
-async function loadTurns(append = false) {
+async function loadTurns(append = false, autoSelect = true) {
   const token = state.token;
   const version = ++state.listVersion;
   $("next-turns").disabled = true;
@@ -1068,7 +1121,7 @@ async function loadTurns(append = false) {
     state.turns = append ? [...state.turns, ...data.items] : data.items;
     state.nextTurn = data.next_cursor;
     renderTurnList();
-    if (!append && data.items.length) {
+    if (autoSelect && !append && data.items.length) {
       const selected = data.items.find((item) => item.id === state.selectedTurn);
       inspectTurn(selected?.id ?? data.items[0].id);
     }
@@ -1109,8 +1162,15 @@ async function inspectIncoming(id) {
     renderTurnList();
     const heading = el("div", "panel-heading");
     heading.append(el("h2", "", "入站事件 #" + data.seq), statusBadge(data.pending ? "pending" : "recorded"));
-    detail.replaceChildren(heading, el("p", "timeline-empty",
-      (data.pending ? "事件仍在待处理队列中。" : "该事件目前没有关联的回合。") + " 收件于 " + formatTime(data.received_ms)));
+    const mode = data.delivery === "immediate" ? "即时处理" : data.delivery === "conversational" ? "自然对话" : "沿用适配规则";
+    const background = data.hint === "background" && data.conversation_kind === "group";
+    const reason = data.hint === "wake" ? "明确唤醒" : background ? "群聊后台" : data.conversation_kind === "direct" ? "私聊" : "互动";
+    const waiting = data.pending ? "已入队，尚无完成的模型步骤。" : "已记录，当前不在处理队列。";
+    const help = background ? deliveryHint("group","background") :
+      data.pending && data.delivery === "immediate" ? "跳过合批，仍需等待可用模型与额度。" : "";
+    detail.replaceChildren(heading, el("p", "turn-summary", reason+" · "+mode+" · "+formatTime(data.received_ms)),
+      el("p", "timeline-empty",waiting+help));
+    if (data.pending) detail.append(button("重新查询","secondary small",()=>inspectIncoming(id)));
   } catch (error) {
     if (version === state.detailVersion && state.view === "turns") detail.replaceChildren(el("p", "timeline-empty", error.message));
   }
@@ -1123,11 +1183,11 @@ async function inspectTurn(id) {
   $("turn-detail").replaceChildren(el("div", "timeline-empty", "正在读取回合…"));
   try {
     const { data } = await request("/turns/" + encodeURIComponent(id));
-    const actions = await Promise.all(data.action_ids.map(async (action) => (await request("/actions/" + encodeURIComponent(action))).data));
+    const actions = data.actions;
     if (state.view !== "turns" || version !== state.detailVersion || !state.config) return;
     const detail = $("turn-detail");
     const header = el("div", "panel-heading");
-    header.append(el("h2", "", data.title || data.conversation || "回合详情"), statusBadge(data.outcome));
+    header.append(el("h2", "", data.title || data.conversation || "回合详情"), statusBadge(data.continuing ? "waiting_for_actions" : data.outcome));
     const events = el("div", "timeline-row");
     events.append(el("strong", "", "回合 #" + id + " · 入站事件"), el("small", "mono", data.event_seqs.map((seq) => "#" + seq).join(" · ") || "—"),
       el("small", "", "输入 " + (data.input_tokens ?? "—") + " / 输出 " + (data.output_tokens ?? "—") + " tokens"));
@@ -1135,22 +1195,31 @@ async function inspectTurn(id) {
     scope.append(el("strong", "", "会话"), el("small", "", [data.platform, data.account, data.conversation].filter(Boolean).join(" / ") || "—"));
     const sends = actions.filter(action => action.tool === "message.send");
     const sent = sends.filter(action => action.status === "succeeded").length;
+    const first = data.model_attempts?.[0];
+    if (data.delivery) {
+      const elapsed = first?.started_ms && data.trigger_received_ms ?
+        " · 收到事件后 "+timeSpan(first.started_ms-data.trigger_received_ms)+" 开始请求模型" : "";
+      scope.append(el("small","",routeLabel(data)+elapsed));
+    }
     const lastAttempt = data.model_attempts?.at(-1);
     const summary = el("p", "turn-summary", [
       data.event_seqs.length > 1 ? "合批处理 " + data.event_seqs.length + " 条事件" : "",
       lastAttempt && lastAttempt.result !== "completed" ? outcomes[lastAttempt.result] || lastAttempt.result : "",
-      sends.length ? "平台确认发出 " + sent + " / " + sends.length + " 条" : "这轮没有生成回复动作",
+      sends.length ? "平台确认发出 " + sent + " / " + sends.length + " 条" : data.continuing ? "正在等待工具结果或下一步处理" : "这轮没有生成回复动作",
       sends.some(action => action.status === "in_flight") ? "仍在等待平台确认" : "",
       sends.some(action => action.status === "unknown") ? "有消息的送达状态未知" : "",
       sends.some(action => action.status === "superseded") ? "待发回复已被后续消息替代" : "",
     ].filter(Boolean).join(" · "));
     detail.replaceChildren(header, scope, summary);
+    if (data.continuing || actions.some(a=>["pending","in_flight"].includes(a.status))) {
+      detail.append(button("更新处理状态", "secondary small", () => inspectTurn(id)));
+    }
     const technical = el("details", "technical-details");
     technical.append(el("summary", "", "技术详情"), events);
     for (const attempt of data.model_attempts || []) {
       const row = el("div", "timeline-row");
       row.append(el("strong", "", "模型请求 " + attempt.attempt), statusBadge(attempt.result),
-        el("small", "", "步骤 " + (attempt.step + 1) + " · " + formatTime(attempt.ended_ms)));
+        el("small", "", "步骤 " + (attempt.step + 1) + " · " + formatTime(attempt.ended_ms) + (attempt.started_ms ? " · 耗时 "+timeSpan(attempt.ended_ms-attempt.started_ms) : "")));
       technical.append(row);
     }
     const rows = new Map(actions.map((action) => [action.step + "/" + action.ordinal, action]));
@@ -1168,7 +1237,7 @@ async function inspectTurn(id) {
       row.append(el("code", "", action.tool), statusBadge(action.status), el("small", "mono", "#" + action.id));
       technical.append(row);
     }
-    const raw = JSON.stringify({ ...data, actions }, null, 2);
+    const raw = JSON.stringify(data, null, 2);
     const copyRow = el("div", "timeline-row");
     const copy = button("复制元数据", "secondary small", async () => {
       try {

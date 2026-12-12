@@ -165,6 +165,14 @@
               </div>
               <button class="icon-button" id="chat-panel-toggle" aria-label="场景和事件流" title="场景和事件流" aria-controls="chat-side"><svg class="icon"><use href="#i-panel"/></svg></button>
             </header>
+            <div class="reading-bar">
+              <div id="chat-delivery" role="group" aria-label="处理方式" aria-describedby="chat-delivery-info">
+                <button type="button" data-delivery="interactive" aria-pressed="true"><svg class="icon"><use href="#i-clock"/></svg>自然对话</button>
+                <button type="button" data-delivery="immediate" aria-pressed="false"><svg class="icon"><use href="#i-spark"/></svg>即时交互</button>
+                <button type="button" data-delivery="background" aria-pressed="false" hidden><svg class="icon"><use href="#i-inbox"/></svg>后台阅读</button>
+              </div>
+              <p id="chat-delivery-info" role="status"></p>
+            </div>
             <div id="chat-scroll">
               <button class="button secondary small" id="chat-older" hidden>更早的消息</button>
               <div id="chat-welcome">
@@ -181,6 +189,19 @@
             <button class="button secondary small" id="chat-new" hidden>查看新消息 ↓</button>
             <div class="chat-foot">
               <div id="chat-tip" role="status" hidden></div>
+              <div id="chat-interactions" hidden>
+                <div class="interaction-row">
+                  <span>模拟操作</span>
+                  <button type="button" data-trigger="tap"><svg class="icon"><use href="#i-wave"/></svg>轻触</button>
+                  <button type="button" data-trigger="wake">唤醒</button>
+                  <button type="button" data-trigger="hold">长按</button>
+                  <button type="button" id="chat-custom" aria-controls="chat-custom-form" aria-expanded="false">自定义</button>
+                </div>
+                <form id="chat-custom-form" hidden>
+                  <input id="chat-custom-input" class="field-input" aria-label="自定义操作" placeholder="描述操作，例如把一朵花放在你手上" maxlength="96" required>
+                  <button type="submit" class="button secondary small">触发</button>
+                </form>
+              </div>
               <div id="chat-composer">
                 <div id="chat-context" hidden></div>
                 <textarea id="chat-input" rows="2" maxlength="8000" placeholder="给 Kira 发消息…" aria-label="消息内容"></textarea>
@@ -188,7 +209,7 @@
                   <input type="file" id="chat-picker" hidden>
                   <button class="icon-button" id="chat-image" title="发送图片" aria-label="发送图片"><svg class="icon"><use href="#i-image"/></svg></button>
                   <button class="icon-button" id="chat-file" title="添加文件" aria-label="添加文件"><svg class="icon"><use href="#i-paperclip"/></svg></button>
-                  <button class="icon-button" id="chat-poke" title="拍一拍 Kira" aria-label="拍一拍 Kira"><svg class="icon"><use href="#i-wave"/></svg></button>
+                  <button class="icon-button" id="chat-wake" title="明确唤醒，保留自然合批" aria-label="明确唤醒" aria-pressed="false"><svg class="icon"><use href="#i-wave"/></svg></button>
                   <button class="button small" id="chat-mention" aria-pressed="false" hidden>@Kira</button>
                   <span id="chat-hint">Enter 发送</span>
                   <button class="button primary" type="button" id="chat-send" title="发送" aria-label="发送" disabled><svg class="icon"><use href="#i-send"/></svg></button>
@@ -210,11 +231,11 @@
                 <option value="guest">访客</option><option value="user">普通用户</option><option value="admin">管理员</option>
               </select>
               <p id="chat-role-info"></p>
-              <label for="chat-delivery">投递方式</label>
-              <select id="chat-delivery" class="field-input">
-                <option value="interactive">正常对话</option><option value="immediate">即时处理</option><option value="wake">明确唤醒</option><option value="background">后台消息</option>
-              </select>
-              <p id="chat-delivery-info"></p>
+              <div class="chat-route">
+                <h3>本次投递</h3>
+                <p id="chat-route-info"></p>
+                <details class="chat-notes"><summary>适配器接入参数</summary><pre id="chat-route-fields"></pre><p>会话决定与谁交流，唤醒提示决定何时关注，投递方式决定是否合批。每次操作都可单独指定。</p></details>
+              </div>
               <div class="voice-test">
                 <label><input type="checkbox" id="chat-voice"> 优先语音回复</label>
                 <p id="chat-voice-info"></p>

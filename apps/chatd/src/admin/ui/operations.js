@@ -463,7 +463,7 @@ async function showOverview() {
   const focused = view.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
   if (!view.childElementCount) view.append(el("p", "card timeline-empty", "正在读取聊天活动…"));
   const [overview, activity, catalog] = await Promise.allSettled([
-    Promise.all([request("/status"), request("/budget"), request("/adapters")]),
+    Promise.all([request("/status"), request("/adapters")]),
     request("/activity?" + params(activityQuery)),
     scopes(),
   ]);
@@ -480,7 +480,8 @@ async function showOverview() {
   filters.append(days);
   const stats = el("div", "stats");
   if (overview.status === "fulfilled") {
-    const [{ data: status }, { data: budget }, { data: adapters }] = overview.value;
+    const [{ data: status }, { data: adapters }] = overview.value;
+    const budget = status.budget;
     for (const [label, count, symbol] of [["待处理事件", status.unread_count, "inbox"],
       ["待发送 / 等待确认", status.queued_actions + " / " + status.in_flight_actions, "send"],
       ["今日模型调用", budget.used + " / " + budget.limit, "spark"], ["在线适配器", adapters.items.length, "network"]]) {

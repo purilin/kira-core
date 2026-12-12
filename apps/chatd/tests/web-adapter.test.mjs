@@ -8,6 +8,18 @@ const source = readFileSync(new URL("../src/admin/ui/web-adapter.js", import.met
 const WebAdapter = runInThisContext(source + "\nWebAdapter");
 const origin = {client_id:"kira-web",account:"kira",conversation:"group"};
 
+test("interactive UI actions wake individually, ordinary DMs batch and only groups allow background", () => {
+  const {client,frames} = setup();
+  assert.equal(client.hello().turn_status,true);
+  client.publish("direct","me","interaction",{type:"tap",summary:"touch"},{mode:"immediate"});
+  client.publish("direct","me","message",{text:"hello"});
+  client.publish("group","moon","message",{text:"group"},{mode:"background"});
+  assert.deepEqual(frames.map(({conversation_kind,hint,delivery})=>[conversation_kind,hint,delivery]),
+    [["direct","wake","immediate"],["direct","interactive","conversational"],["group","background","conversational"]]);
+  assert.equal(WebAdapter.route("direct","background").hint,"interactive");
+  assert.deepEqual(WebAdapter.route("group","wake"),{conversation_kind:"group",hint:"wake",delivery:"conversational"});
+});
+
 function setup() {
   const frames = [];
   const messages = [];
@@ -60,7 +72,7 @@ test("media stays local until requested and requires matching scope, event and p
   const {client,frames} = setup();
   const file = new File(["abcdefgh"],"sample.txt",{type:"text/plain"});
   const media_ref = "opaque";
-  const e = client.publish("group","moon","message",{parts:[{type:"file",media_ref}]},"immediate",undefined,file);
+  const e = client.publish("group","moon","message",{parts:[{type:"file",media_ref}]},{mode:"immediate",file});
   assert.equal(e.hint,"wake");
   assert.equal(frames.length,1);
   const query = {kind:"attachment",request_id:crypto.randomUUID(), account:"kira", conversation:"group",
@@ -83,7 +95,7 @@ test("media is negotiated separately and a failed download preserves the text on
   const {client,frames,messages} = setup();
   assert.equal(client.hello().message_send.voice,true);
   assert.equal(client.hello().message_send.stickers,true);
-  const event = client.publish("group","moon","message",{text:"hi"},"interactive",null,null,true);
+  const event = client.publish("group","moon","message",{text:"hi"},{preferVoice:true});
   assert.equal(event.prefer_voice,true);
   const action = {account:"kira",conversation:"group",tool:"message.send",
     authorization:{origin,actors:["moon"],revision:client.revision}};
