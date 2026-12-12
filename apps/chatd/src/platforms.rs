@@ -191,6 +191,15 @@ impl PlatformSessions {
         entries.into_iter().map(|(_, value)| value).collect()
     }
 
+    pub(crate) async fn account_counts(&self) -> HashMap<String, usize> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .map(|(id, session)| (id.clone(), session.accounts.len()))
+            .collect()
+    }
+
     pub(crate) async fn admin_adapters(&self) -> Vec<serde_json::Value> {
         let sessions = self.sessions.lock().await;
         let mut entries: Vec<_> = sessions
@@ -212,6 +221,12 @@ impl PlatformSessions {
             .collect();
         entries.sort_unstable_by_key(|(id, _)| *id);
         entries.into_iter().map(|(_, value)| value).collect()
+    }
+
+    pub(crate) async fn disconnect(&self, client: &str) {
+        if let Some(previous) = self.sessions.lock().await.remove(client) {
+            let _ = previous.replaced.send(());
+        }
     }
 
     pub(crate) async fn register(&self, client: String, session: Session) {

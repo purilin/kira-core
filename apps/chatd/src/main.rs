@@ -1,4 +1,5 @@
 mod admin;
+mod clients;
 mod gateway;
 mod image_generation;
 mod logging;
@@ -141,13 +142,9 @@ async fn run() -> AppResult<()> {
         }
         ["clients", "issue", label] => {
             let inbox = open_inbox(&mut paths).await?;
-            let id = uuid::Uuid::new_v4().to_string();
-            let token = format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            );
-            inbox.issue(&id, label, &digest(&token)).await?;
+            let (_, token) = clients::issue(&inbox, label)
+                .await
+                .map_err(|e| e.to_string())?;
             println!("{token}");
         }
         [
@@ -337,6 +334,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         Some(address) => {
             let router = admin::router(
                 gateway.clone(),
+                listener.local_addr()?,
                 workspace.clone(),
                 paths.config.clone(),
                 paths.logs.clone(),

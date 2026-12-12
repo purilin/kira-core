@@ -48,6 +48,27 @@ impl Inbox {
         Ok(())
     }
 
+    pub async fn clients(&self) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as("SELECT id, label FROM clients ORDER BY label")
+            .fetch_all(&self.0)
+            .await
+    }
+
+    /// Update in place so rotation preserves grants. None removes the client.
+    pub async fn change_client_token(
+        &self,
+        id: &str,
+        digest: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
+        let query = match digest {
+            Some(hash) => {
+                sqlx::query("UPDATE clients SET token_digest = ? WHERE id = ?").bind(hash)
+            }
+            None => sqlx::query("DELETE FROM clients WHERE id = ?"),
+        };
+        Ok(query.bind(id).execute(&self.0).await?.rows_affected() == 1)
+    }
+
     pub async fn revoke(&self, label: &str) -> Result<bool, sqlx::Error> {
         let result = sqlx::query("DELETE FROM clients WHERE label = ?")
             .bind(label)

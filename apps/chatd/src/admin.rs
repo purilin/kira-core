@@ -1,4 +1,5 @@
 mod chat;
+mod clients;
 mod configuration;
 mod events;
 mod expression;
@@ -67,6 +68,7 @@ impl Credentials {
 #[derive(Clone)]
 pub(crate) struct AdminState {
     gateway: crate::gateway::Gateway,
+    adapter_address: std::net::SocketAddr,
     workspace: Option<Arc<crate::workspace::Workspace>>,
     chat_tickets: Arc<chat::Tickets>,
     inbox: Inbox,
@@ -86,6 +88,7 @@ pub(crate) struct AdminState {
 
 pub(crate) fn router(
     gateway: crate::gateway::Gateway,
+    adapter_address: std::net::SocketAddr,
     workspace: Option<Arc<crate::workspace::Workspace>>,
     config_path: PathBuf,
     log_path: PathBuf,
@@ -97,6 +100,7 @@ pub(crate) fn router(
         inbox: gateway.inbox.clone(),
         platforms: gateway.platforms.clone(),
         gateway,
+        adapter_address,
         workspace,
         chat_tickets: Default::default(),
         config_path,
@@ -141,6 +145,12 @@ pub(crate) fn router(
             post(google_login::complete),
         )
         .route("/admin/v1/adapters", get(adapters))
+        .route("/admin/v1/clients", get(clients::list).post(clients::issue))
+        .route("/admin/v1/clients/{id}/rotate", post(clients::rotate))
+        .route(
+            "/admin/v1/clients/{id}",
+            axum::routing::delete(clients::revoke),
+        )
         .route(
             "/admin/v1/conversations/block",
             axum::routing::put(set_conversation_block),

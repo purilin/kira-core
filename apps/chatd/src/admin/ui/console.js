@@ -34,6 +34,7 @@ const views = {
   turns: ["回合调试", "从入站事件追踪模型回合、工具调用与平台动作。"],
   memories: ["记忆库", "按平台和会话查看情景、事实和聊天记录。"],
   relationships: ["关系图谱", "浏览对话里积累的关系及其来源。"],
+  clients: ["平台接入", "为每个外部适配器单独签发令牌，查看连接状态和账号数量。"],
   settings: ["配置", "管理对话、工具权限和运行方式。"],
 };
 
@@ -187,6 +188,8 @@ const errorTexts = {
   not_found: "未找到这条记录。",
   invalid_memory: "内容或长度不符合该记录的要求。",
   memory_conflict: "记录已被修改，或同一会话中已有相同关系。请刷新后再试。",
+  duplicate_client: "这个名称已经用过了。请选择其他名称，或为已有适配器更换令牌。",
+  invalid_client_label: "请使用 1 至 80 个字符的名称，不能使用内置名称 Kira Web。",
   origin_rejected: "管理接口拒绝了当前页面来源。",
 };
 
@@ -259,11 +262,13 @@ function loadView() {
     location.hash = state.view;
     return;
   }
+  if (state.view === "clients" && view !== "clients") clientPanel.reset();
   state.view = view;
   showView();
   if (!state.config) return;
   if (state.view === "overview") showOverview();
   else if (state.view === "chat") chatPanel.open();
+  else if (state.view === "clients") clientPanel.load();
   else if (state.view === "logs") showLogs();
   else if (state.view === "turns") {
     showTurnScopes();
@@ -355,6 +360,7 @@ function applyConfig(response, reset = false) {
 $("disconnect").addEventListener("click", () => {
   if (state.saving || mustDiscard()) return;
   chatPanel.reset();
+  clientPanel.reset();
   rememberToken("");
   state.token = "";
   resetOperations();
@@ -1309,6 +1315,7 @@ $("refresh").addEventListener("click", async () => {
       applyConfig(response);
       renderSettings();
     } else if (state.view === "chat") await chatPanel.refresh();
+    else if (state.view === "clients") await clientPanel.load();
     else if (state.view === "overview") await showOverview();
     else if (state.view === "turns") await loadTurns();
     else if (state.view === "logs") await showLogs();

@@ -69,6 +69,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    check_adapter_enrollment(&client, &admin, &adapter, READ, WRITE).await;
     let admin_ui = admin.strip_suffix("/v1").unwrap();
     let page = client.get(format!("{admin_ui}/")).send().await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
@@ -492,4 +493,154 @@ async fn web_adapter_requires_write_ticket_and_shares_normal_event_history() {
             );
         }
     }
+}
+
+async fn check_adapter_enrollment(
+    http: &Client,
+    admin: &str,
+    adapter: &str,
+    read: &str,
+    write: &str,
+) {
+    use tungstenite::{Message, client::IntoClientRequest};
+    let url = format!("{admin}/clients");
+    let issue = |label: &str| http.post(&url).json(&json!({"label":label}));
+    assert_eq!(
+        issue("bridge")
+            .bearer_auth(read)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        issue("bridge")
+            .bearer_auth(write)
+            .header(header::ORIGIN, "https://other.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for bad in ["  ", "Kira Web", "line\nbreak"] {
+        assert_eq!(
+            issue(bad).bearer_auth(write).send().await.unwrap().status(),
+            422
+        );
+    }
+    let issued = issue("bridge").bearer_auth(write).send().await.unwrap();
+    assert_eq!(issued.headers()[header::CACHE_CONTROL], "no-store");
+    let data: Value = issued.json().await.unwrap();
+    let token = data["token"].as_str().unwrap();
+    let id = data["id"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        issue(" bridge ")
+            .bearer_auth(write)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let list = || async {
+        http.get(&url)
+            .bearer_auth(read)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let first = list().await;
+    let endpoint = adapter
+        .replace("http://", "ws://")
+        .replace("/admin/v1", "/v1/connect");
+    assert_eq!(first["url"], endpoint);
+    assert_eq!(first["items"][0]["online"], false);
+    assert!(!first.to_string().contains(token));
+    let connect = |key: &str| {
+        let mut req = endpoint.as_str().into_client_request().unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {key}").parse().unwrap());
+        tungstenite::connect(req).map(|(mut ws, _)| {
+            if let tungstenite::stream::MaybeTlsStream::Plain(t) = ws.get_mut() {
+                t.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            }
+            ws
+        })
+    };
+    let hello = || {
+        Message::text(
+            json!({"type":"hello","version":1,"accounts":["bot"],"tools":["message.send"]})
+                .to_string(),
+        )
+    };
+    let mut current = connect(token).unwrap();
+    current.send(hello()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(current.read().unwrap().to_text().unwrap()).unwrap()["client_id"],
+        id
+    );
+    assert_eq!(list().await["items"][0]["online"], true);
+    let mut delayed = connect(token).unwrap();
+    let rotate = |key: &str| http.post(format!("{url}/{key}/rotate"));
+    assert_eq!(
+        rotate("kira-web")
+            .bearer_auth(write)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        rotate(id).bearer_auth(read).send().await.unwrap().status(),
+        403
+    );
+    let replacement = rotate(id)
+        .bearer_auth(write)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let new_token = replacement["token"].as_str().unwrap();
+    assert_ne!(token, new_token);
+    assert_eq!(replacement["id"], id);
+    assert!(connect(token).is_err());
+    assert!(matches!(current.read(), Err(_) | Ok(Message::Close(_))));
+    delayed.send(hello()).unwrap();
+    assert!(matches!(delayed.read(), Err(_) | Ok(Message::Close(_))));
+    assert_eq!(list().await["items"][0]["online"], false);
+    let mut latest = connect(new_token).unwrap();
+    latest.send(hello()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(latest.read().unwrap().to_text().unwrap()).unwrap()["client_id"],
+        id
+    );
+    let remove = |key: &str| http.delete(format!("{url}/{key}"));
+    assert_eq!(
+        remove(id).bearer_auth(read).send().await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        remove("kira-web")
+            .bearer_auth(write)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        remove(id).bearer_auth(write).send().await.unwrap().status(),
+        200
+    );
+    assert!(connect(new_token).is_err());
+    assert_eq!(list().await["items"], json!([]));
 }

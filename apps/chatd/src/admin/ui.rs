@@ -23,6 +23,7 @@ pub(super) fn router() -> Router<AdminState> {
         ("/admin/design.css", CSS, include_str!("ui/design.css")),
         ("/admin/chat.css", CSS, include_str!("ui/chat.css")),
         ("/admin/console.js", JS, include_str!("ui/console.js")),
+        ("/admin/clients.js", JS, include_str!("ui/clients.js")),
         (
             "/admin/permissions.js",
             JS,

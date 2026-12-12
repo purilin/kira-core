@@ -74,6 +74,26 @@ impl Gateway {
             .route("/v1/files/{id}", get(files::download))
             .with_state(self)
     }
+    /// Serialize changes with final authentication, including delayed hello frames.
+    pub(crate) async fn change_client_token(
+        &self,
+        id: Uuid,
+        token: Option<&str>,
+    ) -> Result<bool, ()> {
+        let id = id.to_string();
+        let hash = token.map(digest);
+        let _guard = self.registrations.lock().await;
+        let changed = self
+            .inbox
+            .change_client_token(&id, hash.as_deref())
+            .await
+            .map_err(|_| ())?;
+        if changed {
+            self.platforms.disconnect(&id).await;
+        }
+        Ok(changed)
+    }
+
     pub(crate) async fn web_connect(self, upgrade: WebSocketUpgrade) -> Response {
         let _lock = self.registrations.lock().await;
         match self.inbox.authenticate(WEB_DIGEST).await {
@@ -81,7 +101,7 @@ impl Gateway {
             Ok(None)
                 if self
                     .inbox
-                    .issue(WEB_CLIENT, "Kira Web", WEB_DIGEST)
+                    .issue(WEB_CLIENT, crate::clients::WEB_LABEL, WEB_DIGEST)
                     .await
                     .is_ok() => {}
             _ => return StatusCode::CONFLICT.into_response(),
@@ -300,9 +320,6 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let Ok(Some(label)) = gateway.inbox.client_label(&client).await else {
         return;
     };
-    if roles && gateway.inbox.require_adapter_roles(&client).await.is_err() {
-        return;
-    }
     let (signal_tx, mut signal_rx) = mpsc::channel(16);
     let (authorization_tx, mut authorization_rx) = mpsc::channel(16);
     let mut checks = HashMap::<Uuid, oneshot::Sender<Decision>>::new();
@@ -314,6 +331,12 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let mut results = HashMap::<i64, PendingResult>::new();
     // Apply the durable declaration in the same order as session replacement.
     let registration = gateway.registrations.lock().await;
+    // A token can be rotated after the HTTP upgrade but before hello.
+    if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(id)) if id == client)
+        || (roles && gateway.inbox.require_adapter_roles(&client).await.is_err())
+    {
+        return;
+    }
     if let Err(error) = gateway
         .inbox
         .set_actor_scope(&client, &accounts, actor_scope)

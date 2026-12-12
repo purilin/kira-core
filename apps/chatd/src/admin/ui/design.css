@@ -145,3 +145,37 @@ body[data-view=overview] #try-chat { display:inline-flex; grid-column:1; justify
   .brand:hover .brand-cat { transform:rotate(8deg) scale(1.08) }
   .page-intro:has(#try-chat:hover) .intro-art { transform:translateY(-5px) rotate(3deg) }
 }
+
+/* External adapter enrollment */
+#clients-view { display:grid; gap:20px; max-width:980px }
+.client-gateway,.client-row { display:flex; gap:18px; align-items:center; padding:22px }
+.client-gateway { align-items:flex-start; background:linear-gradient(110deg,var(--surface) 55%,var(--accent-tint)) }
+.client-mark { display:grid; place-items:center; width:44px; height:44px; border-radius:14px; color:var(--accent); background:var(--accent-tint); flex:none }
+.client-gateway>div,.client-row>div:first-child { min-width:0; flex:1 }
+.client-gateway p,.client-empty { font-size:13px; line-height:1.7; color:var(--muted); margin-top:10px }
+.client-empty { text-align:center; padding:36px 18px; margin:0 }
+.client-row+.client-row { border-top:1px solid var(--border) }
+.client-name,.client-copy,.client-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.client-name strong,.client-dialog h2 { overflow-wrap:anywhere }
+.client-copy { margin-top:8px }
+.client-copy code { font-size:13px; color:var(--muted); overflow-wrap:anywhere; user-select:all }
+.client-row .client-copy code { font-size:12px }
+.client-dialog { width:min(480px,calc(100vw - 28px)); padding:26px }
+.client-dialog strong { display:block; margin-top:16px; font-size:13px }
+.client-dialog .client-copy { padding:10px; background:var(--hover); border-radius:12px; flex-wrap:nowrap }
+.client-dialog .client-copy code { flex:1; color:var(--ink) }
+.client-dialog .client-copy button { flex:none }
+.client-dialog .field-input { width:100% }
+.button.client-remove { color:var(--danger) }
+.button.client-danger { color:var(--danger); background:var(--danger-bg) }
+@media(max-width:680px) {
+  .client-gateway,.client-row { padding:16px; gap:14px }
+  .client-mark { display:none }
+  .client-row { flex-direction:column; align-items:stretch }
+  .client-actions { justify-content:flex-end }
+  .client-dialog { padding:18px }
+}
+#clients-view .primary .icon { color:inherit }
+.client-copy small { color:var(--muted) }
+.client-dialog .dialog-actions { align-items:center; flex-wrap:wrap }
+.client-dialog .dialog-actions .badge { margin-right:auto; white-space:normal }
