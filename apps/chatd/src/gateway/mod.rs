@@ -38,32 +38,64 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
 #[derive(Clone)]
-struct Gateway {
-    inbox: Inbox,
-    platforms: PlatformSessions,
+pub(crate) struct Gateway {
+    pub(crate) inbox: Inbox,
+    pub(crate) platforms: PlatformSessions,
     registrations: Arc<Mutex<()>>,
     plugins: Arc<PluginRegistry>,
     downloads: files::Downloads,
     settings: tokio::sync::watch::Receiver<Config>,
 }
 
-pub(crate) fn router(
-    inbox: Inbox,
-    platforms: PlatformSessions,
-    plugins: Arc<PluginRegistry>,
-    settings: tokio::sync::watch::Receiver<Config>,
-) -> Router {
-    Router::new()
-        .route("/v1/connect", get(connect))
-        .route("/v1/files/{id}", get(files::download))
-        .with_state(Gateway {
+// Reserved local identity, never usable as the SHA-256 digest of a bearer token.
+pub(crate) const WEB_CLIENT: &str = "kira-web";
+const WEB_DIGEST: &str = "internal:kira-web";
+
+impl Gateway {
+    pub(crate) fn new(
+        inbox: Inbox,
+        platforms: PlatformSessions,
+        plugins: Arc<PluginRegistry>,
+        settings: tokio::sync::watch::Receiver<Config>,
+    ) -> Self {
+        Self {
             inbox,
             platforms,
             registrations: Arc::default(),
             plugins,
             downloads: files::Downloads::default(),
             settings,
-        })
+        }
+    }
+    pub(crate) fn router(self) -> Router {
+        Router::new()
+            .route("/v1/connect", get(connect))
+            .route("/v1/files/{id}", get(files::download))
+            .with_state(self)
+    }
+    pub(crate) async fn web_connect(self, upgrade: WebSocketUpgrade) -> Response {
+        let _lock = self.registrations.lock().await;
+        match self.inbox.authenticate(WEB_DIGEST).await {
+            Ok(Some(id)) if id == WEB_CLIENT => {}
+            Ok(None)
+                if self
+                    .inbox
+                    .issue(WEB_CLIENT, "Kira Web", WEB_DIGEST)
+                    .await
+                    .is_ok() => {}
+            _ => return StatusCode::CONFLICT.into_response(),
+        }
+        drop(_lock);
+        upgrade
+            .protocols(["kira.chat.v1"])
+            .max_message_size(1024 * 1024)
+            .on_upgrade(move |socket| {
+                connection(socket, self, WEB_CLIENT.into(), WEB_DIGEST.into())
+            })
+    }
+    pub(crate) async fn web_file(&self, id: Uuid) -> Response {
+        files::serve(self, id, WEB_CLIENT).await
+    }
 }
 
 #[derive(Deserialize)]
@@ -207,6 +239,18 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     }
     let valid_revision = |revision: &str| !revision.is_empty() && revision.len() <= 128;
     let roles = authorization.is_some();
+    if client == WEB_CLIENT
+        && (accounts.len() != 1
+            || !accounts.contains("kira")
+            || !authorization.as_ref().is_some_and(|a| a.routes.is_empty()))
+    {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"invalid_web_session"}),
+        )
+        .await;
+        return;
+    }
     let pinned = gateway.inbox.adapter_roles_required(&client).await;
     if !matches!(pinned, Ok(false)) && !roles
         || authorization.as_ref().is_some_and(|auth| {
@@ -672,6 +716,9 @@ async fn handle_event(
     if !matches!(gateway.inbox.authenticate(digest).await, Ok(Some(_)))
         || !accounts.contains(&event.account)
     {
+        return event_error("forbidden", Some(&event.external_event_id));
+    }
+    if client == WEB_CLIENT && !matches!(event.conversation.as_str(), "direct" | "group") {
         return event_error("forbidden", Some(&event.external_event_id));
     }
     if event.account.is_empty()

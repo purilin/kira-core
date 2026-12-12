@@ -1,3 +1,4 @@
+mod chat;
 mod configuration;
 mod events;
 mod google_login;
@@ -64,6 +65,8 @@ impl Credentials {
 
 #[derive(Clone)]
 pub(crate) struct AdminState {
+    gateway: crate::gateway::Gateway,
+    chat_tickets: Arc<chat::Tickets>,
     inbox: Inbox,
     platforms: PlatformSessions,
     config_path: PathBuf,
@@ -78,8 +81,7 @@ pub(crate) struct AdminState {
 }
 
 pub(crate) fn router(
-    inbox: Inbox,
-    platforms: PlatformSessions,
+    gateway: crate::gateway::Gateway,
     config_path: PathBuf,
     log_path: PathBuf,
     models: Arc<ModelCredentials>,
@@ -87,8 +89,10 @@ pub(crate) fn router(
 ) -> Result<Router, &'static str> {
     let credentials = Credentials::load()?;
     let state = AdminState {
-        inbox,
-        platforms,
+        inbox: gateway.inbox.clone(),
+        platforms: gateway.platforms.clone(),
+        gateway,
+        chat_tickets: Default::default(),
         config_path,
         log_path,
         models,
@@ -100,6 +104,9 @@ pub(crate) fn router(
         streams: Arc::new(tokio::sync::Semaphore::new(16)),
     };
     Ok(Router::new()
+        .route("/admin/v1/chat/ticket", post(chat::ticket))
+        .route("/admin/v1/chat/history", get(chat::history))
+        .route("/admin/v1/chat/files/{id}", get(chat::file))
         .route("/admin/v1/status", get(status))
         .route("/admin/v1/activity", get(observability::activity))
         .route("/admin/v1/logs", get(observability::logs))
@@ -157,6 +164,7 @@ pub(crate) fn router(
         .merge(memory_library::router())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(credentials, authorize))
+        .route("/admin/chat/socket", get(chat::connect))
         .merge(ui::router())
         .with_state(state))
 }
@@ -186,7 +194,7 @@ async fn authorize(State(keys): State<Credentials>, mut request: Request, next: 
         if !write {
             return ApiError::new(StatusCode::FORBIDDEN, "read_only").into_response();
         }
-        if request.headers().contains_key(header::ORIGIN) && !same_origin(&request) {
+        if request.headers().contains_key(header::ORIGIN) && !same_origin(request.headers()) {
             return ApiError::new(StatusCode::FORBIDDEN, "origin_rejected").into_response();
         }
     }
@@ -200,14 +208,12 @@ async fn authorize(State(keys): State<Credentials>, mut request: Request, next: 
     response
 }
 
-fn same_origin(request: &Request) -> bool {
-    let origin = request
-        .headers()
+fn same_origin(headers: &axum::http::HeaderMap) -> bool {
+    let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<axum::http::Uri>().ok());
-    let host = request
-        .headers()
+    let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
     origin.zip(host).is_some_and(|(origin, host)| {

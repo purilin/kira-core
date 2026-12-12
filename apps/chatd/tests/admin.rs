@@ -330,3 +330,166 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     }
     panic!("patched configuration did not become active");
 }
+
+#[tokio::test]
+async fn web_adapter_requires_write_ticket_and_shares_normal_event_history() {
+    use tungstenite::{Message, client::IntoClientRequest};
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("chatd.toml");
+    std::fs::write(
+        &config,
+        "[server]\nlisten='127.0.0.1:0'\n[admin]\nlisten='127.0.0.1:0'\n[storage]\npath='state.db'\n\
+         [logging]\ndirectory='logs'\n[workspace]\ndirectory='workspace'\n",
+    ).unwrap();
+    let read = "read_token_for_admin_testing_123456789";
+    let write = "write_token_for_admin_testing_123456789";
+    let mut service = Service(
+        Command::new(env!("CARGO_BIN_EXE_chatd"))
+            .args(["--config", config.to_str().unwrap(), "serve"])
+            .env_remove("CHATD_ADMIN_TOKEN")
+            .env("CHATD_ADMIN_READ_TOKEN", read)
+            .env("CHATD_ADMIN_WRITE_TOKEN", write)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let host = BufReader::new(service.0.stdout.take().unwrap())
+        .lines()
+        .nth(1)
+        .unwrap()
+        .unwrap()
+        .strip_prefix("admin_listening=")
+        .unwrap()
+        .to_string();
+    let origin = format!("http://{host}");
+    let client = Client::new();
+    let ticket = || {
+        client
+            .post(format!("{origin}/admin/v1/chat/ticket"))
+            .header(header::ORIGIN, &origin)
+    };
+    let history = || client.get(format!("{origin}/admin/v1/chat/history?room=direct"));
+    assert_eq!(
+        ticket().bearer_auth(read).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        history().bearer_auth(read).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let id = ticket()
+        .bearer_auth(write)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let connect = |source: &str| {
+        let mut req = format!("ws://{host}/admin/chat/socket")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("origin", source.parse().unwrap());
+        req.headers_mut().insert(
+            "sec-websocket-protocol",
+            format!("kira.chat.v1, ticket-{id}").parse().unwrap(),
+        );
+        tungstenite::connect(req)
+    };
+    assert!(connect("http://example.org").is_err());
+    let (mut ws, _) = connect(&origin).unwrap();
+    assert!(connect(&origin).is_err());
+    if let tungstenite::stream::MaybeTlsStream::Plain(t) = ws.get_mut() {
+        t.set_read_timeout(Some(Duration::from_secs(3))).unwrap()
+    }
+    let mut exchange = |data: Value| {
+        ws.send(Message::text(data.to_string())).unwrap();
+        serde_json::from_str::<Value>(ws.read().unwrap().to_text().unwrap()).unwrap()
+    };
+    let hello = exchange(
+        json!({"type":"hello","version":1,"accounts":["kira"],"tools":["message.send"],"authorization":{"version":1,"revision":"r1","standard":{"message.send":"guest"}}}),
+    );
+    assert_eq!(hello["client_id"], "kira-web");
+    let event = json!({"type":"event","kind":"message","account":"kira","conversation":"direct","conversation_kind":"direct","actor":"owner","external_event_id":"web-1","content":{"text":"你好！"}});
+    let receipt = exchange(event.clone());
+    assert_eq!(receipt["type"], "receipt");
+    assert_eq!(receipt, exchange(event.clone()));
+    let mut other = event.clone();
+    other["conversation"] = json!("other");
+    other["external_event_id"] = json!("out-of-scope");
+    assert_eq!(exchange(other)["code"], "forbidden");
+    let page = history()
+        .bearer_auth(write)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(page["entries"][0]["text"], "你好！");
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    let mut edited = event.clone();
+    edited["external_event_id"] = json!("edit-1");
+    edited["kind"] = json!("message.edit");
+    edited["relates_to"] = json!("web-1");
+    edited["content"] = json!({"text":"改过的内容"});
+    assert_eq!(exchange(edited)["type"], "receipt");
+    let mut reply = event.clone();
+    reply["external_event_id"] = json!("reply-2");
+    reply["content"] = json!({"text":"收到","reply_to":"edit-1"});
+    assert_eq!(exchange(reply)["type"], "receipt");
+
+    let page = history()
+        .bearer_auth(write)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["reply_to"], "edit-1");
+    assert_eq!(entries[1]["edited_from"], "web-1");
+    assert_eq!(entries[1]["text"], "改过的内容");
+
+    let mut retract = event;
+    retract["kind"] = json!("message.retract");
+    retract["external_event_id"] = json!("remove-1");
+    retract["relates_to"] = json!("web-1");
+    retract["content"] = json!({});
+    assert_eq!(exchange(retract)["type"], "receipt");
+    let page = history()
+        .bearer_auth(write)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["entries"][0]["text"], "收到");
+
+    for (params, expected) in [
+        ("room=group", StatusCode::OK),
+        ("room=other", StatusCode::BAD_REQUEST),
+        ("room=direct&before=oops", StatusCode::BAD_REQUEST),
+    ] {
+        let response = client
+            .get(format!("{origin}/admin/v1/chat/history?{params}"))
+            .bearer_auth(write)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["entries"],
+                json!([])
+            );
+        }
+    }
+}

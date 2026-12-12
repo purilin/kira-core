@@ -29,6 +29,7 @@ function button(text, className, onClick) {
 
 const views = {
   overview: ["运行概览", "查看聊天活动与平台连接。"],
+  chat: ["聊天体验", "通过内置网页适配器连接 Kira。"],
   logs: ["运行日志", "按时间和模块查看近期运行记录。"],
   turns: ["回合调试", "从入站事件追踪模型回合、工具调用与平台动作。"],
   memories: ["记忆库", "按平台和会话查看情景、事实和聊天记录。"],
@@ -204,11 +205,13 @@ function updateConnection() {
 }
 
 function showView() {
+  document.body.dataset.view = state.view;
+  document.body.classList.toggle("signed-in",Boolean(state.config));
   const [title, summary] = views[state.view];
   $("breadcrumb").textContent = title;
   $("page-title").textContent = title;
   $("page-summary").textContent = summary;
-  for (const link of document.querySelectorAll("[data-view]")) {
+  for (const link of document.querySelectorAll("a[data-view]")) {
     if (link.dataset.view === state.view) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
@@ -235,6 +238,7 @@ function loadView() {
   showView();
   if (!state.config) return;
   if (state.view === "overview") showOverview();
+  else if (state.view === "chat") chatPanel.open();
   else if (state.view === "logs") showLogs();
   else if (state.view === "turns") {
     showTurnScopes();
@@ -299,6 +303,7 @@ async function connect(token, remember, current = () => !state.config) {
     ]);
     if (!current()) return;
     resetMemoryConsole();
+    chatPanel.reset();
     resetOperations();
     rememberToken(remember ? token : "");
     state.token = token;
@@ -324,6 +329,7 @@ function applyConfig(response, reset = false) {
 
 $("disconnect").addEventListener("click", () => {
   if (state.saving || mustDiscard()) return;
+  chatPanel.reset();
   rememberToken("");
   state.token = "";
   resetOperations();
@@ -1171,7 +1177,8 @@ $("refresh").addEventListener("click", async () => {
       if (state.token !== token) return;
       applyConfig(response);
       renderSettings();
-    } else if (state.view === "overview") await showOverview();
+    } else if (state.view === "chat") await chatPanel.refresh();
+    else if (state.view === "overview") await showOverview();
     else if (state.view === "turns") await loadTurns();
     else if (state.view === "logs") await showLogs();
     else if (leaveMemoryEditor()) await loadMemoryConsole(state.view, true);
@@ -1192,6 +1199,7 @@ $("modified-only").addEventListener("change", renderSettings);
 $("theme").addEventListener("click", () => {
   const dark = document.documentElement.dataset.theme !== "dark";
   document.documentElement.dataset.theme = dark ? "dark" : "light";
+  try { localStorage.setItem("kira-theme",document.documentElement.dataset.theme); } catch {}
   $("theme").replaceChildren(icon(dark ? "sun" : "moon"));
   $("theme").setAttribute("aria-pressed", String(dark));
   window.dispatchEvent(new Event("console-theme"));

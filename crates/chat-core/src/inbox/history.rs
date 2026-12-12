@@ -263,6 +263,19 @@ impl Inbox {
                 "text": &text[..text_end], "text_truncated": text.len() > text_end,
                 "attachments": attachments
             });
+            // Edits refer to the original message even after subsequent revisions.
+            for (field, reference) in [
+                ("reply_to", &content["reply_to"]),
+                ("edited_from", &payload["relates_to"]),
+            ] {
+                if (field == "reply_to" || payload["kind"] == "message.edit")
+                    && let Some(id) = reference
+                        .as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 256)
+                {
+                    entry[field] = serde_json::json!(id);
+                }
+            }
             if payload["kind"] == "interaction" {
                 entry["kind"] = serde_json::json!("interaction");
                 entry["interaction"] = crate::event::interaction_description(content);

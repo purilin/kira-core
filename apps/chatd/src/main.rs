@@ -310,11 +310,11 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         credentials.clone(),
     );
     tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools.search_configured()));
+    let gateway = gateway::Gateway::new(inbox.clone(), platforms, plugins, settings.clone());
     let admin = match config.admin.listen {
         Some(address) => {
             let router = admin::router(
-                inbox.clone(),
-                platforms.clone(),
+                gateway.clone(),
                 paths.config.clone(),
                 paths.logs.clone(),
                 credentials.clone(),
@@ -333,7 +333,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         }
     };
     tokio::pin!(admin_server);
-    let router = gateway::router(inbox.clone(), platforms, plugins, settings.clone());
+    let router = gateway.router();
     let tools_search_configured = tools.search_configured();
     let worker = worker::run(inbox, tools, settings, credentials.subscribe());
     tokio::pin!(worker);

@@ -9,44 +9,33 @@ use axum::{
 };
 
 pub(super) fn router() -> Router<AdminState> {
-    Router::new()
+    const CSS: &str = "text/css; charset=utf-8";
+    const JS: &str = "text/javascript; charset=utf-8";
+    let mut router = Router::new()
         .route("/", get(|| async { Redirect::temporary("/admin/") }))
         .route("/admin", get(|| async { Redirect::temporary("/admin/") }))
         .route(
             "/admin/",
             get(|| async { asset("text/html; charset=utf-8", include_str!("ui/index.html")) }),
-        )
-        .route(
-            "/admin/console.css",
-            get(|| async { asset("text/css; charset=utf-8", include_str!("ui/console.css")) }),
-        )
-        .route(
-            "/admin/memory.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("ui/memory.js"),
-                )
-            }),
-        )
-        .route(
-            "/admin/operations.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("ui/operations.js"),
-                )
-            }),
-        )
-        .route(
-            "/admin/console.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("ui/console.js"),
-                )
-            }),
-        )
+        );
+    for (path, mime, content) in [
+        ("/admin/console.css", CSS, include_str!("ui/console.css")),
+        ("/admin/design.css", CSS, include_str!("ui/design.css")),
+        ("/admin/chat.css", CSS, include_str!("ui/chat.css")),
+        ("/admin/console.js", JS, include_str!("ui/console.js")),
+        ("/admin/memory.js", JS, include_str!("ui/memory.js")),
+        ("/admin/operations.js", JS, include_str!("ui/operations.js")),
+        (
+            "/admin/web-adapter.js",
+            JS,
+            include_str!("ui/web-adapter.js"),
+        ),
+        ("/admin/chat.js", JS, include_str!("ui/chat.js")),
+        ("/admin/navigation.js", JS, include_str!("ui/navigation.js")),
+    ] {
+        router = router.route(path, get(move || async move { asset(mime, content) }));
+    }
+    router
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
@@ -58,7 +47,7 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
             (header::REFERRER_POLICY, "no-referrer"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             ),
         ],
         body,

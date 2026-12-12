@@ -70,6 +70,10 @@ pub(super) async fn download(
     let Ok(Some(client)) = gateway.inbox.authenticate(&crate::digest(token)).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    serve(&gateway, id, &client).await
+}
+
+pub(super) async fn serve(gateway: &Gateway, id: Uuid, client: &str) -> Response {
     let value = gateway
         .downloads
         .0
@@ -81,7 +85,7 @@ pub(super) async fn download(
     let Some((session, bytes)) = value else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if gateway.platforms.current(&client, session).await.is_none() {
+    if gateway.platforms.current(client, session).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     Response::builder()

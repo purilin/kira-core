@@ -412,10 +412,18 @@ function renderChart(points, selected, change) {
   }
   for (const [key, variable] of [["received", "--chart-received"], ["sent", "--chart-sent"]]) {
     context.strokeStyle = style.getPropertyValue(variable).trim();
+    context.lineJoin = "round";
     context.lineWidth = 3;
     context.beginPath();
     points.forEach((point, index) => context.lineTo(x(index), y(point[key])));
     context.stroke();
+    context.lineTo(x(points.length-1), y(0));
+    context.lineTo(x(0), y(0));
+    const shade = context.createLinearGradient(0, plot.y, 0, y(0));
+    shade.addColorStop(0, context.strokeStyle + "38");
+    shade.addColorStop(1, context.strokeStyle + "00");
+    context.fillStyle = shade;
+    context.fill();
     if (selected != null && points[selected]) {
       context.fillStyle = context.strokeStyle;
       context.beginPath();
@@ -430,10 +438,19 @@ function renderChart(points, selected, change) {
     context.fillText(zonedTime(points[i].start_ms, dates ? { month: "numeric", day: "numeric" } :
       { hour: "2-digit", minute: "2-digit" }), x(i), 228);
   }
-  canvas.addEventListener("click", event => {
+  function pointAt(event) {
     const bounds = canvas.getBoundingClientRect();
     const index = Math.round(((event.clientX - bounds.left) / bounds.width * canvas.width - plot.x) /
       plot.width * (points.length - 1));
+    return index;
+  }
+  canvas.addEventListener("pointermove", event => {
+    const point = points[pointAt(event)];
+    canvas.title = point ? zonedTime(point.start_ms, dates ? {month:"numeric", day:"numeric"} : {hour:"2-digit",minute:"2-digit"}) +
+      " · 收到 " + point.received + " · 发出 " + point.sent : "";
+  });
+  canvas.addEventListener("click", event => {
+    const index = pointAt(event);
     if (points[index]) change(index);
   });
   return canvas;
@@ -464,11 +481,12 @@ async function showOverview() {
   const stats = el("div", "stats");
   if (overview.status === "fulfilled") {
     const [{ data: status }, { data: budget }, { data: adapters }] = overview.value;
-    for (const [label, count] of [["待处理事件", status.unread_count],
-      ["待发送 / 等待确认", status.queued_actions + " / " + status.in_flight_actions],
-      ["今日模型调用", budget.used + " / " + budget.limit], ["在线适配器", adapters.items.length]]) {
+    for (const [label, count, symbol] of [["待处理事件", status.unread_count, "inbox"],
+      ["待发送 / 等待确认", status.queued_actions + " / " + status.in_flight_actions, "send"],
+      ["今日模型调用", budget.used + " / " + budget.limit, "spark"], ["在线适配器", adapters.items.length, "network"]]) {
       const card = el("section", "card stat");
       card.append(el("p", "", label), el("strong", "", count));
+      card.firstChild.prepend(icon(symbol));
       if (label === "今日模型调用") card.append(el("small", "", `主动 ${budget.proactive_used} / ${budget.proactive_limit} · 其中巡检 ${budget.observation_used} / ${budget.observation_limit}`));
       stats.append(card);
     }

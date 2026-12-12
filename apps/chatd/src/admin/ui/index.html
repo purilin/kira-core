@@ -5,10 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Kira Core 管理台</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/admin/console.css">
   <script src="/admin/console.js" defer></script>
   <script src="/admin/memory.js" defer></script>
   <script src="/admin/operations.js" defer></script>
+  <link rel="stylesheet" href="/admin/design.css">
+  <link rel="stylesheet" href="/admin/chat.css">
+  <script src="/admin/web-adapter.js" defer></script>
+  <script src="/admin/chat.js" defer></script>
+  <script src="/admin/navigation.js" defer></script>
 </head>
 <body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -33,17 +39,57 @@
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
   <symbol id="i-logout" viewBox="0 0 24 24"><path d="M12 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h7m4-12 5 5-5 5m-7-5h12"/></symbol>
+  <symbol id="i-bubble" viewBox="0 0 24 24"><path d="M5 18a9 9 0 1 1 4 2.4L3 22z"/><path d="M8 11.5h.1m3.9 0h.1m3.9 0h.1" stroke-width="2.4"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h12"/></symbol>
+  <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m20 12-8 8A6 6 0 1 1 3.5 11.5l8-8a4 4 0 1 1 5.7 5.7l-8 8a2 2 0 0 1-2.9-2.9L14 6.5"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 19 5-5 3 2 5-6 4 5"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="m12 20 0-16m-7 7 7-7 7 7"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="m5 13-1-1a2 2 0 0 0-3 3l4 4c6 6 15 1 15-5V8a1.5 1.5 0 0 0-3 0v3-6a1.5 1.5 0 0 0-3 0v5-7a1.5 1.5 0 0 0-3 0v7-5a1.5 1.5 0 0 0-3 0v10z"/></symbol>
+  <symbol id="i-reply" viewBox="0 0 24 24"><path d="M10 5 3 12l7 7v-4c6 0 8 0 11 4 0-8-4-10-11-10z"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 16 13-13 4 4-13 13-5 1zM14 6l4 4"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 10h12a5 5 0 1 1 0 10H8M9 4l-6 6 6 6"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M14 4v16"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a7 6 0 0 1 7-6h2a7 6 0 0 1 7 6v2"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3 13 6 5h12l3 8v6H3zM3 13h5l1 3h6l1-3h5"/></symbol>
+  <symbol id="kira-face" viewBox="0 0 100 96">
+    <path fill="#6353b5" d="M11 39Q7 2 16 4Q22 3 40 17Q51 15 61 17Q81 1 86 5Q92 9 89 40Q98 53 94 68Q89 91 50 91T6 68Q2 52 11 39"/>
+    <path fill="#c4b9ff" d="M15 40Q12 8 17 9Q22 8 39 22Q50 19 62 22Q82 6 84 10Q87 14 85 41Q94 54 90 67Q85 87 50 87T10 67Q6 54 15 40"/>
+    <path fill="#ffdbdf" d="M21 34 20 17 32 26ZM79 34 80 17 68 26Z"/>
+    <path fill="#faf9ff" d="M13 62C10 42 30 30 44 39Q50 43 56 39C70 29 90 44 87 62Q84 84 50 84T13 62"/>
+    <g fill="#343054"><ellipse cx="33" cy="55" rx="3.5" ry="5"/><ellipse cx="67" cy="55" rx="3.5" ry="5"/></g>
+    <path fill="none" stroke="#343054" stroke-linecap="round" stroke-width="3" d="M43 62q3 7 7 0 4 7 7 0"/>
+    <g fill="#ffb9b9"><ellipse cx="24" cy="64" rx="5.5" ry="3"/><ellipse cx="76" cy="64" rx="5.5" ry="3"/></g>
+    <path fill="#fff4aa" stroke="#7656ad" stroke-width="2" d="m75 22 2-8 3 8 8 3-8 3-3 8-2-8-8-3z"/>
+  </symbol>
+  <symbol id="kira-scene" viewBox="0 0 340 170">
+    <ellipse cx="165" cy="90" rx="142" ry="41" fill="none" stroke="#aca0eb" stroke-width="1.5" stroke-dasharray="4 6" transform="rotate(-15 165 90)"/>
+    <circle cx="177" cy="87" r="76" fill="#b9adff" opacity=".3"/>
+    <path d="M224 110q40-5 29-28t15-16q23 15-6 47-8 9-31 13" stroke="#6956b0" fill="#c4b9ff" stroke-width="4"/>
+    <path d="M127 126c-5-30 13-50 56-50s64 20 53 55" fill="#c4b9ff" stroke="#6956b0" stroke-width="4"/>
+    <use href="#kira-face" x="102" y="7" width="130" height="124" transform="rotate(-6 167 72)"/>
+    <path fill="#fff" stroke="#7d6cc6" stroke-width="3" d="M89 129q-2-17 17-16l126 2q17-5 22 12 36-5 30 12-2 10-26 10H88q-28 0-28-12 0-14 29-8Z"/>
+    <g fill="#faf9ff" stroke="#6956b0" stroke-width="3"><rect x="122" y="111" width="29" height="21" rx="10.5"/><rect x="182" y="111" width="29" height="21" rx="10.5"/></g>
+    <path fill="#ffde88" stroke="#c18c40" stroke-width="1.5" d="m69 42 5-14 5 14 14 5-14 5-5 14-5-14-14-5zM289 87l3-9 3 9 9 3-9 3-3 9-3-9-9-3z"/>
+    <circle cx="49" cy="100" r="6" fill="#aea4ee"/><circle cx="250" cy="29" r="5" fill="#ffc1bd"/>
+    <path d="M40 71h10m-5-5v10m227-32h14m-7-7v14M97 89h12m-6-6v12" stroke="#9885e7" stroke-linecap="round" stroke-width="3"/>
+  </symbol>
 </svg>
+<button id="nav-shade" aria-label="关闭导航" hidden></button>
 <div class="shell">
   <aside class="sidebar" aria-label="主导航">
     <a class="brand" href="#overview">
-      <span class="brand-mark"><svg class="icon"><use href="#i-spark"/></svg></span>
-      <span><strong>Kira Core</strong><small>本地管理台</small></span>
+      <svg class="brand-cat" aria-hidden="true"><use href="#kira-face"/></svg>
+      <span><strong>Kira Core</strong><small>Console</small></span>
     </a>
     <nav class="navigation">
+      <span>工作台</span>
       <a href="#overview" data-view="overview"><svg class="icon"><use href="#i-grid"/></svg>运行概览</a>
+      <a href="#chat" data-view="chat"><svg class="icon"><use href="#i-bubble"/></svg>聊天体验<span id="chat-alert" hidden></span></a>
+      <span>诊断</span>
       <a href="#logs" data-view="logs"><svg class="icon"><use href="#i-terminal"/></svg>运行日志</a>
       <a href="#turns" data-view="turns"><svg class="icon"><use href="#i-trace"/></svg>回合调试</a>
+      <span>管理</span>
       <a href="#memories" data-view="memories"><svg class="icon"><use href="#i-stack"/></svg>记忆库</a>
       <a href="#relationships" data-view="relationships"><svg class="icon"><use href="#i-network"/></svg>关系图谱</a>
       <a href="#settings" data-view="settings"><svg class="icon"><use href="#i-sliders"/></svg>配置</a>
@@ -58,8 +104,9 @@
   </aside>
   <div class="workspace">
     <header class="topbar">
-      <div class="breadcrumb"><span>管理台</span><svg class="icon"><use href="#i-chevron"/></svg><strong id="breadcrumb">配置</strong></div>
+      <div class="breadcrumb"><button class="icon-button" type="button" id="menu-open" aria-label="打开导航" aria-expanded="false"><svg class="icon"><use href="#i-menu"/></svg></button><span>Kira Core</span><svg class="icon"><use href="#i-chevron"/></svg><strong id="breadcrumb">配置</strong></div>
       <div class="toolbar">
+        <button id="quick-open" type="button" aria-label="快速查找"><svg class="icon"><use href="#i-search"/></svg><span>快速查找</span><kbd>Ctrl K</kbd></button>
         <button id="access-badge" type="button" class="badge neutral" title="管理接口令牌"><span class="status-dot"></span>未连接</button>
         <button id="refresh" class="icon-button" type="button" title="刷新数据" aria-label="刷新数据"><svg class="icon"><use href="#i-refresh"/></svg></button>
         <button id="theme" class="icon-button" type="button" title="切换主题" aria-label="切换主题"><svg class="icon"><use href="#i-moon"/></svg></button>
@@ -68,6 +115,8 @@
     <main id="main" tabindex="-1">
       <div class="page-intro">
         <div><h1 id="page-title">配置</h1><p id="page-summary">管理模型、回复节奏和记忆行为。</p></div>
+        <a href="#chat" class="button primary" id="try-chat"><svg class="icon"><use href="#i-bubble"/></svg>开始聊天</a>
+        <svg class="art intro-art" aria-hidden="true"><use href="#kira-scene"/></svg>
       </div>
       <p id="notice" class="notice" role="status" hidden></p>
       <section id="disconnected" class="empty card">
@@ -98,6 +147,87 @@
           </div>
         </div>
       </section>
+      <section id="chat-view" hidden>
+        <div class="card empty" id="chat-readonly" hidden><h2>需要读写权限</h2><p>聊天会向 Core 写入真实消息，请切换管理令牌。</p></div>
+        <div id="chat-layout">
+          <section class="card chat-board" aria-label="聊天">
+            <header class="chat-top">
+              <svg class="chat-avatar" aria-hidden="true"><use href="#kira-face"/></svg>
+              <div class="chat-title">
+                <h2 id="chat-title">Kira</h2>
+                <button type="button" id="chat-connection"></button>
+              </div>
+              <div class="segment" aria-label="会话">
+                <button id="chat-direct" aria-pressed="true">私聊</button>
+                <button id="chat-group" aria-pressed="false">群聊</button>
+              </div>
+              <button class="icon-button" id="chat-panel-toggle" aria-label="场景和事件流" title="场景和事件流" aria-controls="chat-side"><svg class="icon"><use href="#i-panel"/></svg></button>
+            </header>
+            <div id="chat-scroll">
+              <button class="button secondary small" id="chat-older" hidden>更早的消息</button>
+              <div id="chat-welcome">
+                <svg class="art" aria-hidden="true"><use href="#kira-scene"/></svg>
+                <h2>和 Kira 聊聊</h2>
+                <p>发一条消息，或选个话题试试。</p>
+                <div class="chat-starters">
+                  <button class="button secondary" data-prompt="最近有没有什么让你开心的小事？"><svg class="icon"><use href="#i-spark"/></svg>聊聊近况</button>
+                  <button class="button secondary" data-prompt="你能通过平台工具看看这个会话里都有谁吗？"><svg class="icon"><use href="#i-network"/></svg>看看成员</button>
+                </div>
+              </div>
+              <div id="chat-messages" role="log" aria-label="消息列表"></div>
+            </div>
+            <button class="button secondary small" id="chat-new" hidden>查看新消息 ↓</button>
+            <div class="chat-foot">
+              <div id="chat-tip" role="status" hidden></div>
+              <div id="chat-composer">
+                <div id="chat-context" hidden></div>
+                <textarea id="chat-input" rows="2" maxlength="8000" placeholder="给 Kira 发消息…" aria-label="消息内容"></textarea>
+                <div class="chat-tools">
+                  <input type="file" id="chat-picker" hidden>
+                  <button class="icon-button" id="chat-image" title="发送图片" aria-label="发送图片"><svg class="icon"><use href="#i-image"/></svg></button>
+                  <button class="icon-button" id="chat-file" title="添加文件" aria-label="添加文件"><svg class="icon"><use href="#i-paperclip"/></svg></button>
+                  <button class="icon-button" id="chat-poke" title="拍一拍 Kira" aria-label="拍一拍 Kira"><svg class="icon"><use href="#i-wave"/></svg></button>
+                  <button class="button small" id="chat-mention" aria-pressed="false" hidden>@Kira</button>
+                  <span id="chat-hint">Enter 发送</span>
+                  <button class="button primary" type="button" id="chat-send" title="发送" aria-label="发送" disabled><svg class="icon"><use href="#i-send"/></svg></button>
+                </div>
+              </div>
+              <p class="chat-disclaimer">消息会写入真实历史，处理时使用当前模型额度。<a id="chat-model" href="#settings"></a></p>
+            </div>
+          </section>
+          <aside class="card" id="chat-side">
+            <div class="segment">
+              <button id="chat-scene-tab" aria-pressed="true">场景设置</button>
+              <button id="chat-trace-tab" aria-pressed="false">事件流 <span id="chat-count">0</span></button>
+            </div>
+            <div id="chat-scene">
+              <h3>发言身份</h3>
+              <div id="chat-actors"></div>
+              <label for="chat-role">用户权限</label>
+              <select id="chat-role" class="field-input">
+                <option value="guest">访客</option><option value="user">普通用户</option><option value="admin">管理员</option>
+              </select>
+              <p id="chat-role-info"></p>
+              <label for="chat-delivery">投递方式</label>
+              <select id="chat-delivery" class="field-input">
+                <option value="interactive">正常对话</option><option value="immediate">即时处理</option><option value="wake">明确唤醒</option><option value="background">后台消息</option>
+              </select>
+              <p id="chat-delivery-info"></p>
+              <div class="chat-examples">
+                <h3>试试平台能力</h3>
+                <button data-prompt="请用平台的 room.info 查询当前会话，告诉我有哪些成员。"><svg class="icon"><use href="#i-network"/></svg>查询会话成员</button>
+                <button data-prompt="请用平台的 message.react 给我这条消息点一个赞。"><svg class="icon"><use href="#i-spark"/></svg>用表情回应消息</button>
+                <button data-prompt="请从工作区发一个可以分享的文件给我。"><svg class="icon"><use href="#i-paperclip"/></svg>接收工作区文件</button>
+              </div>
+              <details class="chat-notes"><summary>接入说明</summary><p>当前标签页就是一个适配器。刷新后可查看已收发的文字与附件摘要，附件原件、表情和角色设置只在当前页面有效。同一时间只有一个网页适配器在线。</p><p>引用、编辑、撤回可在消息旁操作。点击收件编号查看回合。</p></details>
+            </div>
+            <div id="chat-trace" hidden>
+              <p>本页两个会话的最近 60 个收发事件</p>
+              <div id="chat-frames"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
       <section id="overview-view" hidden></section>
       <section id="logs-view" hidden></section>
       <section id="memories-view" hidden></section>
@@ -124,14 +254,19 @@
     </main>
   </div>
 </div>
+<dialog id="quick" aria-label="快速查找">
+  <div class="quick-input"><svg class="icon"><use href="#i-search"/></svg><input id="quick-query" type="search" aria-label="搜索页面或设置" placeholder="搜索页面或设置…" autocomplete="off"><button id="quick-close" class="icon-button" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div>
+  <div id="quick-results"></div>
+</dialog>
 <dialog id="connect-dialog" aria-labelledby="connect-title">
   <form id="connect-form" method="dialog">
     <div class="dialog-heading">
       <span class="empty-icon"><svg class="icon"><use href="#i-key"/></svg></span>
       <button class="icon-button" type="button" id="close-connect" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-    <h2 id="connect-title">连接管理接口</h2>
-    <p>输入管理令牌以连接此实例。</p>
+    <svg class="art login-art" aria-hidden="true"><use href="#kira-scene"/></svg>
+    <h2 id="connect-title">连接 Kira Core</h2>
+    <p>输入管理令牌，进入你的本地管理台。</p>
     <label for="token">管理令牌</label>
     <input type="password" id="token" autocomplete="off" required>
     <label class="remember-login"><input type="checkbox" id="remember-token" checked> 在此浏览器保持登录</label>
