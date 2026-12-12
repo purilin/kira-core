@@ -438,11 +438,11 @@ impl Inbox {
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE contact_thoughts SET consumed=1
-            WHERE consumed=0 AND expires_ms<=?2 AND source_seq IN (
-                SELECT e.seq FROM events e JOIN memory_jobs j
+            WHERE consumed=0 AND expires_ms<=?2 AND EXISTS (
+                SELECT 1 FROM events e JOIN memory_jobs j
                   ON j.client_id=e.client_id AND j.account=e.account
-                  AND j.conversation=e.payload ->> '$.conversation'
-                WHERE j.job_id=?1)",
+                  AND j.conversation=json_extract(e.payload,'$.conversation')
+                WHERE j.job_id=?1 AND e.seq=contact_thoughts.source_seq)",
         )
         .bind(id)
         .bind(now_ms)
@@ -462,6 +462,17 @@ impl Inbox {
 }
 
 impl Inbox {
+    /// Cheap read-only gate before constructing a model client or claiming a writer.
+    /// The actual claim rechecks eligibility inside its transaction.
+    pub async fn semantic_work_due(&self, now_ms: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_jobs j
+          WHERE processed_seq>semantic_seq AND attempts<3 AND through_seq=processed_seq
+            AND next_attempt_ms<=?1 AND lease_until_ms<=?1
+            AND NOT EXISTS(SELECT 1 FROM blocked_conversations b
+              WHERE (b.client_id,b.account,b.conversation)=(j.client_id,j.account,j.conversation)))")
+            .bind(now_ms).fetch_one(&self.0).await
+    }
+
     pub async fn claim_semantic_memory(
         &self,
         now_ms: i64,
@@ -506,7 +517,7 @@ impl Inbox {
                  FROM turn_events t JOIN tool_calls call ON call.event_seq=t.turn_id
                  WHERE t.event_seq=e.seq)
              FROM events e JOIN memory_jobs j ON j.job_id=?1
-             WHERE e.client_id=j.client_id AND e.account=j.account AND e.payload ->> '$.conversation'=j.conversation
+             WHERE e.client_id=j.client_id AND e.account=j.account AND json_extract(e.payload,'$.conversation')=j.conversation
                AND e.seq>?2 AND e.seq<=?3
                AND (EXISTS (SELECT 1 FROM turn_events t WHERE t.event_seq=e.seq)
                     OR (NOT ?4 AND e.payload ->> '$.conversation_kind'='group'

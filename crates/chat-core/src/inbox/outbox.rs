@@ -9,6 +9,8 @@ use std::time::Duration;
 // Includes authorization, transfer (up to 120s), dispatch and receipt persistence.
 const ACTION_LEASE_MS: i64 = 300_000;
 
+// Unary + removes SQLite TEXT affinity without coercing the value. It lets the
+// three JSON expressions seek the existing sent_message_scope index.
 const OUTBOX_TIMING: &str = "WITH pending AS MATERIALIZED (
                 SELECT a.*, trigger.client_id, trigger.account,
                     trigger.payload ->> '$.conversation' AS conversation,
@@ -26,10 +28,10 @@ const OUTBOX_TIMING: &str = "WITH pending AS MATERIALIZED (
                     THEN max(a.enqueued_ms, COALESCE((
                         SELECT max(prior.completed_ms) FROM actions prior
                         WHERE prior.status='succeeded' AND prior.action_id<a.action_id
-                          AND prior.payload ->> '$.tool' IS NULL
-                          AND prior.payload ->> '$.client_id'=a.client_id
-                          AND prior.payload ->> '$.account'=a.account
-                          AND prior.payload ->> '$.conversation'=a.conversation
+                          AND json_extract(prior.payload,'$.tool') IS NULL
+                          AND json_extract(prior.payload,'$.client_id')=+a.client_id
+                          AND json_extract(prior.payload,'$.account')=+a.account
+                          AND json_extract(prior.payload,'$.conversation')=+a.conversation
                     ), 0)) + min(2500, 800 + 30 * length(a.payload ->> '$.text'))
                     ELSE 0 END AS ready_ms
                 FROM pending a

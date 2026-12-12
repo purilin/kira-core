@@ -11,13 +11,23 @@ impl Inbox {
         recover: bool,
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
-            "WITH scoped_events AS (
+            // Only project the last N participant entries and intervening actions.
+            // Synthetic contact events contribute outgoing messages but cannot
+            // count towards the N-entry cutoff. Position is processing order.
+            "WITH room AS MATERIALIZED (
+                SELECT id FROM history_rooms WHERE client_id=?1 AND account=?2 AND room=?3
+             ), scoped_events AS MATERIALIZED (
                 SELECT te.rowid AS position, te.turn_id,
                     json_set(e.projected_payload, '$.source_seq', e.seq, '$.received_ms', e.received_ms) AS payload,
                     e.seq, e.received_ms
-                FROM events_model_projection e JOIN turn_events te ON te.event_seq = e.seq
-                WHERE e.client_id = ?1 AND e.account = ?2 AND json_extract(e.payload, '$.conversation') = ?3
-                  AND te.turn_id != ?4
+                FROM turn_events te CROSS JOIN events_model_projection e ON te.event_seq = e.seq
+                WHERE te.history_room=(SELECT id FROM room) AND te.turn_id<>?4
+                  AND te.rowid>=COALESCE((
+                    SELECT t.rowid FROM turn_events t
+                    WHERE t.history_room=(SELECT id FROM room) AND t.turn_id<>?4
+                      AND NOT EXISTS (SELECT 1 FROM contact_claims c WHERE c.event_seq=t.turn_id)
+                    ORDER BY t.rowid DESC LIMIT 1 OFFSET (?5-1)
+                  ),0)
              ), timeline AS (
                  SELECT position, 0 AS outgoing, 0 AS step_no, 0 AS ordinal,
                     CASE WHEN ?6 AND received_ms>=?7 AND seq<?4
@@ -33,11 +43,11 @@ impl Inbox {
                         )
                     THEN json_set(payload,'$.recovery_candidate',json('true')) ELSE payload END AS payload
                  FROM scoped_events
-                 WHERE turn_id NOT IN (SELECT event_seq FROM contact_claims)
+                 WHERE NOT EXISTS (SELECT 1 FROM contact_claims c WHERE c.event_seq=scoped_events.turn_id)
                  UNION ALL
                  SELECT s.position, 1, a.step_no, a.ordinal, json_set(a.payload, '$.completed_ms', a.completed_ms, '$.status', a.status, '$.sent', json(a.result_data))
                  FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s
-                 JOIN actions a ON a.event_seq = s.turn_id
+                 CROSS JOIN actions a ON a.event_seq = s.turn_id
                  WHERE a.status IN ('succeeded','pending','in_flight','rejected','unknown') AND json_extract(a.payload, '$.tool') IS NULL
                  UNION ALL
                  SELECT s.position, 2, a.step_no, a.ordinal,
@@ -48,7 +58,7 @@ impl Inbox {
                             json_extract(a.payload, '$.client_id') LIKE 'plugin:%'
                             OR g.tool IS NOT NULL OR local.tool IS NOT NULL) THEN json(a.result_data) END)
                  FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s
-                 JOIN actions a ON a.event_seq = s.turn_id
+                 CROSS JOIN actions a ON a.event_seq = s.turn_id
                  LEFT JOIN tool_grants g ON g.from_client = ?1 AND g.from_account = ?2 AND g.from_conversation = ?3
                     AND g.to_client = json_extract(a.payload, '$.client_id')
                     AND g.to_account = json_extract(a.payload, '$.account')
@@ -138,13 +148,15 @@ impl Inbox {
             None => (i64::MAX, i64::MAX),
         };
         let limit = filters.limit.unwrap_or(8).clamp(1, 20);
+        // Match the expression index exactly. Unary + aligns the two UNION arms'
+        // affinities so SQLite can merge ordered results and stop after one page.
         let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-            "WITH scoped AS (
+            "WITH scoped AS NOT MATERIALIZED (
                SELECT seq, external_id, received_ms, payload FROM events
                WHERE client_id = ?1 AND account = ?2
-                 AND payload ->> '$.conversation' = ?3
+                 AND json_extract(payload,'$.conversation') = ?3 AND seq<=?4
              ), timeline AS (
-               SELECT e.seq, 0 AS action, e.received_ms, e.payload
+               SELECT e.seq, 0 AS action, +e.received_ms AS received_ms, +e.payload AS payload
                FROM scoped e
                WHERE e.payload ->> '$.kind' IN ('message', 'message.edit', 'attachment', 'interaction')
                  AND (e.payload ->> '$.kind' != 'message.edit' OR EXISTS (
@@ -153,9 +165,9 @@ impl Inbox {
                  ))
                  AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources invalid WHERE invalid.seq = e.seq)
                UNION ALL
-               SELECT e.seq, a.action_id, COALESCE(a.completed_ms, e.received_ms),
+               SELECT e.seq, +a.action_id, COALESCE(a.completed_ms, e.received_ms),
                    json_object('actor','assistant','confirmed',a.completed_ms IS NOT NULL,'sent',json(a.result_data),'content',json_object('text',a.payload ->> '$.text'))
-               FROM actions a JOIN scoped e ON e.seq = a.event_seq
+               FROM scoped e CROSS JOIN actions a ON e.seq = a.event_seq
                WHERE a.status = 'succeeded' AND a.payload ->> '$.tool' IS NULL
              )
              SELECT seq, action, received_ms, payload FROM timeline

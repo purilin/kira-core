@@ -73,7 +73,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 34 {
+        if version > 35 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -352,6 +352,14 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
             sqlx::query("PRAGMA user_version = 34")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 35 {
+            sqlx::raw_sql(include_str!("../migrations/0035_room_history.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("PRAGMA user_version = 35")
                 .execute(&mut *transaction)
                 .await?;
         }

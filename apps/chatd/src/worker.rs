@@ -82,7 +82,13 @@ async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Resu
         .run_local_maintenance(now_ms)
         .await
         .map_err(|e| e.to_string())?;
-    if config.memory.semantic_calls_per_day == 0 || config.model.name.trim().is_empty() {
+    if config.memory.semantic_calls_per_day == 0
+        || config.model.name.trim().is_empty()
+        || !inbox
+            .semantic_work_due(now_ms)
+            .await
+            .map_err(|e| e.to_string())?
+    {
         return Ok(());
     }
     let Ok(driver) = RigDriver::from_settings_with_google_auth(&config.model, auth) else {
@@ -113,18 +119,33 @@ async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Resu
 async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Receiver<Config>) {
     loop {
         let attention = settings.borrow_and_update().attention.clone();
-        match run_outbox_once(inbox, tools, &attention, |action| tools.dispatch(action)).await {
+        let failed = match run_outbox_once(inbox, tools, &attention, |action| {
+            tools.dispatch(action)
+        })
+        .await
+        {
             Ok(true) => continue,
-            Ok(false) => {}
-            Err(reason) => tracing::warn!(event = "outbox.failed", %reason),
-        }
-        let wait = inbox
-            .next_paced_delay(&attention)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(Duration::from_millis(500))
-            .min(Duration::from_millis(500));
+            Ok(false) => false,
+            Err(reason) => {
+                tracing::warn!(event = "outbox.failed", %reason);
+                true
+            }
+        };
+        // New actions and receipts wake a dispatcher immediately. Longer fallback
+        // only for an empty queue, never for pacing or failed claims.
+        let wait = if failed {
+            Duration::from_millis(500)
+        } else if matches!(inbox.has_delivery_backlog().await, Ok(false)) {
+            Duration::from_secs(3)
+        } else {
+            inbox
+                .next_paced_delay(&attention)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(Duration::from_millis(500))
+                .min(Duration::from_millis(500))
+        };
         tokio::select! {
             _ = inbox.wait_for_outbox() => {},
             changed = settings.changed() => if changed.is_err() { return; },

@@ -84,3 +84,57 @@ async fn event_change_index_preserves_existing_edit_chains_and_seeks_by_target()
         "{plan:?}"
     );
 }
+
+#[tokio::test]
+async fn room_index_backfills_processing_order_and_survives_new_turns() {
+    use super::{Event, PendingEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v34.db");
+    let db = legacy_pool(&path, 34).await;
+    for i in 1..=5 {
+        let data = json!({"account":"bot","actor":"u","conversation":if i==4{"other"}else{"room"},
+            "external_event_id":i.to_string(),"kind":"message","content":{"text":i.to_string()}});
+        sqlx::query("INSERT INTO events(seq,client_id,account,external_id,payload) VALUES (?,'client','bot',?,?)")
+            .bind(i).bind(i.to_string()).bind(data.to_string()).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES (?,'silent')")
+            .bind(i)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO turn_events(turn_id,event_seq) VALUES(3,3),(1,1),(4,4)")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    let inbox = Inbox::open(&path).await.unwrap();
+    sqlx::query("INSERT INTO turn_events(turn_id,event_seq) VALUES(2,2)")
+        .execute(&inbox.0)
+        .await
+        .unwrap();
+    let event: Event =
+        serde_json::from_value(json!({"account":"bot","actor":"u","conversation":"room",
+        "external_event_id":"5","kind":"message","content":{"text":"5"}}))
+        .unwrap();
+    let current = PendingEvent {
+        seq: 5,
+        client_id: "client".into(),
+        event,
+    };
+    let opts = crate::config::Turn {
+        history_items: 2,
+        ..Default::default()
+    };
+    let recent = inbox
+        .recent_context(&current, "UTC", &opts, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        recent
+            .iter()
+            .map(|e| e.content["source_seq"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(!inbox.semantic_work_due(1).await.unwrap());
+}

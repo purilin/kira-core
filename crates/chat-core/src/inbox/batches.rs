@@ -88,6 +88,13 @@ impl Inbox {
         proactive_due: bool,
         options: &Attention,
     ) -> Result<Option<(PendingEvent, Vec<PendingEvent>, bool, bool, i64)>, sqlx::Error> {
+        // A notification arriving just after this probe is retained by Notify.
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pending_inputs)")
+            .fetch_one(&self.0)
+            .await?
+        {
+            return Ok(None);
+        }
         // Ordinary polls only need a WAL read snapshot, even with group sleep enabled.
         let mut txn = self.0.begin().await?;
         if options.group_sleep_minutes > 0 && Self::sleep_cleanup_needed(&mut txn).await? {
