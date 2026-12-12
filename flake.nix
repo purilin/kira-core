@@ -15,7 +15,6 @@
             pname = "chatd";
             version = "0.1.0";
             src = ./.;
-            KIRA_COREUTILS = "${pkgs.coreutils}/bin";
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake ];
             meta.mainProgram = "chatd";
@@ -26,7 +25,6 @@
         let pkgs = import nixpkgs { inherit system; };
         in {
           default = pkgs.mkShell {
-            KIRA_COREUTILS = "${pkgs.coreutils}/bin";
             packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config cmake ];
           };
         });

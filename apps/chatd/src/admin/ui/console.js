@@ -44,8 +44,8 @@ const groups = [
   ] },
   { id: "tools", title: "工具与权限", icon: "key", sections: [
     ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_fetch_min_role"]],
-    ["共享工作区", ["workspace.enabled", "tools.workspace_min_role"]],
-    ["文件命令", ["tools.workspace_commands", "tools.command_min_role"]],
+    ["共享工作区", ["workspace.enabled", "tools.workspace_min_role", "tools.workspace_overwrite"]],
+    ["虚拟终端", ["tools.workspace_commands", "tools.command_min_role", "tools.workspace_organize", "tools.organize_min_role"]],
   ] },
   { id: "drawing", title: "图像生成", icon: "spark", sections: [
     ["画图工具", ["image_generation.enabled", "image_generation.provider", "image_generation.daily_limit", "image_generation.min_role"]],
@@ -73,8 +73,11 @@ const descriptions = {
   "tools.web_fetch_min_role": ["阅读链接的最低角色", "未声明角色的适配器按访客处理。"],
   "workspace.enabled": ["启用工作区", "对所有会话共用。关闭后也无法保存附件、上传文件或生成图片。修改后需重启。"],
   "tools.workspace_min_role": ["文件操作的最低角色", "影响列目录、搜索、读写、保存附件、上传和文件命令。工作区中的文件可被其他获准会话读取。"],
-  "tools.workspace_commands": ["允许文件命令", "仅限私聊。统计、校验或查看文件首尾，每次读取一个不超过 256 KiB 的文件。"],
-  "tools.command_min_role": ["文件命令的最低角色", "至少需要用户身份，同时满足工作区角色要求。仅执行固定命令，不接受脚本或额外参数。"],
+  "tools.workspace_overwrite": ["允许覆盖文件", "仅限已验证的管理员私聊，且必须在写文件时明确请求。关闭后只可新建。虚拟终端始终禁止覆盖。"],
+  "tools.workspace_commands": ["启用虚拟终端", "仅限私聊。支持查找、筛选和比较，最多 5 段管道，合计读取 256 KiB。不能执行系统程序。"],
+  "tools.workspace_organize": ["允许整理文件", "需先启用虚拟终端。允许创建目录、新建、复制和移动文件，不允许删除或覆盖。"],
+  "tools.organize_min_role": ["整理文件的最低角色", "同时满足工作区、终端和整理权限。建议只授权给管理员。"],
+  "tools.command_min_role": ["终端的最低角色", "与工作区角色取更高一级。未接入角色验证的适配器无法使用终端。"],
   "image_generation.enabled": ["启用画图", "让符合权限的会话调用画图工具。生成的图片保存到工作区 generated/。"],
   "image_generation.provider": ["画图供应商", "独立于聊天模型，可在保存后切换。"],
   "image_generation.daily_limit": ["每日上限", "全局共享，按 UTC 日重置。供应商请求发出后计入额度。设为 0 暂停画图。", 0, 10000],
@@ -123,6 +126,7 @@ const options = {
   "tools.web_fetch_min_role": roles,
   "tools.workspace_min_role": roles,
   "tools.command_min_role": roles.slice(1),
+  "tools.organize_min_role": roles.slice(1),
   "image_generation.provider": [["google_acp", "Antigravity · AGY"], ["openai", "OpenAI 兼容"]],
   "image_generation.min_role": roles,
   "social_contact.relationship_mode": [[null, "自动"], [true, "按熟人关系"], [false, "按配置文件名单"]],
@@ -665,7 +669,7 @@ function renderSettingsStatus() {
     const tips = el("section", "access-guide");
     const title = el("h2");
     title.append(icon("key"), document.createTextNode("权限怎么选"));
-    tips.append(title, el("p", "", "多人共用时，建议把文件操作设为用户及以上，文件命令仅对管理员开放。"),
+    tips.append(title, el("p", "", "多人共用时，建议把文件操作设为用户及以上，整理文件仅对管理员开放。"),
       el("p", "", "旧版适配器按访客处理。需要更高权限时，请先让适配器接入角色验证。"));
     side.append(tips);
   }
@@ -833,7 +837,7 @@ function renderToolStatus() {
     ["search", "网页搜索", active["tools.web_search_enabled"], !status.search_key_configured && "缺少密钥"],
     ["network", "阅读链接", active["tools.web_fetch_enabled"]],
     ["stack", "共享工作区", files],
-    ["terminal", "文件命令", active["tools.workspace_commands"], !files ? "需工作区" : !commands.length && "命令不可用"],
+    ["terminal", "虚拟终端", active["tools.workspace_commands"], !files ? "需工作区" : !commands.length && "命令不可用"],
   ]) {
     const item = el("div", "tool-state");
     const badge = el("span", "tool-indicator " + (!enabled ? "" : missing ? "warn" : "good"));
@@ -842,9 +846,18 @@ function renderToolStatus() {
     grid.append(item);
   }
   const details = el("div", "tool-details");
-  if (commands.length) {
-    details.append(el("span", "", "本机命令"));
-    for (const command of commands) details.append(el("code", "", command));
+  const running = files && active["tools.workspace_commands"];
+  const minimum = (...keys) => roles[Math.max(...keys.map(key => roles.findIndex(([role]) => role === active["tools." + key])))][1];
+  for (const [label, names, enabled, keys] of [
+    ["只读", commands, running, ["workspace_min_role", "command_min_role"]],
+    ["整理", status.organize_commands, running && active["tools.workspace_organize"], ["workspace_min_role", "command_min_role", "organize_min_role"]],
+  ]) {
+    if (!names?.length) continue;
+    const row = el("div", "terminal-mode");
+    const level = enabled ? minimum(...keys) : "未启用";
+    row.append(el("strong", "", label), el("span", "badge " + (enabled ? "good" : "neutral"), level));
+    details.append(row);
+    for (const command of names) details.append(el("code", "", command));
   }
   const hint = status.permissions === "roles" ? "逐项授权会额外检查工具白名单和适配器的角色上限。" : "具体可用范围由角色和适配器能力决定。";
   details.append(el("p", "", hint));

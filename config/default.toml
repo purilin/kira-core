@@ -114,7 +114,12 @@ web_fetch_min_role = "user"
 # 所有会话共用工作区。旧适配器按 guest 处理。命令仅私聊可用，最低 user。
 workspace_min_role = "guest"
 workspace_commands = false
-command_min_role = "admin"
+command_min_role = "user"
+# 虚拟终端的整理权限还需单独启用。只允许新建、复制和移动到新路径。
+workspace_organize = false
+organize_min_role = "admin"
+# 普通文件写入默认只新建，允许管理员私聊显式请求替换文件。终端命令始终不能覆盖。
+workspace_overwrite = false
 
 [workspace]
 # 各平台和会话共享。修改后重启生效。

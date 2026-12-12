@@ -1,4 +1,5 @@
 mod inspect;
+mod terminal;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chat_core::{
     catalog::{EffectKind, ToolSpec, matches_schema},
@@ -153,7 +154,7 @@ impl Workspace {
             ),
             spec(
                 "workspace.write",
-                "Write a complete file. Prefer create_only=true to create parents and avoid overwriting.",
+                "Create a new file and parent directories. Only request create_only=false for an explicitly authorized replacement.",
                 EffectKind::Write,
                 json!({"path":path,"data":{"type":"string"},"encoding":encoding,"create_only":{"type":"boolean"}}),
                 json!(["path", "data"]),
@@ -169,6 +170,12 @@ impl Workspace {
     }
 
     pub(crate) fn execute(&self, action: &Action) -> ActionStatus {
+        if matches!(
+            action.tool.as_deref(),
+            Some(Self::EXEC | Self::COMMAND | Self::ORGANIZE)
+        ) {
+            return self.terminal(action);
+        }
         let Some(args) = &action.arguments else {
             return ActionStatus::Rejected;
         };
@@ -197,7 +204,7 @@ impl Workspace {
             "workspace.write" => {
                 let data = args["data"].as_str().expect("validated data");
                 let write = |bytes: &[u8]| {
-                    if args["create_only"] == true {
+                    if args["create_only"] != false {
                         self.stage_attachment(path, bytes)?.publish_new()
                     } else {
                         self.write(path, bytes)

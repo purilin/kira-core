@@ -60,6 +60,9 @@ pub struct Tools {
     pub web_fetch_min_role: crate::permissions::Role,
     pub workspace_min_role: crate::permissions::Role,
     pub workspace_commands: bool,
+    pub workspace_organize: bool,
+    pub workspace_overwrite: bool,
+    pub organize_min_role: crate::permissions::Role,
     pub command_min_role: crate::permissions::Role,
 }
 
@@ -72,6 +75,9 @@ impl Default for Tools {
             web_fetch_min_role: Role::User,
             workspace_min_role: Role::Guest,
             workspace_commands: false,
+            workspace_organize: false,
+            workspace_overwrite: false,
+            organize_min_role: Role::Admin,
             command_min_role: Role::Admin,
         }
     }
@@ -298,6 +304,9 @@ impl Config {
             return Err("config_version: supported version is 1".into());
         }
         config.image_generation.validate()?;
+        if config.tools.organize_min_role == crate::permissions::Role::Guest {
+            return Err("tools.organize_min_role: expected user or admin".into());
+        }
         if config.tools.command_min_role == crate::permissions::Role::Guest {
             return Err("tools.command_min_role: expected user or admin".into());
         }

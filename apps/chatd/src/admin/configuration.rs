@@ -60,6 +60,21 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.tools.workspace_commands),
     },
     Field {
+        path: "tools.workspace_overwrite",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.workspace_overwrite),
+    },
+    Field {
+        path: "tools.workspace_organize",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.workspace_organize),
+    },
+    Field {
+        path: "tools.organize_min_role",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.organize_min_role),
+    },
+    Field {
         path: "tools.command_min_role",
         kind: ValueType::Text,
         get: |c| json!(c.tools.command_min_role),
@@ -347,7 +362,8 @@ pub(super) async fn view(
             "effective":values(active, access.can_write),
             "tool_status":{"workspace_enabled":active.workspace.enabled,
                 "search_key_configured":crate::web_search::WebSearch::key().is_some(),
-                "commands":crate::workspace::Workspace::available_commands(),
+                "commands":crate::workspace::Workspace::READ_COMMANDS,
+                "organize_commands":crate::workspace::Workspace::WRITE_COMMANDS,
                 "permissions":match active.permissions.internal.mode {
                     chat_core::permissions::Mode::Roles=>"roles", _=>"legacy"
                 }},

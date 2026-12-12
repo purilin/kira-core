@@ -181,9 +181,6 @@ impl ToolRuntime {
             let Some(workspace) = self.workspace.clone() else {
                 return ActionStatus::Rejected;
             };
-            if action.tool.as_deref() == Some(Workspace::COMMAND) {
-                return workspace.command(&action).await;
-            }
             if action.tool.as_deref() == Some(Workspace::SAVE_ATTACHMENT) {
                 return self.save_attachment(workspace, action).await;
             }
@@ -729,7 +726,10 @@ impl CatalogProvider for ToolRuntime {
             };
             let mut specs = Workspace::specs();
             if self.settings.borrow().tools.workspace_commands {
-                specs.extend(Workspace::command_spec());
+                specs.push(Workspace::terminal_spec(Workspace::EXEC));
+                if self.settings.borrow().tools.workspace_organize {
+                    specs.push(Workspace::terminal_spec(Workspace::ORGANIZE));
+                }
             }
             if self.platforms.supports_attachment_fetch(scope).await {
                 specs.push(Workspace::save_attachment_spec());

@@ -422,6 +422,7 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         "timezone":config.social_contact.timezone,
         "web_search":search && config.tools.web_search_enabled,
         "web_fetch":config.tools.web_fetch_enabled, "workspace_commands":config.workspace.enabled && config.tools.workspace_commands, "parallel_conversations":config.turn.parallel_conversations,
+        "workspace_organize":config.workspace.enabled && config.tools.workspace_commands && config.tools.workspace_organize,
     })
 }
 

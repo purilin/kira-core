@@ -57,13 +57,25 @@ fn local_allowed(
     match tool {
         "web_search" => options.web_search_enabled,
         crate::web_fetch::TOOL => options.web_fetch_enabled && role >= options.web_fetch_min_role,
+        "workspace.overwrite" => {
+            direct
+                && options.workspace_overwrite
+                && role == Role::Admin
+                && allows("workspace.write")
+        }
         "workspace.search" => allows("workspace.read") && allows("workspace.list"),
-        Workspace::COMMAND => {
+        Workspace::COMMAND | Workspace::EXEC | Workspace::ORGANIZE => {
             direct
                 && options.workspace_commands
                 && role >= options.command_min_role
                 && role >= Role::User
                 && allows("workspace.read")
+                && (tool == Workspace::COMMAND || allows("workspace.list"))
+                && (tool != Workspace::ORGANIZE
+                    || (options.workspace_organize
+                        && role >= options.organize_min_role
+                        && allows("workspace.mkdir")
+                        && allows("workspace.write")))
         }
         _ => true,
     }
@@ -273,13 +285,30 @@ impl ToolRuntime {
             return tool == crate::image_generation::TOOL
                 && self.image_allowed(&origin.client_id, origin_role);
         }
-        let direct = tool != Workspace::COMMAND
+        let overwrite = target.client_id == Workspace::TARGET
+            && tool == "workspace.write"
+            && action
+                .arguments
+                .as_ref()
+                .is_some_and(|v| v["create_only"] == false);
+        let direct = !(overwrite
+            || matches!(
+                tool,
+                Workspace::COMMAND | Workspace::EXEC | Workspace::ORGANIZE
+            ))
             || matches!(
                 self.inbox.action_is_private(action.action_id).await,
                 Ok(true)
             );
         if internal
             && (!self.local_allowed(&origin.client_id, origin_role, tool, direct)
+                || (overwrite
+                    && !self.local_allowed(
+                        &origin.client_id,
+                        origin_role,
+                        "workspace.overwrite",
+                        direct,
+                    ))
                 || transfer.is_some_and(|(_, permission)| {
                     !policy.allows(&origin.client_id, origin_role, permission)
                 }))
@@ -403,6 +432,111 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn terminal_write_requires_separate_consent_and_effective_role() {
+        let mut c = Config::default();
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            "workspace.overwrite",
+            true
+        ));
+        c.tools.workspace_overwrite = true;
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::User,
+            "workspace.overwrite",
+            true
+        ));
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            "workspace.overwrite",
+            false
+        ));
+        assert!(local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            "workspace.overwrite",
+            true
+        ));
+        c.tools.command_min_role = Role::User;
+        assert!(!local_allowed(&c, "a", Role::Admin, Workspace::EXEC, true));
+        c.tools.workspace_commands = true;
+        assert!(!local_allowed(&c, "a", Role::Guest, Workspace::EXEC, true));
+        assert!(local_allowed(&c, "a", Role::User, Workspace::EXEC, true));
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::ORGANIZE,
+            true
+        ));
+        c.tools.workspace_organize = true;
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::User,
+            Workspace::ORGANIZE,
+            true
+        ));
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::ORGANIZE,
+            false
+        ));
+        assert!(local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::ORGANIZE,
+            true
+        ));
+        c.permissions.internal.mode = chat_core::permissions::Mode::Roles;
+        c.permissions
+            .internal
+            .trusted_role_ceiling
+            .insert("a".into(), Role::Admin);
+        for tool in [
+            Workspace::EXEC,
+            Workspace::ORGANIZE,
+            "workspace.read",
+            "workspace.list",
+            "workspace.mkdir",
+        ] {
+            c.permissions
+                .internal
+                .min_role
+                .insert(tool.into(), Role::User);
+        }
+        assert!(local_allowed(&c, "a", Role::User, Workspace::EXEC, true));
+        assert!(!local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::ORGANIZE,
+            true
+        ));
+        c.permissions
+            .internal
+            .min_role
+            .insert("workspace.write".into(), Role::User);
+        assert!(local_allowed(
+            &c,
+            "a",
+            Role::Admin,
+            Workspace::ORGANIZE,
+            true
+        ));
+        assert!(Config::parse("[tools]\norganize_min_role='guest'").is_err());
+    }
+
     fn session(label: &str) -> (Session, mpsc::Receiver<Query>) {
         let (queries, receive) = mpsc::channel(16);
         let auth = serde_json::from_value(json!({
@@ -427,6 +561,120 @@ mod tests {
             },
             receive,
         )
+    }
+
+    #[tokio::test]
+    async fn terminal_round_trip_rechecks_the_authenticated_role_before_mutation() {
+        use chat_core::{
+            model::{ModelDriver, ModelRequest, ModelStep, RequestedCall},
+            turn::{run_outbox_once, run_with_catalog},
+        };
+        struct Driver;
+        impl ModelDriver for Driver {
+            async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+                unreachable!()
+            }
+            async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
+                if let Some(step) = request.exchanges.last() {
+                    assert_eq!(step.results[0]["data"]["stdout"], "a\nb\n");
+                    assert_ne!(step.results[1]["status"], "succeeded");
+                    return Ok(ModelStep::default());
+                }
+                let call = |id: &str, name: &str, args| {
+                    assert!(
+                        request.tools.iter().any(|tool| tool.name == name),
+                        "missing {name}"
+                    );
+                    RequestedCall {
+                        id: Some(id.into()),
+                        name: name.into(),
+                        arguments: Some(args),
+                    }
+                };
+                Ok(ModelStep {
+                    calls: vec![
+                        call(
+                            "read",
+                            "workspace_exec",
+                            json!({"command":"cat test.txt | sort | uniq"}),
+                        ),
+                        call(
+                            "move",
+                            "workspace_organize",
+                            json!({"command":"mv","source":"test.txt","path":"moved.txt"}),
+                        ),
+                    ],
+                    ..Default::default()
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("state.db");
+        let inbox = Inbox::open(&database).await.unwrap();
+        inbox.issue("source", "source", "test").await.unwrap();
+        inbox.require_adapter_roles("source").await.unwrap();
+        let ws = Arc::new(Workspace::open(&dir.path().join("files")).unwrap());
+        ws.stage_attachment("test.txt", b"b\na\na\n")
+            .unwrap()
+            .publish_new()
+            .unwrap();
+        let platforms = PlatformSessions::default();
+        let (session, mut queries) = session("source");
+        platforms.register("source".into(), session).await;
+        let config = Config::parse(
+            "[tools]\nworkspace_commands=true\nworkspace_organize=true\ncommand_min_role='user'",
+        )
+        .unwrap();
+        let runtime = ToolRuntime::new(
+            inbox.clone(),
+            platforms,
+            Default::default(),
+            Some(ws.clone()),
+            watch::channel(config.clone()).1,
+            Arc::new(crate::model_credentials::ModelCredentials::load(&database)),
+        );
+        let input=serde_json::from_value(json!({
+            "account":"bot","conversation":"dm","conversation_kind":"direct","actor":"speaker","external_event_id":"one",
+            "kind":"message","hint":"wake","delivery":"immediate","content":{"text":"用终端排序去重并移动文件 test.txt"},
+            "authz":{"role":"admin","revision":"r1"}
+        })).unwrap();
+        inbox.publish("source", &input).await.unwrap();
+        // The event was received as admin, but live checks allow only reads.
+        let respond = tokio::spawn(async move {
+            while let Some(query) = queries.recv().await {
+                assert_eq!(query.check.operation, "core.role");
+                assert_eq!(query.check.actors, ["speaker"]);
+                let _ = query.reply.send(Decision {
+                    role: Role::User,
+                    allowed: true,
+                    revision: "r1".into(),
+                });
+            }
+        });
+        let run = || {
+            run_with_catalog(
+                &inbox,
+                &Driver,
+                &config.budget,
+                (&config.turn, &config.attention),
+                ("2026-12-12", false),
+                &runtime,
+                |a| runtime.dispatch(a),
+            )
+        };
+        run().await.unwrap();
+        for _ in 0..2 {
+            assert!(
+                run_outbox_once(&inbox, &runtime, &config.attention, |a| runtime.dispatch(a))
+                    .await
+                    .unwrap()
+            );
+        }
+        run().await.unwrap();
+        assert!(ws.open_file("test.txt").is_ok());
+        assert!(ws.open_file("moved.txt").is_err());
+        drop(runtime);
+        respond.await.unwrap();
     }
 
     #[tokio::test]

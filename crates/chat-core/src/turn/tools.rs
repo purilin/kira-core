@@ -75,7 +75,14 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         ("web_search", " web_search: public web."),
         ("web_fetch", " web_fetch: read HTTPS pages."),
         ("workspace_search", " workspace_search: find files or text."),
-        ("workspace_command", " workspace_command: file inspection."),
+        (
+            "workspace_exec",
+            " workspace_exec: read-only virtual terminal.",
+        ),
+        (
+            "workspace_organize",
+            " workspace_organize: create, copy or move files.",
+        ),
     ] {
         if catalog
             .tools
