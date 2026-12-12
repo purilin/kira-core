@@ -346,7 +346,9 @@ async fn check_contacts(
                     id = follow.id,
                     turn_id = claim.turn_id()
                 );
-                return chat_core::contact_turn::run_contact(inbox, driver, claim).await;
+                let caps = tools.reply_capabilities(&follow.scope, &[]).await;
+                return chat_core::contact_turn::run_contact_with_media(inbox, driver, claim, caps)
+                    .await;
             }
         }
     }
@@ -387,7 +389,9 @@ async fn check_contacts(
             .map_err(|e| e.to_string())?
         {
             tracing::info!(event = "contact.claimed", turn_id = claim.turn_id());
-            return chat_core::contact_turn::run_contact(inbox, driver, claim).await;
+            let caps = tools.reply_capabilities(&route.scope, &[]).await;
+            return chat_core::contact_turn::run_contact_with_media(inbox, driver, claim, caps)
+                .await;
         }
     }
     Ok(outcome)

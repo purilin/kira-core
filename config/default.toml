@@ -24,6 +24,19 @@ image_read_mode = "on_demand"
 # presence_penalty = 0.0
 # frequency_penalty = 0.0
 
+[tts]
+# 合成内容为回复正文。只有声明 message_send.voice 的适配器可接收语音。
+enabled = false
+provider = "fish_audio" # fish_audio、openai、elevenlabs
+# model = "s2-pro"
+# voice = "..." # Fish reference_id、OpenAI 音色名或 ElevenLabs voice_id
+# base_url = "https://api.openai.com/v1" # 仅 OpenAI 兼容服务
+speed = 1.0
+daily_limit = 30 # 含网页试听，按 UTC 日重置
+min_role = "user"
+automatic = false # 开启后允许模型在普通对话中自行选语音
+timeout_secs = 20
+
 [image_generation]
 # 独立于聊天模型。生成文件保存到共享工作区 generated/，工具名 image_generate。
 enabled = false

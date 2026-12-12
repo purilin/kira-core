@@ -85,6 +85,14 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn sticker_save_spec() -> ToolSpec {
+        let mut spec = Self::save_attachment_spec();
+        spec.input_schema["properties"]["sticker"] = json!({"type":"string","minLength":1,"maxLength":96,
+            "description":"仅当附件已标记 sticker=true 或类型为 sticker，可选填这张表情的简短画面、情绪、适用场景关键词。收藏后只在当前会话复用。"});
+        spec.usage.push_str(" If a reusable sticker fits your style, or the user asks to collect it, include sticker with a short description and mood tags. Never classify ordinary photos.");
+        spec
+    }
+
     pub(crate) const UPLOAD: &str = "workspace.upload";
 
     pub(crate) fn upload_spec() -> ToolSpec {
@@ -100,7 +108,13 @@ impl Workspace {
     }
 
     pub(crate) fn snapshot(&self, path: &str) -> io::Result<crate::platforms::UploadFile> {
-        const LIMIT: u64 = 32 * 1024 * 1024;
+        self.snapshot_bounded::<{ 32 * 1024 * 1024 }>(path)
+    }
+
+    pub(crate) fn snapshot_bounded<const LIMIT: u64>(
+        &self,
+        path: &str,
+    ) -> io::Result<crate::platforms::UploadFile> {
         let (name, file) = self.open_file(path)?;
         if file.metadata()?.len() > LIMIT {
             return Err(io::ErrorKind::FileTooLarge.into());

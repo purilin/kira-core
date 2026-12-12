@@ -48,6 +48,10 @@ const groups = [
     ["共享工作区", ["workspace.enabled", "tools.workspace_min_role", "tools.workspace_overwrite"]],
     ["虚拟终端", ["tools.workspace_commands", "tools.command_min_role", "tools.workspace_organize", "tools.organize_min_role"]],
   ] },
+  { id: "expression", title: "语音与表情", icon: "sound", sections: [
+    ["语音回复", ["tts.enabled", "tts.provider", "tts.voice", "tts.automatic"]],
+    ["合成选项", ["tts.model", "tts.base_url", "tts.speed", "tts.daily_limit", "tts.min_role", "tts.timeout_secs"]],
+  ]},
   { id: "drawing", title: "图像生成", icon: "spark", sections: [
     ["画图工具", ["image_generation.enabled", "image_generation.provider", "image_generation.daily_limit", "image_generation.min_role"]],
     ["供应商设置", ["image_generation.agy_model", "image_generation.model", "image_generation.base_url", "image_generation.timeout_secs"]],
@@ -79,6 +83,16 @@ const descriptions = {
   "tools.workspace_organize": ["允许整理文件", "需先启用虚拟终端。允许创建目录、新建、复制和移动文件，不允许删除或覆盖。"],
   "tools.organize_min_role": ["整理文件的最低角色", "同时满足工作区、终端和整理权限。建议只授权给管理员。"],
   "tools.command_min_role": ["终端的最低角色", "与工作区角色取更高一级。未接入角色验证的适配器无法使用终端。"],
+  "tts.enabled": ["启用语音", "仅对支持语音的适配器开放。将回复文字交给合成服务，失败时仍可发送文字。"],
+  "tts.provider": ["合成服务", "切换时重置音色、模型和语速。密钥按服务与地址分别保存。"],
+  "tts.voice": ["音色 ID", "Fish Audio 填声音模型的 reference_id，可留空。OpenAI 默认 coral。ElevenLabs 必填 voice_id。"],
+  "tts.automatic": ["自主发语音", "允许 Kira 偶尔选择语音。关闭时仅响应平台的语音偏好。"],
+  "tts.model": ["合成模型", "留空使用服务默认设置。Fish Audio 为 s2-pro，OpenAI 为 gpt-4o-mini-tts，ElevenLabs 为 eleven_multilingual_v2。"],
+  "tts.base_url": ["兼容 API 地址", "留空使用 OpenAI，或填写含 /v1 的 HTTPS 地址。本机可用 HTTP。"],
+  "tts.speed": ["朗读速度", "1 为原速，支持 0.5 到 2 倍速。ElevenLabs 会限制在 0.7 到 1.2。",0.5,2],
+  "tts.daily_limit": ["每日合成次数", "试听与聊天共用，按 UTC 日重置。请求发出即计数，0 暂停。",0,10000],
+  "tts.min_role": ["最低角色", "只对该角色及以上开放，未声明角色视作访客。"],
+  "tts.timeout_secs": ["合成超时", "等待合成服务的秒数。",3,60],
   "image_generation.enabled": ["启用画图", "让符合权限的会话调用画图工具。生成的图片保存到工作区 generated/。"],
   "image_generation.provider": ["画图供应商", "独立于聊天模型，可在保存后切换。"],
   "image_generation.daily_limit": ["每日上限", "全局共享，按 UTC 日重置。供应商请求发出后计入额度。设为 0 暂停画图。", 0, 10000],
@@ -130,6 +144,8 @@ const options = {
   "tools.workspace_min_role": roles,
   "tools.command_min_role": roles.slice(1),
   "tools.organize_min_role": roles.slice(1),
+  "tts.provider": [["fish_audio","Fish Audio"],["openai","OpenAI 兼容"],["elevenlabs","ElevenLabs"]],
+  "tts.min_role": roles,
   "image_generation.provider": [["google_acp", "Antigravity · AGY"], ["openai", "OpenAI 兼容"]],
   "image_generation.min_role": roles,
   "social_contact.relationship_mode": [[null, "自动"], [true, "按熟人关系"], [false, "按配置文件名单"]],
@@ -407,6 +423,7 @@ function usesGoogleAcp() {
 }
 
 function settingApplies(path) {
+  if (path === "tts.base_url") return draftValue("tts.provider") === "openai";
   if (path === "image_generation.agy_model") return draftValue("image_generation.provider") === "google_acp";
   if (path === "image_generation.base_url" || path === "image_generation.model") {
     return draftValue("image_generation.provider") === "openai";
@@ -546,6 +563,9 @@ function renderField(path) {
       return;
     }
     updateDraft(path, null);
+    if (path === "tts.provider") {
+      for (const key of ["tts.model","tts.voice","tts.speed"]) updateDraft(key,null);
+    }
     renderSettings();
     $(path)?.focus();
   });
@@ -576,7 +596,7 @@ function renderField(path) {
       value = [...new Set(input.value.split(/\r?\n/).map(word => word.trim()).filter(Boolean))];
       invalid = value.length > 64 || value.some(word => new TextEncoder().encode(word).length > 128);
     } else {
-      const optional = ["timezone", "image_generation.agy_model", "image_generation.model", "image_generation.base_url"].includes(path);
+      const optional = ["tts.model","tts.voice","tts.base_url","timezone", "image_generation.agy_model", "image_generation.model", "image_generation.base_url"].includes(path);
       value = optional ? input.value.trim() || null : input.value;
       invalid = path === "persona.system_prompt" && !input.value.trim()
         || googleName && value !== "" && !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(value);
@@ -586,7 +606,11 @@ function renderField(path) {
       return;
     }
     updateDraft(path, value, invalid);
-    if (path === "image_generation.provider") {
+    if (path.startsWith("tts.")) document.querySelector(".speech-controls.expression-body")?.dispatchEvent(new Event("draftchange"));
+    if (path === "tts.provider") {
+      for (const key of ["tts.model","tts.voice","tts.speed"]) updateDraft(key,null);
+    }
+    if (path === "image_generation.provider" || path === "tts.provider") {
       renderSettings();
       $(path)?.focus();
       return;
@@ -699,6 +723,8 @@ const promptSections = [
     ["plain_reply", "私聊正文直发", "允许直接发送最终正文时加载。"],
     ["explicit_reply", "显式发送", "可以发送消息，且本轮需要调用发送工具时加载。"],
     ["send", "发送约定", "提供消息发送工具时加载。"],
+    ["sticker", "使用表情", "平台支持表情并且本轮有可选收藏时加载。"],
+    ["voice", "语音回复", "平台、服务、权限与本轮语音偏好允许合成时加载。"],
     ["no_send", "发送不可用", "本轮没有提供消息发送工具时加载。"],
     ["watch", "等待事件", "提供事件关注工具时加载。"],
     ["discovery", "发现工具", "提供本地工具发现入口时加载。"],
@@ -914,6 +940,10 @@ function renderSettings() {
     if (group.id === "attention" && !modifiedOnly
         && (!search || ["黑名单", "会话", "blacklist"].some(term => term.includes(search)))) {
       contents.push(renderConversationBlacklist());
+    }
+    if (group.id === "expression" && !search && !modifiedOnly && state.config.can_write) {
+      contents.splice(1,0,expressionCard("凭据与试听", speechControls(true)));
+      contents.push(expressionCard("表情收藏", stickerLibrary()));
     }
     if (group.id === "drawing" && !search && !modifiedOnly && state.schema.has("image_generation.enabled")) {
       const usage = renderDrawingStatus();

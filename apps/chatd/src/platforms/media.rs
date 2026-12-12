@@ -341,6 +341,7 @@ mod tests {
     #[test]
     fn attachment_negotiation_preserves_scoped_identity_and_binary_contents() {
         let mut source = AttachmentSource {
+            sticker: false,
             scope: Scope {
                 client_id: "adapter".into(),
                 account: "a".into(),

@@ -78,3 +78,25 @@ test("media stays local until requested and requires matching scope, event and p
   assert.equal(Buffer.concat([first.slice(20),second.slice(20)]).toString(),"abcdefgh");
   assert.equal(end.type,"media.end");
 });
+
+test("media is negotiated separately and a failed download preserves the text once", async () => {
+  const {client,frames,messages} = setup();
+  assert.equal(client.hello().message_send.voice,true);
+  assert.equal(client.hello().message_send.stickers,true);
+  const event = client.publish("group","moon","message",{text:"hi"},"interactive",null,null,true);
+  assert.equal(event.prefer_voice,true);
+  const action = {account:"kira",conversation:"group",tool:"message.send",
+    authorization:{origin,actors:["moon"],revision:client.revision}};
+  const voice={mime:"audio/mpeg",size_bytes:128,download_path:"https://outside.invalid/file"};
+  await client.action({...action,action_id:1,arguments:{voice,text:"hi"}},client.ws);
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].text,"hi");
+  assert.equal(frames.at(-1).data.media_delivered,false);
+  await client.action({...action,action_id:2,arguments:{sticker:{...voice,id:1},text:""}},client.ws);
+  assert.equal(frames.at(-1).ok,false);
+  assert.equal(messages.length,1);
+  client.download=async()=>new File(["test"],"test.mp3",{type:"audio/mpeg"});
+  await client.action({...action,action_id:3,arguments:{voice,text:"again"}},client.ws);
+  assert.equal(messages.at(-1).file.type,"audio/mpeg");
+  assert.equal(frames.at(-1).data.media_delivered,true);
+});

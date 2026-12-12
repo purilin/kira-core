@@ -143,6 +143,17 @@ pub(super) fn supplied_url(url: &str, unread: &[Event], exchanges: &[ToolExchang
         })
 }
 
+pub(super) fn reply_topic(events: &[Event]) -> String {
+    events
+        .iter()
+        .rev()
+        .take(6)
+        .flat_map(message_text)
+        .flat_map(|t| t.chars().take(500).chain([' ']))
+        .take(1500)
+        .collect()
+}
+
 pub(super) fn select(
     catalog: &Catalog,
     unread: &[Event],

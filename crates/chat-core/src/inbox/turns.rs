@@ -209,7 +209,7 @@ impl Inbox {
                 Effect::Send(message) => Some(serde_json::json!({
                     "client_id": pending.client_id, "account": pending.event.account,
                     "conversation": pending.event.conversation, "text": message.text,
-                    "parts":message.parts, "reply_to":message.reply_to
+                    "parts":message.parts, "reply_to":message.reply_to, "sticker_id":message.sticker_id,"voice":message.voice
                 })),
                 Effect::External(external) => {
                     let (tool, arguments) = external.as_ref();

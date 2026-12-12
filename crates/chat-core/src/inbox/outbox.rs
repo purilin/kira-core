@@ -37,6 +37,42 @@ const OUTBOX_TIMING: &str = "WITH pending AS MATERIALIZED (
                 FROM pending a
             )";
 
+// Recheck the same inputs after slow media preparation as at outbox claim.
+const CANCELLED_INPUT: &str = "EXISTS (
+                SELECT 1 FROM turn_events te JOIN events original ON original.seq = te.event_seq
+                JOIN events newer ON newer.client_id = original.client_id AND newer.account = original.account
+                  AND json_extract(newer.payload, '$.conversation') = json_extract(original.payload, '$.conversation')
+                WHERE te.turn_id = a.event_seq
+                  AND newer.seq > original.seq
+                  AND newer.seq >= (SELECT max(event_seq) FROM turn_events WHERE turn_id=te.turn_id)
+                  AND (
+                    (json_extract(newer.payload, '$.relates_to') = original.external_id
+                      AND NOT EXISTS (SELECT 1 FROM turn_events seen WHERE seen.turn_id=te.turn_id AND seen.event_seq=newer.seq)
+                      AND json_extract(newer.payload, '$.kind') IN ('message.edit','message.retract','interaction.cancel'))
+                    OR (json_extract(newer.payload, '$.actor') = json_extract(original.payload, '$.actor')
+                      AND json_extract(newer.payload, '$.kind') = 'message'
+                      AND json_extract(newer.payload, '$.hint') IN ('wake','interactive')
+                      AND trim(COALESCE((
+                        SELECT group_concat(text, ' ' ORDER BY part_index)
+                        FROM (
+                          SELECT part.key AS part_index,
+                            CASE WHEN part.type = 'object' THEN
+                              CASE WHEN part.value ->> 'type' = 'text'
+                                AND json_type(part.value, '$.text') = 'text'
+                                THEN trim(part.value ->> 'text', char(9, 10, 13, 32))
+                              END
+                            END AS text
+                          FROM json_each(newer.payload, '$.content.parts') part
+                          WHERE json_type(newer.payload, '$.content.parts') = 'array' AND part.key < ?
+                        ) WHERE text <> ''
+                      ), json_extract(newer.payload, '$.content.text'))) IN ('算了','不用了','先别发','cancel','never mind'))
+                  )
+              ) OR EXISTS (
+                SELECT 1 FROM turn_image_sources source
+                JOIN invalidated_image_sources invalid ON invalid.seq = source.source_seq
+                WHERE source.turn_id = a.event_seq AND source.used
+              )";
+
 impl Inbox {
     pub(crate) async fn contact_current(&self, turn: i64) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
@@ -49,20 +85,23 @@ impl Inbox {
 
     /// The adapter session can receive a new message while the action waits in its dispatch channel.
     pub async fn message_superseded(&self, action_id: i64) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(
+        sqlx::query_scalar(&format!(
             "SELECT EXISTS (SELECT 1 FROM actions a
                 WHERE a.action_id = ? AND (a.event_seq IN (SELECT event_seq FROM blocked_contact_claims)
                     OR EXISTS (SELECT 1 FROM blocked_conversations b
                        WHERE b.client_id=a.payload ->> '$.client_id' AND b.account=a.payload ->> '$.account'
                          AND b.conversation=a.payload ->> '$.conversation')
+                    OR ((a.payload ->> '$.voice' OR a.payload ->> '$.sticker_id' IS NOT NULL)
+                        AND ({CANCELLED_INPUT}))
                     OR EXISTS (SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq)))",
-        )
+        ))
         .bind(action_id)
+        .bind(MAX_PARTS_PER_EVENT as i64)
         .fetch_one(&self.0)
         .await
     }
@@ -71,7 +110,7 @@ impl Inbox {
         &self,
         trigger: &PendingEvent,
         step: Option<&crate::model::ModelStep>,
-        send: Option<(&str, String)>,
+        send: Option<(&str, crate::turn::OutgoingMessage)>,
         dependencies: &MemoryDependencies,
     ) -> Result<bool, sqlx::Error> {
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
@@ -93,7 +132,7 @@ impl Inbox {
             _ => "silent",
         };
         let mut recorded = false;
-        if let Some((id, text)) = send.filter(|_| current) {
+        if let Some((id, message)) = send.filter(|_| current) {
             Self::record_memory_dependencies(&mut txn, trigger.seq, dependencies).await?;
             if Self::has_invalid_memory(&mut txn, trigger.seq).await? {
                 sqlx::query("UPDATE turns SET outcome='memory_source_invalid' WHERE event_seq=?")
@@ -105,11 +144,11 @@ impl Inbox {
             }
             let payload = serde_json::json!({
                 "client_id": trigger.client_id, "account": trigger.event.account,
-                "conversation": trigger.event.conversation, "text": text
+                "conversation": trigger.event.conversation, "text": message.text, "sticker_id":message.sticker_id
             });
             sqlx::query("INSERT INTO tool_calls(event_seq, step_no, ordinal, call_id, name, status, arguments)
                          VALUES (?, 0, 0, ?, 'message_send', 'pending', ?)")
-                .bind(trigger.seq).bind(id).bind(serde_json::json!({"text": text}).to_string())
+                .bind(trigger.seq).bind(id).bind(serde_json::json!({"text": message.text,"sticker_id":message.sticker_id}).to_string())
                 .execute(&mut *txn).await?;
             sqlx::query(
                 "INSERT INTO actions(event_seq, step_no, ordinal, payload, status)
@@ -190,44 +229,11 @@ impl Inbox {
                      WHERE status = 'pending' AND event_seq IN (SELECT event_seq FROM blocked_contact_claims)")
             .execute(&mut *txn)
             .await?;
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE actions AS a SET status = 'superseded'
             WHERE a.status = 'pending'
               AND (json_extract(a.payload, '$.effect') IS NULL OR json_extract(a.payload, '$.effect') = 'write')
-              AND (EXISTS (
-                SELECT 1 FROM turn_events te JOIN events original ON original.seq = te.event_seq
-                JOIN events newer ON newer.client_id = original.client_id AND newer.account = original.account
-                  AND json_extract(newer.payload, '$.conversation') = json_extract(original.payload, '$.conversation')
-                WHERE te.turn_id = a.event_seq
-                  AND newer.seq > original.seq
-                  AND newer.seq >= (SELECT max(event_seq) FROM turn_events WHERE turn_id=te.turn_id)
-                  AND (
-                    (json_extract(newer.payload, '$.relates_to') = original.external_id
-                      AND NOT EXISTS (SELECT 1 FROM turn_events seen WHERE seen.turn_id=te.turn_id AND seen.event_seq=newer.seq)
-                      AND json_extract(newer.payload, '$.kind') IN ('message.edit','message.retract','interaction.cancel'))
-                    OR (json_extract(newer.payload, '$.actor') = json_extract(original.payload, '$.actor')
-                      AND json_extract(newer.payload, '$.kind') = 'message'
-                      AND json_extract(newer.payload, '$.hint') IN ('wake','interactive')
-                      AND trim(COALESCE((
-                        SELECT group_concat(text, ' ' ORDER BY part_index)
-                        FROM (
-                          SELECT part.key AS part_index,
-                            CASE WHEN part.type = 'object' THEN
-                              CASE WHEN part.value ->> 'type' = 'text'
-                                AND json_type(part.value, '$.text') = 'text'
-                                THEN trim(part.value ->> 'text', char(9, 10, 13, 32))
-                              END
-                            END AS text
-                          FROM json_each(newer.payload, '$.content.parts') part
-                          WHERE json_type(newer.payload, '$.content.parts') = 'array' AND part.key < ?
-                        ) WHERE text <> ''
-                      ), json_extract(newer.payload, '$.content.text'))) IN ('算了','不用了','先别发','cancel','never mind'))
-                  )
-              ) OR EXISTS (
-                SELECT 1 FROM turn_image_sources source
-                JOIN invalidated_image_sources invalid ON invalid.seq = source.source_seq
-                WHERE source.turn_id = a.event_seq AND source.used
-              ) OR EXISTS (
+              AND ({CANCELLED_INPUT} OR EXISTS (
                 SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
@@ -235,13 +241,15 @@ impl Inbox {
                 UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq
               ))",
-        ).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
+        )).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
         sqlx::query(
             "UPDATE actions AS a SET status = 'skipped_predecessor'
             WHERE a.status = 'pending' AND json_extract(a.payload, '$.tool') IS NULL AND EXISTS (
                 SELECT 1 FROM actions p WHERE p.event_seq = a.event_seq AND p.step_no = a.step_no
                     AND p.ordinal < a.ordinal AND json_extract(p.payload, '$.tool') IS NULL
-                    AND p.status IN ('rejected', 'unknown', 'skipped_predecessor'))",
+                    AND p.status IN ('rejected', 'unknown', 'skipped_predecessor')
+                    AND NOT (p.status='rejected' AND p.payload ->> '$.sticker_id' IS NOT NULL
+                             AND trim(coalesce(p.payload ->> '$.text',''))=''))",
         )
         .execute(&mut *txn)
         .await?;
@@ -697,5 +705,31 @@ mod pacing_tests {
             .unwrap()
             .unwrap();
         assert_eq!(ordinary.text.chars().count(), 100);
+    }
+}
+
+#[cfg(test)]
+mod reply_media_tests {
+    use super::*;
+    #[tokio::test]
+    async fn withdrawal_during_synthesis_and_unavailable_sticker_before_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("media.db")).await.unwrap();
+        sqlx::raw_sql(r#"
+          INSERT INTO events VALUES(1,'c','bot','q1','{"conversation":"one","actor":"u","kind":"message"}',1);
+          INSERT INTO events VALUES(2,'c','bot','q2','{"conversation":"two","actor":"u","kind":"message"}',2);
+          INSERT INTO turns(event_seq,outcome) VALUES(1,'action_recorded'),(2,'action_recorded');
+          INSERT INTO turn_events(turn_id,event_seq) VALUES(1,1),(2,2);
+          INSERT INTO actions(event_seq,step_no,ordinal,payload,status) VALUES
+           (1,0,0,'{"client_id":"c","account":"bot","conversation":"one","text":"hi","voice":true}','in_flight'),
+           (2,0,0,'{"client_id":"c","account":"bot","conversation":"two","text":"","sticker_id":12}','rejected'),
+           (2,0,1,'{"client_id":"c","account":"bot","conversation":"two","text":"still here"}','pending');
+        "#).execute(&db.0).await.unwrap();
+        assert!(!db.message_superseded(1).await.unwrap());
+        sqlx::query(r#"INSERT INTO events VALUES(3,'c','bot','r','{"kind":"message.retract","actor":"u","conversation":"one","relates_to":"q1"}',3)"#)
+            .execute(&db.0).await.unwrap();
+        assert!(db.message_superseded(1).await.unwrap());
+        let (_, _, _, action, _) = db.claim_action(&Default::default()).await.unwrap().unwrap();
+        assert_eq!(action.text, "still here");
     }
 }

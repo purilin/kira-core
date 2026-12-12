@@ -13,11 +13,13 @@
   <link rel="stylesheet" href="/admin/design.css">
   <link rel="stylesheet" href="/admin/chat.css">
   <script src="/admin/web-adapter.js" defer></script>
+  <script src="/admin/expression.js" defer></script>
   <script src="/admin/chat.js" defer></script>
   <script src="/admin/navigation.js" defer></script>
 </head>
 <body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></symbol>
   <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M5 5l14 14M5 19 19 5"/></symbol>
   <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
   <symbol id="i-trace" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h4M5 10h9"/><circle cx="5" cy="5" r="2"/><rect x="14" y="7" width="7" height="6" rx="1"/><rect x="12" y="16" width="7" height="6" rx="1"/></symbol>
@@ -213,6 +215,11 @@
                 <option value="interactive">正常对话</option><option value="immediate">即时处理</option><option value="wake">明确唤醒</option><option value="background">后台消息</option>
               </select>
               <p id="chat-delivery-info"></p>
+              <div class="voice-test">
+                <label><input type="checkbox" id="chat-voice"> 优先语音回复</label>
+                <p id="chat-voice-info"></p>
+                <details id="chat-preview"><summary><svg class="icon"><use href="#i-sound"/></svg>语音试听</summary><div id="chat-speech"></div></details>
+              </div>
               <div class="chat-examples">
                 <h3>试试平台能力</h3>
                 <button data-prompt="请用平台的 room.info 查询当前会话，告诉我有哪些成员。"><svg class="icon"><use href="#i-network"/></svg>查询会话成员</button>

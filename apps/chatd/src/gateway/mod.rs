@@ -1,10 +1,11 @@
 use crate::platforms::authorization::{Authorization, Decision};
 mod files;
+mod replies;
 
 use crate::{
     digest,
     platforms::{
-        ConversationGuidance, Dispatch, FILE_UPLOAD, PlatformSessions, Session,
+        ConversationGuidance, Dispatch, FILE_UPLOAD, PlatformSessions, Session, Transfer,
         media::{MAX_ATTACHMENT_BYTES, MAX_CHUNK_BYTES, MediaCapabilities, MediaDispatch, Upload},
     },
 };
@@ -197,6 +198,10 @@ async fn send(socket: &mut WebSocket, payload: Value) -> bool {
 #[derive(Default, Deserialize, serde::Serialize)]
 #[serde(default)]
 struct MessageSendCapabilities {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stickers: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice: bool,
     parts: bool,
     reply: bool,
 }
@@ -327,6 +332,11 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             Session {
                 processing: processing.then_some(processing_tx),
                 message_send: tools.contains("message.send"),
+                reply_media: chat_core::turn::ReplyCapabilities {
+                    stickers: message_send.stickers,
+                    voice: message_send.voice,
+                    prefer_voice: false,
+                },
                 id: session,
                 replaced: sender,
                 actions,
@@ -350,7 +360,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if !tools.contains("message.send") {
         message_send = MessageSendCapabilities::default();
     }
-    if message_send.parts || message_send.reply {
+    if message_send.parts || message_send.reply || message_send.stickers || message_send.voice {
         ack["message_send"] = json!(message_send);
     }
     if media.enabled() {
@@ -420,7 +430,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     }
                     let mut ticket = None;
                     let mut sent_message = None;
-                    let (tool, arguments, result_schema) = if let Some(upload) = upload {
+                    let (tool, arguments, result_schema) = if let Some(Transfer::File(upload)) = upload {
                         if !tools.contains(FILE_UPLOAD) || action.origin.as_ref() != Some(&action.target()) {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
@@ -454,8 +464,17 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
                         }
-                        let (arguments, degradation) = outgoing_arguments(&gateway.inbox, &action, &message_send).await;
-                        sent_message = Some(json!({"message":arguments,"degradation":degradation}));
+                        let Ok(mut message) = replies::prepare(&gateway.inbox, &action, &message_send, upload).await else {
+                            let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"media_unavailable"})));
+                            continue;
+                        };
+                        sent_message = Some(message.receipt);
+                        if let Some((kind, bytes)) = message.media {
+                            let issued = gateway.downloads.issue(client.clone(), session, deadline, bytes);
+                            message.arguments[kind]["download_path"] = json!(issued.path());
+                            ticket = Some(issued);
+                        }
+                        let arguments = message.arguments;
                         ("message.send", arguments, None)
                     };
                     let id = action.action_id;
@@ -523,11 +542,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                         let _ = result.send(ActionStatus::Unknown);
                                         continue;
                                     }
-                                    let status = if ok && let Some(mut sent) = sent_message {
-                                        if let Some(id) = data.as_ref().and_then(|value| value["message_id"].as_str()).filter(|id| valid_event_id(id)) {
-                                            sent["message_id"] = json!(id);
-                                        }
-                                        ActionStatus::SucceededWith(sent)
+                                    let status = if ok && let Some(sent) = sent_message {
+                                        replies::receipt(sent, data.as_ref())
                                     } else {
                                         decode_result(ok, data, error, schema.as_ref())
                                     };
@@ -809,6 +825,8 @@ mod structured_tests {
         }))
         .unwrap();
         let rich = MessageSendCapabilities {
+            stickers: false,
+            voice: false,
             parts: true,
             reply: true,
         };

@@ -1,6 +1,7 @@
 //! Build the per-conversation tool catalog and route authorized actions to local or platform tools.
 
 mod authorization;
+mod expression;
 
 use crate::{
     digest,
@@ -29,6 +30,7 @@ pub(crate) struct ToolRuntime {
     image_cache: std::sync::Mutex<crate::platforms::image_cache::ImageCache>,
     search: Option<crate::web_search::WebSearch>,
     drawing: crate::image_generation::Drawing,
+    credentials: Arc<crate::model_credentials::ModelCredentials>,
     settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
     upload_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -47,7 +49,8 @@ impl ToolRuntime {
             platforms,
             plugins,
             search: crate::web_search::WebSearch::from_env(),
-            drawing: crate::image_generation::Drawing::new(credentials),
+            drawing: crate::image_generation::Drawing::new(credentials.clone()),
+            credentials,
             settings,
             workspace,
             image_cache: Default::default(),
@@ -235,7 +238,11 @@ impl ToolRuntime {
                     let _permit = permit;
                     let id = action.action_id;
                     let result = platforms
-                        .dispatch(action, Some(upload), UPLOAD_TIMEOUT)
+                        .dispatch(
+                            action,
+                            Some(crate::platforms::Transfer::File(upload)),
+                            UPLOAD_TIMEOUT,
+                        )
                         .await;
                     if let Err(error) = inbox.record_action(id, &result).await {
                         tracing::error!(event = "file.upload_record_failed", action_id = id, %error);
@@ -260,12 +267,17 @@ impl ToolRuntime {
             } else {
                 Duration::from_secs(self.settings.borrow().server.write_action_timeout_secs)
             };
-            self.platforms.dispatch(action, None, timeout).await
+            let upload = if action.tool.is_none() && (action.voice || action.sticker_id.is_some()) {
+                self.prepare_media(&mut action).await
+            } else {
+                None
+            };
+            self.platforms.dispatch(action, upload, timeout).await
         }
     }
 
     async fn save_attachment(&self, workspace: Arc<Workspace>, mut action: Action) -> ActionStatus {
-        let spec = Workspace::save_attachment_spec();
+        let spec = Workspace::sticker_save_spec();
         let Some(args) = action
             .arguments
             .as_ref()
@@ -292,6 +304,15 @@ impl ToolRuntime {
         else {
             return reject("attachment_unavailable");
         };
+        let favorite = args
+            .get("sticker")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        if favorite.is_some()
+            && (!source.sticker || !self.platforms.reply_media(&origin).await.stickers)
+        {
+            return reject("not_a_sticker");
+        }
         let bytes = match self
             .platforms
             .fetch_attachment(&source, action.authority.as_ref())
@@ -299,6 +320,14 @@ impl ToolRuntime {
         {
             Ok(bytes) => bytes,
             Err(reason) => return reject(reason.as_str()),
+        };
+        let (bytes, approval) = if let Some(description) = favorite {
+            let Ok((bytes, digest, mime)) = crate::stickers::validate(bytes).await else {
+                return reject("invalid_sticker");
+            };
+            (bytes, Some((digest, mime, description)))
+        } else {
+            (bytes, None)
         };
         let size = bytes.len();
         let destination = path.clone();
@@ -325,7 +354,25 @@ impl ToolRuntime {
             return reject("attachment_unavailable");
         }
         match staged.publish_new() {
-            Ok(()) => ActionStatus::SucceededWith(json!({"path":path,"size_bytes":size})),
+            Ok(()) => {
+                let mut result = json!({"path":path,"size_bytes":size});
+                if let Some((digest, mime, description)) = approval {
+                    result["sticker_id"] = json!(
+                        self.inbox
+                            .save_sticker(
+                                Some((&origin, source.seq)),
+                                &path,
+                                &digest,
+                                mime,
+                                &description
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                    );
+                }
+                ActionStatus::SucceededWith(result)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => reject("already_exists"),
             Err(_) => reject("file_operation_failed"),
         }
@@ -351,6 +398,13 @@ impl ToolRuntime {
 }
 
 impl CatalogProvider for ToolRuntime {
+    async fn reply_capabilities(
+        &self,
+        scope: &Scope,
+        events: &[chat_core::event::Event],
+    ) -> chat_core::turn::ReplyCapabilities {
+        self.available_media(scope, events).await
+    }
     async fn processing(&self, scope: &Scope, external_id: &str, active: bool) {
         self.platforms.processing(scope, external_id, active).await
     }
@@ -763,7 +817,11 @@ impl CatalogProvider for ToolRuntime {
                 }
             }
             if self.platforms.supports_attachment_fetch(scope).await {
-                specs.push(Workspace::save_attachment_spec());
+                specs.push(if self.platforms.reply_media(scope).await.stickers {
+                    Workspace::sticker_save_spec()
+                } else {
+                    Workspace::save_attachment_spec()
+                });
             }
             if self.platforms.supports_upload(scope).await {
                 specs.push(Workspace::upload_spec());
@@ -1132,6 +1190,8 @@ mod tests {
         assert_eq!(tool.spec.id, "text.length");
         let action = |args| Action {
             authority: None,
+            sticker_id: None,
+            voice: false,
             operation_ref: None,
             parts: vec![],
             reply_to: None,

@@ -30,6 +30,7 @@ pub(super) fn router() -> Router<AdminState> {
             JS,
             include_str!("ui/web-adapter.js"),
         ),
+        ("/admin/expression.js", JS, include_str!("ui/expression.js")),
         ("/admin/chat.js", JS, include_str!("ui/chat.js")),
         ("/admin/navigation.js", JS, include_str!("ui/navigation.js")),
     ] {
@@ -47,7 +48,7 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
             (header::REFERRER_POLICY, "no-referrer"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             ),
         ],
         body,

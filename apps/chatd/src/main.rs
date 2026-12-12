@@ -6,6 +6,8 @@ mod model_credentials;
 mod paths;
 mod platforms;
 mod plugins;
+mod speech;
+mod stickers;
 mod tool_runtime;
 mod web_fetch;
 mod web_search;
@@ -305,7 +307,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         inbox.clone(),
         platforms.clone(),
         plugins.clone(),
-        workspace,
+        workspace.clone(),
         settings.clone(),
         credentials.clone(),
     );
@@ -315,6 +317,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
         Some(address) => {
             let router = admin::router(
                 gateway.clone(),
+                workspace.clone(),
                 paths.config.clone(),
                 paths.logs.clone(),
                 credentials.clone(),
@@ -397,6 +400,8 @@ fn effective(paths: &Paths, config: &Config, source: &str, search: bool) -> serd
         "database": paths.database, "logs": paths.logs, "workspace": paths.workspace,
         "model": config.model.name, "provider": config.model.provider,
         "acp_thinking_level": config.model.acp_thinking_level,
+        "tts":{"enabled":config.tts.enabled,"provider":config.tts.provider,
+               "automatic":config.tts.automatic,"min_role":config.tts.min_role,"daily_limit":config.tts.daily_limit},
         "image_input": config.model.images_enabled(), "image_mode": format!("{:?}", config.model.image_read_mode),
         "image_generation": {
             "enabled":config.image_generation.available() && config.workspace.enabled,

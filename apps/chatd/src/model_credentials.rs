@@ -12,6 +12,7 @@ pub(crate) type GoogleAuth = Option<GoogleAuthentication>;
 const ACCOUNT_MARKER: &str = "agy-account\n";
 
 pub(crate) struct ModelCredentials {
+    pub(crate) speech: crate::speech::Speech,
     path: PathBuf,
     auth: watch::Sender<GoogleAuth>,
     account_home: PathBuf,
@@ -57,6 +58,7 @@ impl ModelCredentials {
             .filter(|key| valid_key(key))
             .map(Arc::from);
         Self {
+            speech: crate::speech::Speech::new(database),
             path,
             auth: watch::channel(value).0,
             account_home,
@@ -128,7 +130,7 @@ impl ModelCredentials {
     }
 }
 
-fn write_private(path: &Path, value: &str) -> io::Result<()> {
+pub(super) fn write_private(path: &Path, value: &str) -> io::Result<()> {
     // The same-directory rename publishes the replacement atomically.
     let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
@@ -144,7 +146,7 @@ pub(crate) fn valid_key(value: &str) -> bool {
     !value.is_empty() && value.len() <= 1024 && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn read_private(path: &Path) -> io::Result<String> {
+pub(super) fn read_private(path: &Path) -> io::Result<String> {
     use rustix::fs::{Mode, OFlags, open};
     let file = File::from(open(
         path,

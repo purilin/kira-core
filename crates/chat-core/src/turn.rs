@@ -1,4 +1,6 @@
+mod reply;
 mod tools;
+pub use reply::{ReplyCapabilities, ReplyOptions};
 
 use crate::{
     attention::{Candidate, Decision, DefaultAttention},
@@ -114,6 +116,10 @@ pub(crate) struct FocusRequest {
 pub(crate) struct OutgoingMessage {
     #[serde(default)]
     pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sticker_id: Option<i64>,
+    #[serde(default)]
+    pub(crate) voice: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parts: Vec<MessagePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,7 +138,16 @@ impl OutgoingMessage {
         if args.to_string().len() > 24 * 1024 {
             return None;
         }
-        let mut message: Self = serde_json::from_value(args.clone()).ok()?;
+        // Optional presentation hints must never eat an otherwise valid text reply.
+        let mut args = args.clone();
+        let fields = args.as_object_mut()?;
+        if !fields.get("sticker_id").is_some_and(Value::is_i64) {
+            fields.remove("sticker_id");
+        }
+        if !fields.get("voice").is_some_and(Value::is_boolean) {
+            fields.remove("voice");
+        }
+        let mut message: Self = serde_json::from_value(args).ok()?;
         if message.parts.len() > 32
             || message
                 .reply_to
@@ -156,7 +171,9 @@ impl OutgoingMessage {
                 }
             }
         }
-        (!message.text.trim().is_empty() && message.text.len() <= 16384).then_some(message)
+        ((!message.text.trim().is_empty() || message.sticker_id.is_some())
+            && message.text.len() <= 16384)
+            .then_some(message)
     }
 }
 
@@ -174,6 +191,10 @@ pub struct Action {
     pub conversation: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_id: Option<i64>,
+    #[serde(default)]
+    pub voice: bool,
     #[serde(default)]
     pub parts: Vec<MessagePart>,
     #[serde(default)]
@@ -238,6 +259,13 @@ impl ActionStatus {
 }
 
 pub trait CatalogProvider {
+    fn reply_capabilities(
+        &self,
+        _scope: &Scope,
+        _events: &[crate::event::Event],
+    ) -> impl Future<Output = ReplyCapabilities> + Send {
+        std::future::ready(ReplyCapabilities::default())
+    }
     fn processing(
         &self,
         _scope: &Scope,
@@ -779,6 +807,20 @@ where
                 .map_err(|err| err.to_string())?,
         );
     }
+    let allow_send = catalog_for
+        .permits_builtin(&origin, &unread, "message_send")
+        .await;
+    let mut replies = ReplyOptions::default();
+    if allow_send {
+        let caps = catalog_for.reply_capabilities(&origin, &unread).await;
+        let text = if caps.stickers {
+            tools::reply_topic(&unread)
+        } else {
+            String::new()
+        };
+        replies = ReplyOptions::load(inbox, &origin, caps, &text, now).await;
+        replies.context(&mut recent);
+    }
     let context = TurnContext {
         trigger: &pending.event,
         unread: &unread,
@@ -820,9 +862,6 @@ where
             .permits_builtin(&origin, &unread, "image_open")
             .await;
     let on_demand = allow_images && driver.opens_images_on_demand();
-    let allow_send = catalog_for
-        .permits_builtin(&origin, &unread, "message_send")
-        .await;
     let allow_disengage = proactive
         && config.attention.group_sleep_minutes > 0
         && pending.event.conversation_options.conversation_kind
@@ -965,6 +1004,7 @@ where
             &selection[..]
         };
         let mut offered = offer_tools(candidates, local_slots, discover);
+        replies.decorate(&mut offered);
         tools::discovery_hints(&catalog, &mut offered);
         if offer_platform {
             offered.extend(platform_api::offered_tools());
@@ -1141,6 +1181,13 @@ where
                 turn_id = pending.seq,
                 step_no
             );
+        }
+        for decision in &mut decisions {
+            if let Effect::Send(message) = &mut decision.effect
+                && !replies.check(message)
+            {
+                decision.effect = Effect::Skip("invalid_arguments");
+            }
         }
         if let Some(status) = decisions.iter().find_map(|decision| {
             if !matches!(decision.effect, Effect::External(_)) {

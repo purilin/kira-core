@@ -228,6 +228,17 @@ impl ToolRuntime {
         ) else {
             return false;
         };
+        // A queued reply may outlive its original platform connection.
+        if action.tool.is_none() && (action.voice || action.sticker_id.is_some()) {
+            let caps = self.platforms.reply_media(&target).await;
+            action.voice &= caps.voice;
+            if !caps.stickers {
+                action.sticker_id = None;
+            }
+        }
+        if action.voice && !target_managed && !self.speech_role(&target.client_id, Role::Guest) {
+            action.voice = false;
+        }
         if !drawing
             && !matches!(
                 target.client_id.as_str(),
@@ -263,7 +274,11 @@ impl ToolRuntime {
             actors: actors.clone(),
             target: actual_target.clone(),
             operation: operation.into(),
-            arguments: (!internal).then(|| action.arguments.clone()).flatten(),
+            arguments: if action.tool.is_none() && (action.voice || action.sticker_id.is_some()) {
+                Some(serde_json::json!({"voice":action.voice,"sticker_id":action.sticker_id}))
+            } else {
+                (!internal).then(|| action.arguments.clone()).flatten()
+            },
             action_id: Some(action.action_id),
         };
         let origin_role = if origin_managed && (internal || origin != *actual_target) {
@@ -334,6 +349,9 @@ impl ToolRuntime {
             };
             if !result.allowed || result.role < min {
                 return false;
+            }
+            if action.voice && !self.speech_role(&target.client_id, result.role) {
+                action.voice = false;
             }
             action.authority = Some(ActionAuthorization {
                 origin,
@@ -554,6 +572,7 @@ mod tests {
                 media_requests: mpsc::channel(1).0,
                 file_upload: true,
                 message_send: false,
+                reply_media: Default::default(),
                 processing: None,
                 label: label.into(),
                 accounts: ["bot".into()].into(),

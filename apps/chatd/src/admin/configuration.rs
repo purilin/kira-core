@@ -11,6 +11,7 @@ use std::io::Write;
 use toml_edit::{DocumentMut, Item, Table};
 
 const PERSONA: &str = "persona.system_prompt";
+const TTS_ENDPOINT: &str = "tts.base_url";
 const IMAGE_ENDPOINT: &str = "image_generation.base_url";
 
 #[derive(Clone, Copy)]
@@ -29,6 +30,56 @@ struct Field {
 }
 
 const FIELDS: &[Field] = &[
+    Field {
+        path: "tts.enabled",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tts.enabled),
+    },
+    Field {
+        path: "tts.provider",
+        kind: ValueType::Text,
+        get: |c| json!(c.tts.provider),
+    },
+    Field {
+        path: "tts.automatic",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tts.automatic),
+    },
+    Field {
+        path: "tts.voice",
+        kind: ValueType::Text,
+        get: |c| json!(c.tts.voice),
+    },
+    Field {
+        path: "tts.model",
+        kind: ValueType::Text,
+        get: |c| json!(c.tts.model),
+    },
+    Field {
+        path: "tts.base_url",
+        kind: ValueType::Text,
+        get: |c| json!(c.tts.base_url),
+    },
+    Field {
+        path: "tts.daily_limit",
+        kind: ValueType::Integer,
+        get: |c| json!(c.tts.daily_limit),
+    },
+    Field {
+        path: "tts.min_role",
+        kind: ValueType::Text,
+        get: |c| json!(c.tts.min_role),
+    },
+    Field {
+        path: "tts.speed",
+        kind: ValueType::Number,
+        get: |c| json!(c.tts.speed),
+    },
+    Field {
+        path: "tts.timeout_secs",
+        kind: ValueType::Integer,
+        get: |c| json!(c.tts.timeout_secs),
+    },
     Field {
         path: "turn.parallel_conversations",
         kind: ValueType::Integer,
@@ -312,7 +363,7 @@ const FIELDS: &[Field] = &[
 fn values(config: &Config, can_write: bool) -> Map<String, Value> {
     FIELDS
         .iter()
-        .filter(|f| can_write || !matches!(f.path, PERSONA | IMAGE_ENDPOINT))
+        .filter(|f| can_write || !matches!(f.path, PERSONA | IMAGE_ENDPOINT | TTS_ENDPOINT))
         .map(|field| (field.path.to_owned(), (field.get)(config)))
         .collect()
 }
@@ -363,7 +414,7 @@ pub(super) async fn view(
     let (active, active_revision) = &*state.active.borrow();
     let mut redacted = vec!["model.base_url", "environment_credentials"];
     if !access.can_write {
-        redacted.extend([PERSONA, IMAGE_ENDPOINT]);
+        redacted.extend([PERSONA, IMAGE_ENDPOINT, TTS_ENDPOINT]);
     }
     Ok(view_response(
         json!({
@@ -397,7 +448,7 @@ pub(super) async fn view(
 pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResponse {
     let defaults = Config::default();
     let items: Vec<_> = FIELDS.iter().map(|field| {
-        let secret = matches!(field.path, PERSONA | IMAGE_ENDPOINT) && !access.can_write;
+        let secret = matches!(field.path, PERSONA | IMAGE_ENDPOINT | TTS_ENDPOINT) && !access.can_write;
         json!({
             "path":field.path,
             "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array",ValueType::Text=>"string" },

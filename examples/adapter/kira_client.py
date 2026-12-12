@@ -6,7 +6,7 @@ import struct
 import uuid
 from urllib.parse import urlsplit
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout
 
 
 def event_key(conversation: str, native_event_id: str) -> str:
@@ -17,13 +17,16 @@ def event_key(conversation: str, native_event_id: str) -> str:
 
 
 def chat_message(account, conversation, native_id, actor, parts, *, direct=False,
-                 mentioned=False, reply_to=None, sent_at_ms=None, actor_name=None, conversation_title=None):
+                 mentioned=False, reply_to=None, sent_at_ms=None, actor_name=None, conversation_title=None,
+                 prefer_voice=False):
     event = dict(type="event", account=account, conversation=conversation,
                  external_event_id=event_key(conversation, native_id), actor=actor,
                  kind="message", delivery="conversational",
                  conversation_kind="direct" if direct else "group",
                  hint="interactive" if direct or mentioned else "background",
                  content={"parts": parts})
+    if prefer_voice:
+        event["prefer_voice"] = True
     if actor_name is not None:
         event["actor_name"] = actor_name
     if conversation_title is not None:
@@ -51,7 +54,8 @@ class PlatformRejected(Exception):
 
 class KiraClient:
     def __init__(self, base_url, token, accounts, send_message, *, resolve_image=None, resolve_attachment=None,
-                 upload_file=None, send_structured=None, authorization=None, authorize=None, capabilities=(), invoke=None):
+                 upload_file=None, send_structured=None, authorization=None, authorize=None, capabilities=(), invoke=None,
+                 send_sticker=None, send_voice=None):
         endpoint = urlsplit(base_url)
         if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.path not in ("", "/"):
             raise ValueError("base_url must be the HTTP(S) gateway origin")
@@ -60,6 +64,7 @@ class KiraClient:
         self.accounts = list(accounts)
         self.send_message = send_message
         self.send_structured = send_structured
+        self.media_senders = {"sticker": send_sticker, "voice": send_voice}
         self.resolve_image = resolve_image
         self.resolve_attachment = resolve_attachment
         self.upload_file = upload_file
@@ -78,6 +83,10 @@ class KiraClient:
                 hello = dict(type="hello", version=1, accounts=self.accounts,
                              tools=tools, media={"fetch": self.resolve_image is not None},
                              message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)})
+                if self.media_senders["sticker"]:
+                    hello["message_send"]["stickers"] = True
+                if self.media_senders["voice"]:
+                    hello["message_send"]["voice"] = True
                 if self.resolve_attachment is not None:
                     hello["media"]["attachments"] = True
                 if self.authorization:
@@ -167,27 +176,68 @@ class KiraClient:
             await socket.send_bytes(prefix + struct.pack(">I", number) + data[offset:offset + chunk])
         await socket.send_json(dict(type="media.end", request_id=request_id))
 
+    async def _check_action(self, action):
+        args, action_id = action["arguments"], action["action_id"]
+        if self.authorization:
+            authority = action.get("authorization")
+            if authority is None or self.authorize is None:
+                raise PlatformRejected("missing authority")
+            decision = await self.authorize(dict(
+                authority, target={"account": action["account"], "conversation": action["conversation"]},
+                operation=action["tool"], arguments=args, action_id=action_id,
+            ))
+            if not decision["allowed"] or decision["revision"] != authority["revision"]:
+                raise PlatformRejected("authorization changed")
+
+    async def _reply_bytes(self, http, kind, item):
+        path = item["download_path"]
+        ticket = uuid.UUID(path.removeprefix("/v1/files/"))
+        allowed = ("audio/mpeg",) if kind == "voice" else ("image/png", "image/jpeg", "image/webp")
+        limit = (5 if kind == "voice" else 8) * 1024 * 1024
+        if path != f"/v1/files/{ticket}" or item["mime"] not in allowed or not 0 < item["size_bytes"] <= limit:
+            raise PlatformRejected("invalid media descriptor")
+        async with http.get(self.base_url + path, allow_redirects=False, auto_decompress=False,
+                            timeout=ClientTimeout(total=5)) as response:
+            if response.status != 200 or response.content_length != item["size_bytes"]:
+                raise PlatformRejected("media unavailable")
+            return await response.content.readexactly(item["size_bytes"])
+
+    async def _message(self, http, action):
+        args, action_id = action["arguments"], action["action_id"]
+        target = action["account"], action["conversation"]
+        kind = next((k for k in self.media_senders if k in args), None)
+        if kind:
+            sender = self.media_senders[kind]
+            try:
+                if not sender:
+                    raise PlatformRejected("unsupported media")
+                media = await self._reply_bytes(http, kind, args[kind])
+            except (PlatformRejected, ClientError, TimeoutError, ValueError, asyncio.IncompleteReadError):
+                # Fallback is safe only before any platform send has been attempted.
+                if not args.get("text", "").strip():
+                    raise PlatformRejected("no text fallback") from None
+                await self._check_action(action)
+                args = {key: value for key, value in args.items() if key not in self.media_senders}
+            else:
+                await self._check_action(action)
+                descriptor = {key: value for key, value in args[kind].items() if key != "download_path"}
+                message_id = await sender(*target, {**args, kind: descriptor}, media, action_id)
+                return message_id, {"media_delivered": True}
+        if self.send_structured and ("parts" in args or "reply_to" in args):
+            message_id = await self.send_structured(*target, args, action_id)
+        else:
+            message_id = await self.send_message(*target, args["text"], action_id)
+        return message_id, {"media_delivered": False} if kind else None
+
     async def _action(self, http, socket, action):
         args = action["arguments"]
         action_id = action["action_id"]
         message_id = None
         data = None
         try:
-            if self.authorization:
-                authority = action.get("authorization")
-                if authority is None or self.authorize is None:
-                    raise PlatformRejected("missing authority")
-                decision = await self.authorize(dict(
-                    authority, target={"account": action["account"], "conversation": action["conversation"]},
-                    operation=action["tool"], arguments=args, action_id=action_id,
-                ))
-                if not decision["allowed"] or decision["revision"] != authority["revision"]:
-                    raise PlatformRejected("authorization changed")
+            await self._check_action(action)
             if action["tool"] == "message.send":
-                if self.send_structured and ("parts" in args or "reply_to" in args):
-                    message_id = await self.send_structured(action["account"], action["conversation"], args, action_id)
-                else:
-                    message_id = await self.send_message(action["account"], action["conversation"], args["text"], action_id)
+                message_id, data = await self._message(http, action)
             elif action["tool"] == "file.upload" and self.upload_file:
                 path = args["download_path"]
                 ticket = uuid.UUID(path.removeprefix("/v1/files/"))
@@ -212,5 +262,5 @@ class KiraClient:
             if data is not None:
                 result["data"] = data
             if isinstance(message_id, str):
-                result["data"] = {"message_id": message_id}
+                result.setdefault("data", {})["message_id"] = message_id
             await socket.send_json(result)

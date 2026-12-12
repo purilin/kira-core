@@ -1,0 +1,97 @@
+use crate::permissions::Role;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechProvider {
+    #[default]
+    FishAudio,
+    Openai,
+    Elevenlabs,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tts {
+    pub enabled: bool,
+    pub provider: SpeechProvider,
+    pub model: Option<String>,
+    pub voice: Option<String>,
+    pub base_url: Option<String>,
+    pub speed: f64,
+    pub daily_limit: u32,
+    pub min_role: Role,
+    pub automatic: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for Tts {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: SpeechProvider::FishAudio,
+            model: None,
+            voice: None,
+            base_url: None,
+            speed: 1.0,
+            daily_limit: 30,
+            min_role: Role::User,
+            automatic: false,
+            timeout_secs: 20,
+        }
+    }
+}
+
+impl Tts {
+    pub fn endpoint(&self) -> &str {
+        match self.provider {
+            SpeechProvider::FishAudio => "https://api.fish.audio/v1",
+            SpeechProvider::Openai => self
+                .base_url
+                .as_deref()
+                .unwrap_or("https://api.openai.com/v1")
+                .trim_end_matches('/'),
+            SpeechProvider::Elevenlabs => "https://api.elevenlabs.io/v1",
+        }
+    }
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if !(0.5..=2.0).contains(&self.speed)
+            || self.daily_limit > 10000
+            || !(3..=60).contains(&self.timeout_secs)
+        {
+            return Err(
+                "tts: speed must be 0.5..=2, daily_limit 0..=10000, timeout_secs 3..=60".into(),
+            );
+        }
+        for value in [&self.model, &self.voice].into_iter().flatten() {
+            if value.is_empty()
+                || value.len() > 160
+                || !value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
+                || matches!(value.as_str(), "." | "..")
+            {
+                return Err("tts: invalid model or voice ID".into());
+            }
+        }
+        if self.base_url.as_deref().is_some_and(|v| {
+            v.len() > 2048
+                || v.chars().any(char::is_whitespace)
+                || url::Url::parse(v).ok().is_none_or(|u| {
+                    let local = matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+                    !(u.scheme() == "https" || (u.scheme() == "http" && local))
+                        || u.host().is_none()
+                        || !u.username().is_empty()
+                        || u.password().is_some()
+                        || u.query().is_some()
+                        || u.fragment().is_some()
+                })
+        }) {
+            return Err(
+                "tts.base_url: use HTTPS or a loopback HTTP endpoint without credentials or query"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}

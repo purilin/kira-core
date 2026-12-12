@@ -62,6 +62,8 @@ impl Event {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ConversationOptions {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_voice: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authz: Option<crate::permissions::EventAuthorization>,
     /// An adapter may set this after the speaker has consented to cross-conversation recall.

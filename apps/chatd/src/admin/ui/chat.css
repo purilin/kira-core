@@ -135,3 +135,24 @@ svg.chat-avatar { padding:4px }
   #chat-scene,#chat-trace,#chat-side,.chat-row:last-child { animation:panel-enter .18s ease-out }
   #chat-composer,.segment button { transition:background .16s, color .16s, border-color .16s, box-shadow .16s }
 }
+
+/* Shared media controls for the platform test room and service settings. */
+.expression-body,.speech-controls,.sticker-list { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; font-size:13px }
+.expression-body { padding:18px 22px }
+.expression-row { display:flex; gap:10px; align-items:center; flex-wrap:wrap }
+.expression-row > input,.expression-row > div { flex:1 1 165px; min-width:0; overflow-wrap:anywhere }
+.expression-body .button,.speech-controls .button { justify-self:start }
+.expression-note,.speech-status,.past-media { font-size:12px; color:var(--muted); line-height:1.65; margin:0 }
+.expression-note:empty,.sticker-list:empty { display:none }
+.speech-status { overflow-wrap:anywhere; color:var(--accent); font-weight:600 }
+.sticker-list > div { border-top:1px solid var(--border); padding-top:12px }
+#chat-scene .voice-test label,.collect-image,.voice-test summary { display:flex; align-items:center; gap:6px; cursor:pointer }
+.collect-image { white-space:nowrap; margin-left:6px }
+.collect-image input,.voice-test input { accent-color:var(--accent) }
+.voice-test summary { color:var(--accent); margin:12px 0; font-size:13px }
+.voice-test summary::after { content:"+"; margin-left:auto }
+.voice-test details[open] summary::after { content:"−" }
+.chat-voice,.speech-controls audio { display:block; width:100%; min-width:0; height:38px }
+.chat-voice { width:min(290px,54vw); margin-top:7px }
+.past-media { display:block }
+.speech-controls textarea { resize:vertical; min-height:72px }

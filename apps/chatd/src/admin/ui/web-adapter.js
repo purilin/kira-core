@@ -28,7 +28,7 @@ class WebAdapter {
     return {
       type:"hello", version:1, accounts:["kira"], actor_scope:"account",
       tools:["message.send","file.upload"], processing:true,
-      message_send:{parts:true, reply:true}, media:{fetch:true, attachments:true},
+      message_send:{parts:true, reply:true, stickers:true, voice:true}, media:{fetch:true, attachments:true},
       authorization:{version:1, revision:this.revision,
         conversation_results:["room.info","message.react"],
         standard:{"message.send":"guest","media.fetch":"user","file.upload":"user"}},
@@ -126,6 +126,26 @@ class WebAdapter {
     }
   }
 
+  async download(item, kind) {
+    if (!/^\/v1\/files\/[0-9a-f-]{36}$/.test(item.download_path) ||
+        !Number.isSafeInteger(item.size_bytes) || item.size_bytes <= 0 || item.size_bytes > 32*1024*1024)
+      throw new Error("bad_ticket");
+    const response = await fetch("/admin/v1/chat/files/"+item.download_path.split("/").pop(),
+      {headers:{Authorization:"Bearer "+state.token},cache:"no-store",redirect:"error"});
+    if (!response.ok) throw new Error("download_failed");
+    const blob = await response.blob();
+    if (blob.size !== item.size_bytes) throw new Error("download_changed");
+    const images = {png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",webp:"image/webp"};
+    if (kind === "voice" && item.mime === "audio/mpeg") return new File([blob],"语音.mp3",{type:item.mime});
+    if (kind === "sticker") {
+      const ext = Object.keys(images).find(key=>images[key] === item.mime);
+      if (ext) return new File([blob],"表情-"+item.id+"."+ext,{type:item.mime});
+    }
+    if (kind !== "file") throw new Error("unsupported_media");
+    const mime = images[item.filename.split(".").pop().toLowerCase()];
+    return new File([blob],item.filename,{type:mime || "application/octet-stream"});
+  }
+
   async action(frame, ws) {
     const {authorization, tool, arguments:args, action_id, conversation:room} = frame;
     const done = result => ws === this.ws && this.send({type:"result",action_id,...result});
@@ -145,15 +165,11 @@ class WebAdapter {
         case "message.send":
         case "file.upload": {
           let file;
-          if (tool === "file.upload") {
-            if (!/^\/v1\/files\/[0-9a-f-]{36}$/.test(args.download_path) || args.size_bytes > 32*1024*1024) throw new Error("bad_ticket");
-            const response = await fetch("/admin/v1/chat/files/"+args.download_path.split("/").pop(),
-              {headers:{Authorization:"Bearer "+state.token},cache:"no-store",redirect:"error"});
-            if (!response.ok) throw new Error("download_failed");
-            const blob = await response.blob();
-            if (blob.size !== args.size_bytes || !permitted() || ws !== this.ws) throw new Error("download_changed");
-            const mime = {png:"image/png", jpg:"image/jpeg", jpeg:"image/jpeg", webp:"image/webp"}[args.filename.split(".").pop().toLowerCase()];
-            file = new File([blob],args.filename,{type:mime || "application/octet-stream"});
+          const kind = tool === "file.upload" ? "file" : args.voice ? "voice" : args.sticker ? "sticker" : null;
+          if (kind) {
+            try { file = await this.download(kind === "file" ? args : args[kind], kind); }
+            catch (error) { if (kind === "file" || !args.text?.trim()) throw error; }
+            if (!permitted() || ws !== this.ws) throw new Error("permission_denied");
           }
           const id = "out-"+action_id;
           const text = args.parts?.map(part => part.type === "mention"
@@ -161,6 +177,7 @@ class WebAdapter {
             : part.text).join("") || args.text || "";
           this.ui.deliver(room,{id, actor:"assistant", time:Date.now(), text, reply:args.reply_to, file});
           data = {message_id:id};
+          if (kind && kind !== "file") data.media_delivered = !!file;
           break;
         }
         default: throw new Error("unsupported");
@@ -173,7 +190,7 @@ class WebAdapter {
 
   members(room) { return room === "direct" ? ["me"] : Object.keys(this.people); }
 
-  publish(room,actor,kind,content,delivery,related,file) {
+  publish(room,actor,kind,content,delivery,related,file,preferVoice=false) {
     if (!this.ready) return;
     const person = this.people[actor];
     const event = {type:"event",account:"kira",conversation:room,conversation_kind:room,conversation_title:WebAdapter.rooms[room],
@@ -181,6 +198,7 @@ class WebAdapter {
       sent_at_ms:Date.now(),external_event_id:crypto.randomUUID(),relates_to:related,
       hint:delivery === "immediate" || delivery === "wake" ? "wake" : delivery === "background" ? "background" : "interactive",
       delivery:delivery === "immediate" ? "immediate" : "conversational"};
+    if (preferVoice) event.prefer_voice = true;
     if (!this.send(event)) return;
     if (file) {
       const index = content.parts.length-1;

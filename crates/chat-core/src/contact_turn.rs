@@ -5,7 +5,7 @@ use crate::{
     context::HistoryItem,
     inbox::{ContactClaim, HistoryQuery, Inbox, MemoryDependencies},
     model::{ModelDriver, ModelStep},
-    turn::{Effect, TurnOutcome, builtin_effect},
+    turn::{Effect, OutgoingMessage, ReplyCapabilities, ReplyOptions, TurnOutcome, builtin_effect},
 };
 use serde_json::Value;
 
@@ -14,12 +14,22 @@ pub struct ContactRequest {
     pub history: Vec<Value>,
     pub thought: Option<String>,
     pub memory: Vec<HistoryItem>,
+    pub replies: ReplyOptions,
 }
 
 pub async fn run_contact(
     inbox: &Inbox,
     driver: &impl ModelDriver,
     claim: ContactClaim,
+) -> Result<TurnOutcome, String> {
+    run_contact_with_media(inbox, driver, claim, ReplyCapabilities::default()).await
+}
+
+pub async fn run_contact_with_media(
+    inbox: &Inbox,
+    driver: &impl ModelDriver,
+    claim: ContactClaim,
+    caps: ReplyCapabilities,
 ) -> Result<TurnOutcome, String> {
     let trigger = &claim.trigger;
     let scope = Scope {
@@ -56,14 +66,32 @@ pub async fn run_contact(
                 .map_err(|error| error.to_string())?,
         );
     }
+    let topic = claim
+        .thought
+        .as_deref()
+        .or_else(|| entries.first()?.get("text")?.as_str())
+        .unwrap_or_default();
+    let replies = ReplyOptions::load(
+        inbox,
+        &scope,
+        ReplyCapabilities {
+            stickers: caps.stickers,
+            ..Default::default()
+        },
+        topic,
+        now,
+    )
+    .await;
+    replies.context(&mut memory);
     let request = ContactRequest {
+        replies,
         history: entries.into_iter().rev().collect(),
         thought: claim.thought,
         memory,
     };
     let result = driver.contact(&request).await;
     let step = result.as_ref().ok();
-    let send = step.and_then(contact_send);
+    let send = step.and_then(|step| contact_send(step, &request.replies));
     let recorded = inbox
         .finish_contact(trigger, step, send, &dependencies)
         .await
@@ -76,10 +104,22 @@ pub async fn run_contact(
     })
 }
 
-fn contact_send(step: &ModelStep) -> Option<(&str, String)> {
+fn contact_send<'a>(
+    step: &'a ModelStep,
+    options: &ReplyOptions,
+) -> Option<(&'a str, OutgoingMessage)> {
     let text = step.text.trim();
     if !step.incomplete && step.calls.is_empty() && !text.is_empty() && text.len() <= 16384 {
-        return Some(("contact-text", text.to_owned()));
+        return Some((
+            "contact-text",
+            OutgoingMessage {
+                text: text.to_owned(),
+                parts: vec![],
+                reply_to: None,
+                sticker_id: None,
+                voice: false,
+            },
+        ));
     }
     let [call] = step.calls.as_slice() else {
         return None;
@@ -92,8 +132,8 @@ fn contact_send(step: &ModelStep) -> Option<(&str, String)> {
         .as_deref()
         .filter(|id| !id.trim().is_empty() && id.len() <= 256)?;
     match builtin_effect(call) {
-        Effect::Send(message) if message.parts.is_empty() && message.reply_to.is_none() => {
-            Some((id, message.text))
+        Effect::Send(mut message) if message.parts.is_empty() && message.reply_to.is_none() => {
+            options.check(&mut message).then_some((id, message))
         }
         _ => None,
     }

@@ -60,6 +60,7 @@ pub struct AttachmentSource {
     pub external_event_id: String,
     pub media_ref: String,
     pub kind: String,
+    pub sticker: bool,
     pub name: Option<String>,
     pub mime: Option<String>,
     pub size_bytes: Option<u64>,
@@ -128,6 +129,8 @@ impl AttachmentSource {
             external_event_id: event.event.external_event_id.clone(),
             media_ref: attachment_ref(part)?.to_owned(),
             kind: part["type"].as_str()?.to_owned(),
+            sticker: part["type"] == "sticker"
+                || (part["type"] == "image" && part["sticker"] == true),
             name: attachment_name(part).map(str::to_owned),
             mime: attachment_mime(part).map(str::to_owned),
             size_bytes: part["size_bytes"].as_u64(),
@@ -143,6 +146,9 @@ pub(crate) fn attachment_metadata(part: &Value, seq: i64, index: usize) -> Optio
         return None;
     }
     let mut metadata = json!({"type":kind, "part_index":index});
+    if kind == "sticker" || (kind == "image" && part["sticker"] == true) {
+        metadata["sticker"] = json!(true);
+    }
     if let Some(id) = id {
         if kind == "image" {
             metadata["image_id"] = json!(id);

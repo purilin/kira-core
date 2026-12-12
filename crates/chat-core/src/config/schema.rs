@@ -10,6 +10,7 @@ pub struct Config {
     pub config_version: u32,
     pub timezone: Option<String>,
     pub model: Model,
+    pub tts: super::Tts,
     pub image_generation: super::ImageGeneration,
     pub persona: Persona,
     pub budget: Budget,
@@ -33,6 +34,7 @@ impl Default for Config {
             config_version: 1,
             timezone: None,
             model: Model::default(),
+            tts: Default::default(),
             image_generation: Default::default(),
             persona: Persona::default(),
             budget: Budget::default(),
@@ -307,6 +309,7 @@ impl Config {
         if config.config_version != 1 {
             return Err("config_version: supported version is 1".into());
         }
+        config.tts.validate()?;
         config.image_generation.validate()?;
         if config.tools.organize_min_role == crate::permissions::Role::Guest {
             return Err("tools.organize_min_role: expected user or admin".into());

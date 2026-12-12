@@ -30,8 +30,18 @@ pub(crate) struct UploadFile {
 pub(crate) const FILE_UPLOAD: &str = "file.upload";
 pub(crate) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
+pub(crate) enum Transfer {
+    File(UploadFile),
+    Sticker {
+        bytes: axum::body::Bytes,
+        mime: String,
+        id: i64,
+    },
+    Voice(axum::body::Bytes),
+}
+
 pub(crate) struct Dispatch {
-    pub(crate) upload: Option<UploadFile>,
+    pub(crate) upload: Option<Transfer>,
     pub(crate) deadline: Instant,
     pub(crate) action: Action,
     pub(crate) completion: oneshot::Sender<ActionStatus>,
@@ -83,6 +93,7 @@ pub(crate) struct Session {
     pub(crate) media_requests: mpsc::Sender<MediaDispatch>,
     pub(crate) file_upload: bool,
     pub(crate) message_send: bool,
+    pub(crate) reply_media: chat_core::turn::ReplyCapabilities,
     pub(crate) processing: Option<mpsc::Sender<serde_json::Value>>,
     pub(crate) label: String,
     pub(crate) conversation_guidance: ConversationGuidance,
@@ -179,7 +190,7 @@ impl PlatformSessions {
                         "id":id,"label":session.label,"account_count":session.accounts.len(),
                         "message_send":session.message_send,"media_fetch":session.media.fetch,
                         "attachment_fetch":session.media.attachments,
-                        "file_upload":session.file_upload,"capabilities":tools,
+                        "file_upload":session.file_upload,"stickers":session.reply_media.stickers,"voice":session.reply_media.voice,"capabilities":tools,
                     }),
                 )
             })
@@ -380,6 +391,16 @@ impl PlatformSessions {
             .is_some_and(|s| s.message_send && s.accounts.contains(&scope.account))
     }
 
+    pub(crate) async fn reply_media(&self, scope: &Scope) -> chat_core::turn::ReplyCapabilities {
+        self.sessions
+            .lock()
+            .await
+            .get(&scope.client_id)
+            .filter(|s| s.message_send && s.accounts.contains(&scope.account))
+            .map(|s| s.reply_media)
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn supports_upload(&self, scope: &Scope) -> bool {
         self.sessions
             .lock()
@@ -401,7 +422,7 @@ impl PlatformSessions {
     pub(crate) async fn dispatch(
         &self,
         action: Action,
-        upload: Option<UploadFile>,
+        upload: Option<Transfer>,
         timeout: Duration,
     ) -> ActionStatus {
         let deadline = Instant::now() + timeout;
@@ -523,6 +544,7 @@ mod guidance_tests {
             media_requests: mpsc::channel(1).0,
             file_upload: false,
             message_send: false,
+            reply_media: Default::default(),
             processing: None,
             label: label.into(),
             accounts: HashSet::from(["bot".into()]),

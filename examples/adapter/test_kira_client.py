@@ -105,5 +105,32 @@ class AdapterCallbacks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames, [{"type": "result", "action_id": 42, "ok": False}])
 
 
+class ReplyMedia(unittest.IsolatedAsyncioTestCase):
+    async def test_opt_in_voice_or_fallback_only_before_platform_call(self):
+        from unittest.mock import AsyncMock
+        voice = AsyncMock(return_value="v1")
+        text = AsyncMock(return_value="t1")
+        client = KiraClient("http://localhost", "test", ["bot"], text, send_voice=voice)
+        self.assertTrue(chat_message("bot", "one", "e", "me", [], prefer_voice=True)["prefer_voice"])
+        item = {"mime": "audio/mpeg", "size_bytes": 3, "download_path": "/v1/files/" + str(uuid.uuid4())}
+        action = {"tool": "message.send", "account": "bot", "conversation": "one", "action_id": 12,
+                  "arguments": {"voice": item, "text": "hello"}}
+        socket = AsyncMock()
+        client._reply_bytes = AsyncMock(return_value=b"mp3")
+        await client._action(None, socket, action)
+        args = voice.await_args.args
+        self.assertEqual(args[3], b"mp3")
+        self.assertNotIn("download_path", args[2]["voice"])
+        self.assertEqual(socket.send_json.await_args.args[0]["data"], {"media_delivered": True, "message_id": "v1"})
+        voice.side_effect = TimeoutError()
+        await client._action(None, socket, action)
+        text.assert_not_called()
+        socket.send_json.assert_awaited_once()
+        client._reply_bytes.side_effect = TimeoutError()
+        await client._action(None, socket, action)
+        text.assert_awaited_once_with("bot", "one", "hello", 12)
+        self.assertEqual(socket.send_json.await_args.args[0]["data"], {"media_delivered": False, "message_id": "t1"})
+
+
 if __name__ == "__main__":
     unittest.main()

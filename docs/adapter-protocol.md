@@ -95,6 +95,29 @@ Core 在已授权能力中按平台、类别和查询词筛选，并返回操作
 
 原生工具在宿主编译时通过 Rust `PluginRegistry` 注册。可以用 `[plugins.text]`、`enabled = true` 启用本地文本长度示例，修改该表后重启。插件提供入站注意力提示、上下文补充、候选过滤、调用前检查和结果观察。
 
+## 表情与语音回复
+
+同一条 `message.send` 支持可选的 `sticker` 或 `voice`。两项分别协商，按实际能力声明，并检查 `hello_ack.message_send`。缺省仍为原来的文字协议。声明收图、上传普通文件或支持引用都不会自动开启它们。
+
+```json
+{"type":"hello","version":1,"accounts":["bot"],"tools":["message.send"],"message_send":{"stickers":true,"voice":true},"media":{"fetch":true,"attachments":true}}
+```
+
+- 允许收藏的入站表情可用 `{"type":"image","sticker":true,"media_ref":"opaque","mime":"image/webp"}`。需要提供原件下载能力 `media.attachments`。建议优先使用 image 段，模型能按看图策略理解内容。独立的 `type:"sticker"` 也可作为附件收藏。请仅对用户允许复用的图片标记。
+- 需要朗读本轮短回复时，事件顶层传 `"prefer_voice":true`。合批以最后一条的偏好为准，所有发言人都需满足最低角色。服务配置和密钥由 Core 管理，见[语音与表情](admin-api.md#语音与表情)。
+- 模型只会拿到本轮可用的选项。它可以选择表情编号，或在允许自主发语音时选择朗读。适配器只处理最终动作。
+
+```json
+{"type":"action","action_id":81,"account":"bot","conversation":"team","tool":"message.send","arguments":{"text":"晚安呀","sticker":{"id":7,"mime":"image/webp","size_bytes":8100,"download_path":"/v1/files/17d62d16-159d-4521-b5f9-1d9b67a99a4c"}}}
+{"type":"action","action_id":82,"account":"bot","conversation":"team","tool":"message.send","arguments":{"text":"早点休息","voice":{"mime":"audio/mpeg","size_bytes":14321,"download_path":"/v1/files/11b9b49c-a017-4940-bebe-786eb92a5c3b"}}}
+```
+
+沿用下节下载协议。用当前适配器 Bearer 从同一网关取文件，禁止重定向，校验大小后按描述中的 MIME 处理。表情为 PNG、JPEG 或 WebP，最多 8 MiB，可有配文或单发。语音为 MP3，最多 5 MiB，`text` 为朗读原文与降级内容，语音成功时无需再发一条文字。平台若要求特定音频编码，由适配器转换。临时下载路径在回执、超时、断线后失效，不写入历史。
+
+每个动作只回一次结果。成功示例为 `{"type":"result","action_id":82,"ok":true,"data":{"media_delivered":true,"message_id":"m82"}}`。下载失败或平台确定未发送时，如有可用文字，可发送文字并返回 `media_delivered:false`。单独的表情没有配文可退回，失败应回 `ok:false`。平台是否已经发送不明确时不要自动补发，避免重复。角色协议下还需复核授权与版本。
+
+[Python 客户端](../examples/adapter/kira_client.py) 支持可选的 `send_sticker`、`send_voice` 异步回调，传入 `(account, conversation, arguments, bytes, action_id)`，返回消息 ID。客户端自动协商并下载媒体，回调收到的参数已移除下载路径。`chat_message(..., prefer_voice=True)` 可请求本轮优先语音。
+
 ## 上传共享文件
 
 收到文件或图片时，适配器在 `content.parts` 的对应段提供 `media_ref`。例如 `{"type":"file","name":"作业.pdf","mime":"application/pdf","media_ref":"adapter-ref-42"}`。支持取原件的适配器在 hello 中声明 `"media":{"attachments":true}`，响应 Core 的分块请求。已支持 `media.fetch` 的适配器可以沿用原协议保存 PNG、JPEG 和 WebP。协商、限额和 Python 回调见[媒体协议](multimodal-protocol.md)。

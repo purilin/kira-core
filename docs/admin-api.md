@@ -24,6 +24,33 @@
 关系图谱按平台与会话区分图中的节点。可以拖动与缩放画布、点选节点聚焦邻接关系，也可用列表选择。写令牌可以从私聊情景添加关系、修改关系对象和描述，以及停用关系。原始情景、事件和编辑审计继续保留。
 
 
+## 语音与表情
+
+在「配置 → 语音与表情」启用语音、选择供应商，保存配置后再保存对应的 API Key。可在同页或「聊天体验 → 场景设置 → 语音试听」直接合成一段话。试听绕过聊天模型，使用真实的合成额度。勾选「优先语音回复」可测试整个适配器链路，播放器不自动播放。
+
+| 服务 | `tts.provider` | 默认模型 | `tts.voice` | 可选环境变量 |
+|---|---|---|---|---|
+| [Fish Audio](https://docs.fish.audio/features/text-to-speech) | `fish_audio` | `s2-pro` | 声音模型的 `reference_id`，可省略 | `FISH_API_KEY` |
+| [OpenAI](https://platform.openai.com/docs/guides/text-to-speech) 兼容 | `openai` | `gpt-4o-mini-tts` | 默认 `coral` | `KIRA_TTS_OPENAI_KEY`，仅默认地址 |
+| [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) | `elevenlabs` | `eleven_multilingual_v2` | 必填 `voice_id` | `ELEVENLABS_API_KEY` |
+
+默认关闭。详见 [配置示例](../config/default.toml) 的 `[tts]`，可热加载。自定义 OpenAI 兼容服务填含版本路径的 `base_url`，要求 HTTPS 或本机 HTTP。密钥单独保存在数据库旁的私有文件中，按服务与地址隔离，优先于环境变量。只向合成服务发送待朗读的正文和合成参数，请使用可信供应商。对外使用时应向用户说明声音由 AI 合成。
+
+默认只响应适配器请求的语音偏好。开启 `automatic` 后模型也能选择短语音。仅朗读最多 500 字的普通文字，引用、提及、表情及超长回复保留原形式。聊天合成要求适配器声明语音能力，并满足 `min_role`，默认 user，未声明角色视作 guest。角色模式还受受信角色上限约束。默认每天 30 次，按 UTC 日重置。请求发出即计入，供应商失败也可能计数。合成遇到超时、无额度等情况自动保留文字。
+
+开启工作区后，在聊天面板选图并勾选「允许收藏为表情」，可让模型用 `attachment_save` 一并保存用途。聊天收藏限原会话，原消息撤回或编辑后不再推荐。已有表情可由管理员按工作区相对路径和用途手动导入，**手动导入的图对所有支持表情的会话共享**。每轮仅从本会话与共享收藏各最近 128 张中选至多 3 个编号和说明，依据用途、话题和最近使用记录筛选。模型自行判断是否使用，无额外模型请求。成功使用后冷却 10 分钟，发前校验文件指纹，移除收藏保留原文件。不会自动扫描或分享其他图片。
+
+管理 API 使用与其他管理操作相同的令牌。除查询语音状态外均需写权限。
+
+| 请求 | 数据 |
+|---|---|
+| `GET /admin/v1/tts` | 当前服务、密钥来源、绑定标识 `binding`、可用状态、当日用量与上限 |
+| `PUT /admin/v1/tts` | 传 `binding` 和 `api_key`，空字符串清除本机密钥 |
+| `POST /admin/v1/tts/preview` | 传 `binding` 和 `text`，返回 `audio/mpeg` |
+| `GET /admin/v1/stickers?before=42` | 按编号降序，每页至多 40 条。首屏省略 before |
+| `POST /admin/v1/stickers` | 传 `path` 和 1 到 96 字的单行 `description`，返回共享收藏编号 |
+| `DELETE /admin/v1/stickers/{id}` | 按编号移除，返回 `changed` |
+
 ## 聊天体验
 
 在概览点击「开始聊天」，或访问 `/admin/#chat`。需要管理写权限，首次进入时网页会自动注册并连接 `Kira Web`。只浏览其他管理页面不会启动这个适配器。

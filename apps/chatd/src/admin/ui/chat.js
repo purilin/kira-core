@@ -162,7 +162,7 @@ const chatPanel = (() => {
         }
         return {id:eventId,actor:item.actor,time:item.time_ms,seq,kind:item.kind,history:true,historyTruncated:item.text_truncated,
           text:item.text + (item.text_truncated ? "…" : ""), attachments:item.attachments,
-          original:item.edited_from, reply:item.reply_to || item.delivered?.message?.reply_to};
+          media:item.delivered?.message, original:item.edited_from, reply:item.reply_to || item.delivered?.message?.reply_to};
       });
       if (older) r.messages.unshift(...records.filter(m=>!previous.has(m.id)));
       else {
@@ -207,6 +207,13 @@ const chatPanel = (() => {
       message.url = URL.createObjectURL(file);
       urls.add(message.url);
     }
+    if (file.type === "audio/mpeg" && message.actor === "assistant") {
+      const player = el("audio","chat-voice");
+      player.controls = true;
+      player.preload = "metadata";
+      player.src = message.url;
+      return player;
+    }
     const link = el("a","chat-download");
     link.href = message.url;
     link.download = file.name;
@@ -234,6 +241,8 @@ const chatPanel = (() => {
         content.append(el("blockquote","",target && !target.removed ? displayName(target.actor)+" · "+excerpt(target) : "引用消息"));
       }
       if (m.kind === "interaction") content.append(icon("wave")," 拍了拍 Kira");
+      if (!m.file && (m.media?.sticker || m.media?.voice))
+        content.append(el("small","past-media",m.media.sticker ? "表情 #"+m.media.sticker.id : "语音转写"));
       if (m.text) content.append(el("span","",m.text));
       if (m.file) content.append(fileLink(m));
       else for (const a of m.attachments || []) content.append(el("div","","附件 · "+(a.name || a.type)+"（原件已过期）"));
@@ -317,6 +326,15 @@ const chatPanel = (() => {
     const target = r.edit || r.reply;
     if (target) context.append(el("span","",(r.edit ? "编辑 · " : "引用 · ")+excerpt(target)),mini("close","取消",clearTarget));
     if (r.file && !r.edit) context.append(el("span","",r.file.name),mini("close","移除附件",()=>{r.file=null; updateComposer();}));
+    if (r.file && !r.edit && imageType(r.file)) {
+      const label = el("label","collect-image");
+      const toggle = el("input");
+      toggle.type = "checkbox";
+      toggle.checked = !!r.collect;
+      toggle.onchange = () => { r.collect = toggle.checked; };
+      label.append(toggle,"允许收藏为表情");
+      context.append(label);
+    }
     context.hidden = !context.childElementCount;
     $("chat-mention").hidden = current !== "group" || !!r.edit;
     $("chat-mention").setAttribute("aria-pressed",String(!!r.mention));
@@ -333,13 +351,15 @@ const chatPanel = (() => {
     const max = imageType(file) ? limits?.max_image_bytes : limits?.max_attachment_bytes;
     if (!max) return tip("尚未协商附件传输，请检查连接。");
     if (!file.size || file.size > max) return tip("请选择非空文件，最大 "+max/1048576+" MB。");
+    room().collect = false;
     room().file = file;
     updateComposer();
     input.focus();
   }
   function send(poke=false) {
     const r = room();
-    const text = input.value.trim();
+    const collect = !poke && !r.edit && r.file && r.collect && imageType(r.file);
+    const text = input.value.trim() || (collect ? "请把这张表情包收藏起来，合适时可以用。" : "");
     if (r.edit) return text && changeMessage(r.edit,text);
     const file = !poke && r.file;
     if (!poke && !text && !file) return;
@@ -350,11 +370,11 @@ const chatPanel = (() => {
     if (mention) parts.push({type:"mention",actor:"kira",name:"Kira"});
     if (text) parts.push({type:"text",text});
     if (file) parts.push({type:imageType(file) ? "image" : "file", name:file.name, mime:file.type || "application/octet-stream",
-      media_ref:crypto.randomUUID(),size_bytes:file.size});
+      media_ref:crypto.randomUUID(),size_bytes:file.size,...(collect ? {sticker:true} : {})});
     const content = poke ? {type:"poke",label:"拍一拍",summary:"拍了拍 Kira"} :
       {text:(mention ? "@Kira " : "")+text,parts,reply_to:r.reply?.id};
     const delivery = mention && r.delivery !== "immediate" ? "wake" : r.delivery;
-    const event = adapter.publish(current,r.actor,poke ? "interaction" : "message",content,delivery,undefined,file);
+    const event = adapter.publish(current,r.actor,poke ? "interaction" : "message",content,delivery,undefined,file,r.voice && !$("chat-voice").disabled);
     if (!event) return tip("请先连接适配器");
     const message = {id:event.external_event_id,actor:r.actor,time:event.sent_at_ms,kind:event.kind,text:content.text,
       reply:content.reply_to,file,status:"发送中"};
@@ -385,6 +405,10 @@ const chatPanel = (() => {
     $("chat-role").value = role;
     $("chat-role-info").textContent = role === "admin" ? "同账号生效。宿主仍按内部工具权限校验。" :
       role === "guest" ? "可聊天和查看成员，不能取附件或添加表情。" : "可使用表情和附件。宿主工具另按配置授权。";
+    const enabled = state.config.effective["tts.enabled"];
+    $("chat-voice").disabled = !enabled;
+    $("chat-voice").checked = !!r.voice && enabled;
+    $("chat-voice-info").textContent = enabled ? "本会话的短回复优先朗读，需满足角色与额度要求。" : "可在配置的「语音与表情」中启用。";
     $("chat-delivery").value = r.delivery;
     $("chat-delivery-info").textContent = deliveries[r.delivery];
     const model = state.config.effective?.["model.name"];
@@ -430,6 +454,11 @@ const chatPanel = (() => {
     state.group = "model";
     $("settings-search").value = "";
     $("modified-only").checked = false;
+  };
+  $("chat-voice").onchange = () => { room().voice = $("chat-voice").checked; };
+  $("chat-preview").ontoggle = () => {
+    if ($("chat-preview").open) $("chat-speech").replaceChildren(speechControls(false));
+    else $("chat-speech").replaceChildren();
   };
   $("chat-role").onchange = event => { adapter.setRole(room().actor,event.target.value); scene(); };
   $("chat-delivery").onchange = event => { room().delivery = event.target.value; scene(); };
@@ -479,6 +508,8 @@ const chatPanel = (() => {
   });
 
   function reset() {
+    $("chat-preview").open = false;
+    $("chat-speech").replaceChildren();
     adapter?.close();
     for (const r of Object.values(rooms || {})) {
       clearTimeout(r.timer);
@@ -501,6 +532,7 @@ const chatPanel = (() => {
     $("chat-readonly").hidden = !panel.hidden;
     if (panel.hidden) return;
     $("chat-alert").hidden = true;
+    $("chat-preview").open = false;
     if (adapter) return selectRoom(current);
     adapter = new WebAdapter({trace,connection,react,deliver,event});
     rooms = {direct:roomState(),group:roomState()};

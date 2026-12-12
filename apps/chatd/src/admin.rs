@@ -1,6 +1,7 @@
 mod chat;
 mod configuration;
 mod events;
+mod expression;
 mod google_login;
 mod memory_library;
 mod model_auth;
@@ -66,6 +67,7 @@ impl Credentials {
 #[derive(Clone)]
 pub(crate) struct AdminState {
     gateway: crate::gateway::Gateway,
+    workspace: Option<Arc<crate::workspace::Workspace>>,
     chat_tickets: Arc<chat::Tickets>,
     inbox: Inbox,
     platforms: PlatformSessions,
@@ -82,6 +84,7 @@ pub(crate) struct AdminState {
 
 pub(crate) fn router(
     gateway: crate::gateway::Gateway,
+    workspace: Option<Arc<crate::workspace::Workspace>>,
     config_path: PathBuf,
     log_path: PathBuf,
     models: Arc<ModelCredentials>,
@@ -92,6 +95,7 @@ pub(crate) fn router(
         inbox: gateway.inbox.clone(),
         platforms: gateway.platforms.clone(),
         gateway,
+        workspace,
         chat_tickets: Default::default(),
         config_path,
         log_path,
@@ -161,6 +165,7 @@ pub(crate) fn router(
         .route("/admin/v1/identities/unlink", post(unlink_identity))
         .route("/admin/v1/jobs", get(jobs))
         .route("/admin/v1/jobs/{id}/retry", post(retry))
+        .merge(expression::router())
         .merge(memory_library::router())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(credentials, authorize))

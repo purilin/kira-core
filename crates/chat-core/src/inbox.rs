@@ -23,6 +23,9 @@ pub use contact::ContactClaim;
 mod history;
 pub use history::HistoryQuery;
 mod media;
+mod speech;
+mod stickers;
+pub use stickers::Sticker;
 mod outbox;
 mod processing;
 mod turns;
@@ -73,7 +76,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 36 {
+        if version > 37 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -365,6 +368,11 @@ impl Inbox {
         }
         if version < 36 {
             sqlx::raw_sql(include_str!("../migrations/0036_observation_budget.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 37 {
+            sqlx::raw_sql(include_str!("../migrations/0037_reply_media.sql"))
                 .execute(&mut *transaction)
                 .await?;
         }

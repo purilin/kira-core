@@ -20,6 +20,8 @@ const INTERACTION: &str = "结合互动类型、标签、摘要和目标理解�
 const PLAIN_REPLY: &str = "私聊单条回复直接写入最终正文，使用工具之后也一样。分条、提及、引用或伴随工具调用时用 message_send。调用工具时正文不会发送。";
 const EXPLICIT_REPLY: &str = "在当前会话中说话必须调用 message_send。";
 const SEND: &str = "每次 message_send 按顺序发送一条消息。不要发送内部笔记或工具操作旁白。";
+const STICKER: &str = "想用表情时调用 message_send 并选 sticker_id。只用当前候选，不上传工作区的普通图片，贴合情绪才使用。";
+const VOICE: &str = "需要语音时用 message_send(text, voice=true)，不写动作旁白、网址或私密信息。";
 const NO_SEND: &str = "本步骤不可发送聊天消息。";
 const WATCH: &str = "需要等某个人或事件时调用 attention_watch 并结束本轮。";
 const DISCOVERY: &str =
@@ -35,7 +37,7 @@ pub(crate) fn chat_prompt_layers() -> rig_core::serde_json::Value {
         "conversation": {"recent":RECENT,"guidance":GUIDANCE,"direct": DIRECT, "group": GROUP, "interaction": INTERACTION, "own_activity": OWN_ACTIVITY},
         "step": {
             "external":EXTERNAL, "files":FILES,"plain_reply": PLAIN_REPLY, "explicit_reply": EXPLICIT_REPLY, "send": SEND,
-            "no_send": NO_SEND, "watch": WATCH, "discovery": DISCOVERY,
+            "sticker": STICKER, "voice": VOICE, "no_send": NO_SEND, "watch": WATCH, "discovery": DISCOVERY,
             "history": HISTORY, "global_memory": GLOBAL_MEMORY, "attachment": ATTACHMENT,
             "image": IMAGE, "platform": PLATFORM, "continuation": CONTINUATION,
         },
@@ -113,6 +115,18 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         sections.push(SEND);
     } else {
         sections.push(NO_SEND);
+    }
+    if let Some(send) = request
+        .tools
+        .iter()
+        .find(|tool| tool.name == "message_send")
+    {
+        if send.schema["properties"].get("sticker_id").is_some() {
+            sections.push(STICKER);
+        }
+        if send.schema["properties"].get("voice").is_some() {
+            sections.push(VOICE);
+        }
     }
     if offered("attention_watch") {
         sections.push(WATCH);
