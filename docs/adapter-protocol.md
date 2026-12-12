@@ -4,6 +4,8 @@
 
 适配器可在 `hello` 中声明 `"media":{"fetch":true}`，用 `content.parts` 上报图文并响应 Core 的按需取图。握手、分块格式和模型配置见 [多模态接入](multimodal-protocol.md)。
 
+适配器向管理台开放自定义设置的提案见[适配器配置面板 v1 草案](design/adapter-config-v1.md)。其中的配置帧尚未上线。
+
 ## 接收和会话节奏
 
 现有握手和动作格式继续可用：
