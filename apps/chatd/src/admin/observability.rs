@@ -51,6 +51,11 @@ pub(super) async fn activity(
     if scope.iter().flatten().any(|value| value.len() > 256) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter"));
     }
+    let _permit = state
+        .report_reads
+        .acquire()
+        .await
+        .map_err(ApiError::internal)?;
     state
         .inbox
         .admin_activity(until - span, until, bucket, scope, q.slot)

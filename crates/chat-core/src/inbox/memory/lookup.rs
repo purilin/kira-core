@@ -214,24 +214,24 @@ impl Inbox {
                 FROM searchable_memory_events e
              ),
              hits(kind,source_id,client_id,account,room,speaker,speaker_name,text,at,owner,time_source,record_type,record_id) AS (
-                SELECT 'event',e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
+                SELECT 'event',e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                     e.payload ->> '$.actor',e.payload ->> '$.actor_name',
-                    COALESCE((SELECT group_concat(CASE WHEN p.type='object' THEN
+                    COALESCE(CASE WHEN json_type(e.payload,'$.content.parts')='array' THEN (SELECT group_concat(CASE WHEN p.type='object' THEN
                        CASE WHEN p.value ->> 'type'='text' THEN p.value ->> 'text' END END, ' ')
-                     FROM json_each(e.payload,'$.content.parts') p WHERE p.key<32),
+                     FROM json_each(e.payload,'$.content.parts') p WHERE p.key<32) END,
                      e.payload ->> '$.content.text',e.payload ->> '$.content.summary',''),
                     coalesce(e.sent_at,e.received_ms),e.payload ->> '$.actor',
                     CASE WHEN e.sent_at IS NULL THEN 'core_received' ELSE 'platform' END,1,e.seq
                 FROM incoming e
                 WHERE ?1 AND e.payload ->> '$.kind' IN ('message','message.edit','interaction')
                 UNION ALL
-                SELECT 'event',e.seq,e.client_id,e.account,e.payload ->> '$.conversation','assistant',NULL,
+                SELECT 'event',e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),'assistant',NULL,
                     a.payload ->> '$.text',coalesce(a.completed_ms,e.received_ms),e.payload ->> '$.actor',
                     CASE WHEN a.completed_ms IS NULL THEN 'turn_trigger' ELSE 'receipt' END,2,a.action_id
-                FROM searchable_memory_events e JOIN actions a ON a.event_seq=e.seq
+                FROM actions a CROSS JOIN searchable_memory_events e ON a.event_seq=e.seq
                 WHERE ?1 AND a.status='succeeded' AND a.payload ->> '$.tool' IS NULL
                   AND a.payload ->> '$.client_id'=e.client_id AND a.payload ->> '$.account'=e.account
-                  AND a.payload ->> '$.conversation'=e.payload ->> '$.conversation'
+                  AND a.payload ->> '$.conversation'=json_extract(e.payload,'$.conversation')
                 UNION ALL
                 SELECT 'episode',e.id,j.client_id,j.account,j.conversation,e.actor,NULL,
                     e.topic || ' — ' || e.summary,e.created_ms,e.actor,'memory_recorded',3,e.id
@@ -239,7 +239,7 @@ impl Inbox {
                 UNION ALL
                 SELECT 'fact',f.fact_id,f.client_id,f.account,f.conversation,f.actor,NULL,
                     f.topic || ' — ' || f.value,f.valid_from_ms,f.actor,'memory_recorded',4,f.fact_id
-                FROM memory_facts f JOIN searchable_memory_events e ON e.seq=f.source_seq
+                FROM memory_facts f CROSS JOIN searchable_memory_events e ON e.seq=f.source_seq
                 WHERE ?2 AND f.ended_ms IS NULL AND f.value<>''
                   AND (f.valid_until_ms IS NULL OR f.valid_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))
              ),

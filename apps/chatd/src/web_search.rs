@@ -11,7 +11,7 @@ const ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const TTL: Duration = Duration::from_secs(300);
 
 pub struct WebSearch {
-    http: reqwest::Client,
+    http: std::sync::LazyLock<Option<reqwest::Client>>,
     key: reqwest::header::HeaderValue,
     cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
 }
@@ -45,12 +45,14 @@ impl WebSearch {
     }
     pub fn from_env() -> Option<Self> {
         let key = Self::key()?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .ok()?;
+        let http: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+                .ok()
+        });
         Some(Self {
             http,
             key,
@@ -68,6 +70,9 @@ impl WebSearch {
             .filter(|(at, _)| at.elapsed() < TTL)
         {
             return ActionStatus::SucceededWith(data.clone());
+        }
+        if self.http.is_none() {
+            return reject("search_unavailable");
         }
         let day = time::OffsetDateTime::now_utc().date().to_string();
         match inbox.reserve_search(id, &day).await {
@@ -97,6 +102,8 @@ impl WebSearch {
             .append_pair("count", "5");
         let Ok(response) = self
             .http
+            .as_ref()
+            .ok_or("search_unavailable")?
             .get(url)
             .header("X-Subscription-Token", self.key.clone())
             .send()
@@ -170,7 +177,7 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         let search = WebSearch {
-            http: reqwest::Client::new(),
+            http: std::sync::LazyLock::new(|| Some(reqwest::Client::new())),
             key: reqwest::header::HeaderValue::from_static("test-key"),
             cache: Default::default(),
         };

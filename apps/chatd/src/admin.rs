@@ -76,6 +76,8 @@ pub(crate) struct AdminState {
     patch_lock: Arc<tokio::sync::Mutex<()>>,
     streams: Arc<tokio::sync::Semaphore>,
     log_path: PathBuf,
+    // Keep costly dashboard reads from occupying the entire SQLx pool.
+    report_reads: Arc<tokio::sync::Semaphore>,
     logs_read: Arc<tokio::sync::Semaphore>,
     model_probe: Arc<tokio::sync::Semaphore>,
     models: Arc<ModelCredentials>,
@@ -101,6 +103,7 @@ pub(crate) fn router(
         log_path,
         models,
         google_login: Default::default(),
+        report_reads: Arc::new(tokio::sync::Semaphore::new(2)),
         logs_read: Arc::new(tokio::sync::Semaphore::new(2)),
         model_probe: Arc::new(tokio::sync::Semaphore::new(1)),
         active,

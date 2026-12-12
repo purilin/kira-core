@@ -4,7 +4,7 @@ use crate::{
     turn::{Action, ActionStatus},
 };
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
 // Includes authorization, transfer (up to 120s), dispatch and receipt persistence.
 const ACTION_LEASE_MS: i64 = 300_000;
@@ -86,7 +86,8 @@ impl Inbox {
 
     /// The adapter session can receive a new message while the action waits in its dispatch channel.
     pub async fn message_superseded(&self, action_id: i64) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(&format!(
+        static SUPERSEDED: LazyLock<String> = LazyLock::new(|| {
+            format!(
             "SELECT EXISTS (SELECT 1 FROM actions a
                 WHERE a.action_id = ? AND (a.event_seq IN (SELECT event_seq FROM blocked_contact_claims)
                     OR EXISTS (SELECT 1 FROM blocked_conversations b
@@ -100,11 +101,13 @@ impl Inbox {
                 UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq)))",
-        ))
-        .bind(action_id)
-        .bind(MAX_PARTS_PER_EVENT as i64)
-        .fetch_one(&self.0)
-        .await
+        )
+        });
+        sqlx::query_scalar(&SUPERSEDED)
+            .bind(action_id)
+            .bind(MAX_PARTS_PER_EVENT as i64)
+            .fetch_one(&self.0)
+            .await
     }
 
     pub(crate) async fn finish_contact(
@@ -230,7 +233,8 @@ impl Inbox {
                      WHERE status = 'pending' AND event_seq IN (SELECT event_seq FROM blocked_contact_claims)")
             .execute(&mut *txn)
             .await?;
-        sqlx::query(&format!(
+        static CANCEL_PENDING: LazyLock<String> = LazyLock::new(|| {
+            format!(
             "UPDATE actions AS a SET status = 'superseded'
             WHERE a.status = 'pending'
               AND (json_extract(a.payload, '$.effect') IS NULL OR json_extract(a.payload, '$.effect') = 'write')
@@ -242,7 +246,12 @@ impl Inbox {
                 UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
                 UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq
               ))",
-        )).bind(MAX_PARTS_PER_EVENT as i64).execute(&mut *txn).await?;
+        )
+        });
+        sqlx::query(&CANCEL_PENDING)
+            .bind(MAX_PARTS_PER_EVENT as i64)
+            .execute(&mut *txn)
+            .await?;
         sqlx::query(
             "UPDATE actions AS a SET status = 'skipped_predecessor'
             WHERE a.status = 'pending' AND json_extract(a.payload, '$.tool') IS NULL AND EXISTS (
@@ -270,8 +279,8 @@ impl Inbox {
         .await?;
         let legacy =
             attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
-        let row: Option<(i64, i64, i64, String, Option<String>)> = sqlx::query_as(
-            &format!("{OUTBOX_TIMING}
+        static CLAIM: LazyLock<String> = LazyLock::new(|| {
+            format!("{OUTBOX_TIMING}
             UPDATE actions SET status = 'in_flight', claimed_ms=?3 WHERE action_id = (
                 SELECT a.action_id FROM timing a
                 WHERE a.ready_ms <= ?3 AND NOT EXISTS (
@@ -297,9 +306,14 @@ impl Inbox {
                 ))
                 ORDER BY a.action_id LIMIT 1
             ) RETURNING event_seq, step_no, ordinal, json_set(payload, '$.action_id', action_id),
-                (SELECT person_key FROM contact_claims c WHERE c.event_seq = actions.event_seq)"))
-            .bind(attention.pace_replies).bind(legacy).bind(now_ms)
-            .fetch_optional(&mut *txn).await?;
+                (SELECT person_key FROM contact_claims c WHERE c.event_seq = actions.event_seq)")
+        });
+        let row: Option<(i64, i64, i64, String, Option<String>)> = sqlx::query_as(&CLAIM)
+            .bind(attention.pace_replies)
+            .bind(legacy)
+            .bind(now_ms)
+            .fetch_optional(&mut *txn)
+            .await?;
         let parsed = row
             .map(|(turn_id, step, ordinal, payload, person)| {
                 serde_json::from_str(&payload)
@@ -321,15 +335,18 @@ impl Inbox {
         let now = jiff::Timestamp::now().as_millisecond();
         let legacy =
             attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
-        let next: Option<i64> = sqlx::query_scalar(&format!(
-            "{OUTBOX_TIMING}
+        static NEXT_READY: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "{OUTBOX_TIMING}
             SELECT min(ready_ms) FROM timing WHERE ready_ms>?3"
-        ))
-        .bind(true)
-        .bind(legacy)
-        .bind(now)
-        .fetch_one(&self.0)
-        .await?;
+            )
+        });
+        let next: Option<i64> = sqlx::query_scalar(&NEXT_READY)
+            .bind(true)
+            .bind(legacy)
+            .bind(now)
+            .fetch_one(&self.0)
+            .await?;
         Ok(next.map(|deadline| std::time::Duration::from_millis((deadline - now) as u64)))
     }
 

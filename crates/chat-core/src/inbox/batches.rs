@@ -104,25 +104,23 @@ impl Inbox {
         options: &Attention,
     ) -> Result<Option<SelectedBatch>, sqlx::Error> {
         // A notification arriving just after this probe is retained by Notify.
-        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pending_inputs)")
-            .fetch_one(&self.0)
-            .await?
-        {
+        if !self.has_pending_inputs().await? {
             return Ok(None);
         }
         // Ordinary polls only need a WAL read snapshot, even with group sleep enabled.
         let cap = options.group_observation_calls_per_day;
         if cap == 0 {
-            let drop_sql = "FROM pending_inputs WHERE conversation_kind='group' AND hint='background' AND kind IN ('message','interaction') LIMIT 512";
-            if sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS(SELECT 1 {drop_sql})"))
+            const DROP_SQL: &str = "FROM pending_inputs WHERE conversation_kind='group' AND hint='background' AND kind IN ('message','interaction') LIMIT 512";
+            static CHECK: std::sync::LazyLock<String> =
+                std::sync::LazyLock::new(|| format!("SELECT EXISTS(SELECT 1 {DROP_SQL})"));
+            static DELETE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!("DELETE FROM pending_events WHERE seq IN (SELECT seq {DROP_SQL})")
+            });
+            if sqlx::query_scalar::<_, bool>(&CHECK)
                 .fetch_one(&self.0)
                 .await?
             {
-                sqlx::query(&format!(
-                    "DELETE FROM pending_events WHERE seq IN (SELECT seq {drop_sql})"
-                ))
-                .execute(&self.0)
-                .await?;
+                sqlx::query(&DELETE).execute(&self.0).await?;
             }
         }
         let mut txn = self.0.begin().await?;
@@ -209,6 +207,12 @@ impl Inbox {
 }
 
 impl Inbox {
+    pub async fn has_pending_inputs(&self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_inputs)")
+            .fetch_one(&self.0)
+            .await
+    }
+
     pub async fn has_interactive_work(&self) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM turn_continuations UNION ALL
             SELECT 1 FROM pending_inputs WHERE hint IN ('interactive','wake') OR (kind IN ('message','interaction') AND conversation_kind='direct'))")

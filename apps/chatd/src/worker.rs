@@ -47,20 +47,35 @@ async fn recover_claims(inbox: &Inbox) {
 
 async fn maintain(
     inbox: &Inbox,
-    settings: watch::Receiver<Config>,
+    mut settings: watch::Receiver<Config>,
     google_auth: watch::Receiver<GoogleAuth>,
 ) {
+    let mut last_prune = None;
+    let mut delay = 2;
     loop {
-        sleep(Duration::from_secs(2)).await;
-        let config = settings.borrow().clone();
-        let key = google_auth.borrow().clone();
-        if let Err(reason) = maintain_once(inbox, &config, key).await {
-            tracing::warn!(event = "memory.maintenance_failed", %reason);
+        tokio::select! {
+            _ = sleep(Duration::from_secs(delay)) => {},
+            change = settings.changed() => if change.is_err() { return; },
         }
+        let config = settings.borrow_and_update().clone();
+        let key = google_auth.borrow().clone();
+        delay = match maintain_once(inbox, &config, key, &mut last_prune).await {
+            Ok(true) => 2,
+            Ok(false) => (delay * 2).min(10),
+            Err(reason) => {
+                tracing::warn!(event = "memory.maintenance_failed", %reason);
+                10
+            }
+        };
     }
 }
 
-async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Result<(), String> {
+async fn maintain_once(
+    inbox: &Inbox,
+    config: &Config,
+    auth: GoogleAuth,
+    last_prune: &mut Option<Instant>,
+) -> Result<bool, String> {
     if inbox
         .has_delivery_backlog()
         .await
@@ -70,15 +85,18 @@ async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Resu
             .await
             .map_err(|e| e.to_string())?
     {
-        return Ok(());
+        return Ok(false);
     }
     let now = time::OffsetDateTime::now_utc();
     let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
-    inbox
-        .prune_self_activity(now_ms)
-        .await
-        .map_err(|e| e.to_string())?;
-    inbox
+    if last_prune.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+        inbox
+            .prune_self_activity(now_ms)
+            .await
+            .map_err(|e| e.to_string())?;
+        *last_prune = Some(Instant::now());
+    }
+    let worked = inbox
         .run_local_maintenance(now_ms)
         .await
         .map_err(|e| e.to_string())?;
@@ -89,11 +107,11 @@ async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Resu
             .await
             .map_err(|e| e.to_string())?
     {
-        return Ok(());
+        return Ok(worked);
     }
     let Ok(driver) = RigDriver::from_settings_with_google_auth(&config.model, auth) else {
         // The turn worker reports model setup errors. Local maintenance still runs.
-        return Ok(());
+        return Ok(worked);
     };
     let day = now.date().to_string();
     if let Some(claim) = inbox
@@ -112,13 +130,17 @@ async fn maintain_once(inbox: &Inbox, config: &Config, auth: GoogleAuth) -> Resu
             .complete_consolidation(claim, finished, result)
             .await
             .map_err(|e| e.to_string())?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(worked)
 }
 
 async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Receiver<Config>) {
+    let mut attention = settings.borrow_and_update().attention.clone();
     loop {
-        let attention = settings.borrow_and_update().attention.clone();
+        if settings.has_changed().unwrap_or(true) {
+            attention = settings.borrow_and_update().attention.clone();
+        }
         let failed = match run_outbox_once(inbox, tools, &attention, |action| {
             tools.dispatch(action)
         })
@@ -136,7 +158,7 @@ async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Recei
         let wait = if failed {
             Duration::from_millis(500)
         } else if matches!(inbox.has_delivery_backlog().await, Ok(false)) {
-            Duration::from_secs(3)
+            Duration::from_secs(10)
         } else {
             inbox
                 .next_paced_delay(&attention)
@@ -148,7 +170,10 @@ async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Recei
         };
         tokio::select! {
             _ = inbox.wait_for_outbox() => {},
-            changed = settings.changed() => if changed.is_err() { return; },
+            changed = settings.changed() => {
+                if changed.is_err() { return; }
+                attention = settings.borrow_and_update().attention.clone();
+            },
             _ = sleep(wait) => {},
         }
     }
@@ -265,8 +290,14 @@ async fn run_turns(
         }
         let reassess = if inbox.has_interactive_work().await.unwrap_or(true) {
             Duration::from_millis(250)
-        } else {
+        } else if (lane == 0 && config.budget.proactive_cloud_calls_per_day > 0)
+            || inbox.has_pending_inputs().await.unwrap_or(true)
+        {
             Duration::from_secs(1)
+        } else {
+            // Publish and receipt notifications wake this immediately. Keep
+            // a fallback for coalesced notifications from concurrent rooms.
+            Duration::from_secs(5)
         };
         tokio::select! {
             _ = inbox.wait_for_turn() => {},

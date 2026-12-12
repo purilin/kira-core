@@ -24,7 +24,9 @@ impl Logging {
             .filename_suffix("jsonl")
             .max_log_files(settings.keep_daily_files)
             .build(directory)?;
-        let (writer, guard) = tracing_appender::non_blocking(file);
+        let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(2048)
+            .finish(file);
         let (layer, filter) = reload::Layer::new(EnvFilter::try_new(&settings.level)?);
         tracing_subscriber::registry()
             .with(layer)

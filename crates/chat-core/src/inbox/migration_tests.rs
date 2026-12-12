@@ -199,3 +199,42 @@ async fn familiarity_seeks_actor_evidence_from_markers_after_upgrade() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn conversation_scopes_backfill_once_and_follow_latest_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scopes.db");
+    let legacy = legacy_pool(&path, 39).await;
+    sqlx::query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<301)
+        INSERT INTO events(client_id,account,external_id,payload)
+        SELECT 'app','bot',x,json_object('conversation',CAST(x AS TEXT),'conversation_title','old') FROM n")
+        .execute(&legacy).await.unwrap();
+    legacy.close().await;
+    let inbox = Inbox::open(&path).await.unwrap();
+    let first = inbox.admin_memory_scopes().await.unwrap();
+    assert_eq!(first["items"].as_array().unwrap().len(), 300);
+    let last = inbox
+        .admin_memory_scopes_page(first["next_cursor"].as_i64())
+        .await
+        .unwrap();
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["items"][0]["conversation"], "1");
+    let event = serde_json::from_value(json!({"account":"bot","actor":"speaker","conversation":"1",
+        "external_event_id":"new","kind":"message","conversation_title":"new","content":{"text":"hi"}})).unwrap();
+    inbox.publish("app", &event).await.unwrap();
+    inbox.publish("app", &event).await.unwrap();
+    inbox.publish("another", &event).await.unwrap();
+    inbox.0.close().await;
+    let reopened = Inbox::open(&path).await.unwrap();
+    let page = reopened.admin_memory_scopes().await.unwrap();
+    assert_eq!(page["items"][0]["client_id"], "another");
+    assert_eq!(page["items"][1]["client_id"], "app");
+    assert_eq!(page["items"][1]["title"], "new");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM conversation_scopes")
+            .fetch_one(&reopened.0)
+            .await
+            .unwrap(),
+        302
+    );
+}

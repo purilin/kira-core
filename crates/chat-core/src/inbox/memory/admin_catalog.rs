@@ -83,8 +83,8 @@ impl AdminCatalogFilter {
 }
 
 const EVENT_TEXT: &str = "coalesce(
-    (SELECT group_concat(part.value ->> 'text',' ') FROM json_each(e.payload,'$.content.parts') part
-     WHERE part.type='object' AND part.value ->> 'type'='text'),
+    CASE WHEN json_type(e.payload,'$.content.parts')='array' THEN (SELECT group_concat(part.value ->> 'text',' ') FROM json_each(e.payload,'$.content.parts') part
+     WHERE part.type='object' AND part.value ->> 'type'='text') END,
     e.payload ->> '$.content.text', e.payload ->> '$.content.summary', e.payload ->> '$.content.label', '')";
 
 impl AdminMemoryCategory {
@@ -99,17 +99,17 @@ impl AdminMemoryCategory {
                 } else {
                     ("searchable_memory_events", "0", "'active'")
                 };
-                format!("SELECT e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
+                format!("SELECT e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                     e.payload ->> '$.actor',coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
                     {EVENT_TEXT},e.received_ms,json_array(e.seq),0,NULL,{state},{archived},
                     json_object('event_kind',e.payload ->> '$.kind',
                         'conversation_kind',e.payload ->> '$.conversation_kind',
                         'person_id',(SELECT i.person_id FROM memory_identities i
                             WHERE (i.client_id,i.account,i.conversation,i.actor)=(e.client_id,e.account,
-                                e.payload ->> '$.conversation',e.payload ->> '$.actor')),
+                                json_extract(e.payload,'$.conversation'),e.payload ->> '$.actor')),
                         'expires_ms',
                         CASE WHEN '{table}'='shareable_recent_observations' THEN e.received_ms+7200000 END,
-                        'parts',(SELECT json_group_array(json_object(
+                        'parts',json(CASE WHEN json_type(e.payload,'$.content.parts')='array' THEN (SELECT json_group_array(json_object(
                             'type',part.value ->> 'type',
                             'id',CASE WHEN part.value ->> 'media_ref' IS NOT NULL
                               THEN (CASE WHEN part.value ->> 'type'='image' THEN 'img_' ELSE 'att_' END)
@@ -118,7 +118,7 @@ impl AdminMemoryCategory {
                             'label',part.value ->> 'label','mime',part.value ->> 'mime',
                             'summary',part.value ->> 'summary'))
                             FROM json_each(e.payload,'$.content.parts') part
-                            WHERE part.type='object' AND part.value ->> 'type'<>'text'))
+                            WHERE part.type='object' AND part.value ->> 'type'<>'text') ELSE '[]' END))
                     FROM {table} e WHERE e.payload ->> '$.kind' IN
                     ('message','message.edit','interaction','message.retract','interaction.cancel')")
             }
@@ -129,7 +129,7 @@ impl AdminMemoryCategory {
                         'type',part.value ->> 'type','name',part.value ->> 'name','label',part.value ->> 'label',
                         'mime',part.value ->> 'mime','summary',part.value ->> 'summary'))
                         FROM json_each(a.payload,'$.parts') part WHERE part.type='object'))
-                 FROM actions a JOIN searchable_memory_events e ON e.seq=a.event_seq
+                 FROM actions a CROSS JOIN searchable_memory_events e ON e.seq=a.event_seq
                  WHERE a.status='succeeded' AND a.payload ->> '$.tool' IS NULL
                    AND a.payload ->> '$.conversation' IS NOT NULL".into(),
             Summary => "SELECT s.job_id,j.client_id,j.account,j.conversation,s.actor,'会话滚动摘要',
@@ -166,7 +166,7 @@ impl AdminMemoryCategory {
                     (f.ended_ms IS NOT NULL OR coalesce(f.valid_until_ms<=unixepoch('subsec')*1000,0)),
                     json_object('audience',f.audience,'revision',f.revision,'supersedes',f.supersedes,
                         'expires_ms',f.valid_until_ms,'ended_ms',f.ended_ms)
-                    FROM memory_facts f JOIN searchable_memory_events e ON e.seq=f.source_seq
+                    FROM memory_facts f CROSS JOIN searchable_memory_events e ON e.seq=f.source_seq
                     WHERE f.value<>'' AND {condition}")
             }
             Label => "SELECT l.rowid,NULL,NULL,NULL,NULL,l.name,l.description,NULL,'[]',0,NULL,
@@ -176,20 +176,20 @@ impl AdminMemoryCategory {
                     FROM memory_labels l".into(),
             Familiar | ContactThought | FollowUp => {
                 let (fields, from, key) = match self {
-                    Familiar => ("r.rowid, e.client_id,e.account,e.payload ->> '$.conversation',
+                    Familiar => ("r.rowid, e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                         e.payload ->> '$.actor',coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
                         r.reason,e.received_ms,json_array(e.seq),0,NULL,
                         CASE WHEN matched.person_key IS NULL THEN 'inactive' ELSE 'active' END,
                         matched.person_key IS NULL,json_object('person_key',r.person_key,'invited',r.invited)",
                         "contact_relationships r LEFT JOIN eligible_contact_relationships matched USING(person_key)", "r.evidence_seq"),
-                    ContactThought => ("t.source_seq,e.client_id,e.account,e.payload ->> '$.conversation',
+                    ContactThought => ("t.source_seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                         e.payload ->> '$.actor','主动联系备注',t.thought,e.received_ms,json_array(e.seq),0,NULL,
                         CASE WHEN t.consumed THEN 'consumed' WHEN t.expires_ms<=unixepoch('subsec')*1000
                              THEN 'expired' ELSE 'active' END,
                         (t.consumed OR t.expires_ms<=unixepoch('subsec')*1000),
                         json_object('person_key',t.person_key,'expires_ms',t.expires_ms)",
                         "contact_thoughts t", "t.source_seq"),
-                    _ => ("f.id,e.client_id,e.account,e.payload ->> '$.conversation',e.payload ->> '$.actor',
+                    _ => ("f.id,e.client_id,e.account,json_extract(e.payload,'$.conversation'),e.payload ->> '$.actor',
                         f.topic,f.topic,e.received_ms,json_array(e.seq),0,NULL,
                         CASE WHEN f.state IN ('open','claimed') AND f.expires_ms<=unixepoch('subsec')*1000
                             THEN 'expired' ELSE f.state END,
@@ -197,14 +197,14 @@ impl AdminMemoryCategory {
                         json_object('person_key',f.person_key,'due_ms',f.due_ms,'expires_ms',f.expires_ms,
                             'ended_ms',f.ended_ms,'claimed_seq',f.claimed_seq)", "direct_follow_ups f","f.source_seq"),
                 };
-                let mut source = format!("SELECT {fields} FROM {from} JOIN searchable_memory_events e ON e.seq={key}");
+                let mut source = format!("SELECT {fields} FROM {from} CROSS JOIN searchable_memory_events e ON e.seq={key}");
                 if matches!(self, Familiar) {
-                    source.push_str(" UNION ALL SELECT -e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
+                    source.push_str(" UNION ALL SELECT -e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                         e.payload ->> '$.actor',coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
                         '群聊中的持续互动',e.received_ms,json_array(e.seq),0,NULL,
                         CASE WHEN matched.seq IS NULL THEN 'inactive' ELSE 'active' END,
                         matched.seq IS NULL,json_object('conversation_kind','group')
-                        FROM group_familiarity g JOIN searchable_memory_events e ON e.seq=g.source_seq
+                        FROM group_familiarity g CROSS JOIN searchable_memory_events e ON e.seq=g.source_seq
                         LEFT JOIN eligible_group_familiarity matched ON matched.seq=e.seq");
                 }
                 source
@@ -226,8 +226,8 @@ impl AdminMemoryCategory {
                     json_object('episode_id',r.episode_id,'ended_seq',r.ended_at_seq,'confidence',r.confidence,'with_kira',r.peer='')
                     FROM memory_relationship_edges r JOIN memory_jobs j USING(job_id)
                     JOIN live_memory_episodes e ON e.id=r.episode_id
-                    JOIN searchable_memory_events src ON src.seq=r.source_seq".into(),
-            ContactPreference => "SELECT p.rowid,e.client_id,e.account,e.payload ->> '$.conversation',
+                    CROSS JOIN searchable_memory_events src ON src.seq=r.source_seq".into(),
+            ContactPreference => "SELECT p.rowid,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                     e.payload ->> '$.actor',p.person_key,'',e.received_ms,
                     CASE WHEN e.seq IS NULL THEN '[]' ELSE json_array(e.seq) END,0,NULL,
                     CASE WHEN p.muted THEN 'muted' WHEN p.snooze_until_ms>unixepoch('subsec')*1000
@@ -239,19 +239,35 @@ impl AdminMemoryCategory {
         }
     }
 
-    fn filtered_source(self) -> String {
+    // Only static fragments enter the SQL. The numbered parameters keep
+    // binding stable across filters. Without a keyword there is no reference
+    // to body/metadata in WHERE, so SQLite can discard them for counts and
+    // defer projection until after the indexed page seek.
+    fn filtered_source(self, filter: &AdminCatalogFilter) -> String {
         let source = self.source();
-        let scope = if matches!(self, Self::Label) {
-            "(?1 IS NULL OR 1) AND (?2 IS NULL OR 1) AND (?3 IS NULL OR 1) AND (?4 IS NULL OR 1)"
-        } else {
-            "(?1 IS NULL OR e.client=?1) AND (?2 IS NULL OR e.account=?2)
-             AND (?3 IS NULL OR e.room=?3) AND (?4 IS NULL OR e.actor=?4)"
-        };
+        let mut predicates = String::new();
+        if !matches!(self, Self::Label) {
+            for (value, clause) in [
+                (&filter.platform, " AND e.client=?1"),
+                (&filter.account, " AND e.account=?2"),
+                (&filter.conversation, " AND e.room=?3"),
+                (&filter.actor, " AND e.actor=?4"),
+            ] {
+                if value.is_some() {
+                    predicates.push_str(clause);
+                }
+            }
+        }
+        if filter.query.is_some() {
+            predicates.push_str(
+                " AND instr(lower(concat_ws(' ',e.title,e.body,e.actor,
+                e.room,c.label,e.metadata)),lower(?5))>0",
+            );
+        }
         format!("WITH entries(id,client,account,room,actor,title,body,at,sources,revision,importance,state,archived,metadata)
             AS ({source}), filtered AS (
             SELECT e.*,c.label AS platform FROM entries e LEFT JOIN clients c ON c.id=e.client
-            WHERE {scope} AND (?5 IS NULL OR instr(lower(concat_ws(' ',e.title,e.body,e.actor,
-                e.room,c.label,e.metadata)),lower(?5))>0) AND (?6 OR NOT e.archived))")
+            WHERE (?6 OR NOT e.archived){predicates})")
     }
 }
 
@@ -273,9 +289,14 @@ impl Inbox {
         };
         let limit = filter.limit.unwrap_or(30).clamp(1, 100) as usize;
         let sql = format!(
-            "{} SELECT * FROM filtered WHERE (?7 IS NULL OR id<?7)
-            AND (?8 IS NULL OR id=?8) ORDER BY id DESC LIMIT ?9",
-            kind.filtered_source()
+            "{} SELECT * FROM filtered WHERE 1 {} {} ORDER BY id DESC LIMIT ?9",
+            kind.filtered_source(filter),
+            if filter.cursor.is_some() {
+                "AND id<?7"
+            } else {
+                ""
+            },
+            if filter.id.is_some() { "AND id=?8" } else { "" }
         );
         let rows = sqlx::query(&sql)
             .bind(&filter.platform)
@@ -333,7 +354,10 @@ async fn category_count(
     kind: AdminMemoryCategory,
     filter: &AdminCatalogFilter,
 ) -> Result<i64, sqlx::Error> {
-    let query = format!("{} SELECT count(*) FROM filtered", kind.filtered_source());
+    let query = format!(
+        "{} SELECT count(*) FROM filtered",
+        kind.filtered_source(filter)
+    );
     sqlx::query_scalar(&query)
         .bind(&filter.platform)
         .bind(&filter.account)

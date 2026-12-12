@@ -40,7 +40,7 @@ pub(crate) fn spec(provider: ImageProvider) -> ToolSpec {
 }
 
 pub(crate) struct Drawing {
-    http: Option<reqwest::Client>,
+    http: std::sync::LazyLock<Option<reqwest::Client>>,
     credentials: Arc<ModelCredentials>,
     slot: Semaphore,
 }
@@ -57,11 +57,13 @@ enum Backend {
 impl Drawing {
     pub(crate) fn new(credentials: Arc<ModelCredentials>) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .ok(),
+            http: std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .ok()
+            }),
             credentials,
             slot: Semaphore::new(1),
         }

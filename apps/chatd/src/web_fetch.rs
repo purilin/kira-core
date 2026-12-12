@@ -93,15 +93,71 @@ fn link(base: &Url, href: &str) -> Result<Url, &'static str> {
     parse(next.as_str())
 }
 
+const TEXT_LIMIT: usize = 6144;
+
+/// Append a normalized prefix without allocating a full copy of the page.
+/// Returns true only when non-whitespace content was omitted.
+fn append_text(out: &mut String, text: &str) -> bool {
+    for word in text.split_whitespace() {
+        if out.len() == TEXT_LIMIT {
+            return true;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let n = word.floor_char_boundary((TEXT_LIMIT - out.len()).min(word.len()));
+        out.push_str(&word[..n]);
+        if n < word.len() {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract(body: &str, html: bool, base: &Url, browse: bool) -> Result<Value, &'static str> {
     let mut links = Vec::new();
-    let visible = if html {
+    let mut normalized = String::with_capacity(TEXT_LIMIT.min(body.len()));
+    let mut truncated = false;
+    if html {
         let page = scraper::Html::parse_document(body);
-        if browse {
-            let selector = scraper::Selector::parse("a[href]").expect("fixed selector");
-            let mut budget = 2800;
-            for anchor in page.select(&selector).take(100) {
-                let href = anchor.attr("href").unwrap_or_default();
+        let root = page.root_element();
+        let mut stack = vec![root.children()];
+        let mut remaining = if browse { 100 } else { 0 };
+        let mut budget = 2800;
+        // One child iterator per level. Do not descend into forms, scripts or
+        // unbounded nesting, even when collecting links for autonomous browsing.
+        while let Some(children) = stack.last_mut() {
+            let Some(node) = children.next() else {
+                stack.pop();
+                continue;
+            };
+            if let Some(text) = node.value().as_text() {
+                if !truncated {
+                    truncated = append_text(&mut normalized, text);
+                }
+                if truncated && (remaining == 0 || links.len() == 10) {
+                    break;
+                }
+                continue;
+            }
+            let Some(element) = scraper::ElementRef::wrap(node) else {
+                continue;
+            };
+            if matches!(
+                element.value().name(),
+                "script" | "style" | "head" | "noscript" | "template" | "svg" | "form"
+            ) {
+                continue;
+            }
+            if stack.len() < 128 {
+                stack.push(node.children());
+            }
+            if remaining > 0
+                && links.len() < 10
+                && element.value().name() == "a"
+                && let Some(href) = element.attr("href")
+            {
+                remaining -= 1;
                 if href.starts_with('#') || href.len() > 2048 {
                     continue;
                 }
@@ -111,58 +167,27 @@ fn extract(body: &str, html: bool, base: &Url, browse: bool) -> Result<Value, &'
                 if &next == base || links.iter().any(|v: &Value| v["url"] == next.as_str()) {
                     continue;
                 }
-                let label: String = anchor.text().flat_map(str::chars).take(56).collect();
+                let label: String = element.text().flat_map(str::chars).take(56).collect();
                 if label.trim().is_empty() {
                     continue;
                 }
                 let item = json!({"url":next.as_str(),"text":label.trim()});
                 let size = item.to_string().len();
-                if size > budget {
-                    continue;
-                }
-                budget -= size;
-                links.push(item);
-                if links.len() == 10 {
-                    break;
+                if size <= budget {
+                    budget -= size;
+                    links.push(item);
                 }
             }
         }
-        let root = page.root_element();
-        let mut text = String::new();
-        for node in root.descendants() {
-            let Some(value) = node.value().as_text() else {
-                continue;
-            };
-            // Bound ancestor traversal on adversarially nested markup.
-            if node.ancestors().nth(128).is_some() {
-                continue;
-            }
-            if node
-                .ancestors()
-                .filter_map(scraper::ElementRef::wrap)
-                .any(|el| {
-                    matches!(
-                        el.value().name(),
-                        "script" | "style" | "head" | "noscript" | "template" | "svg" | "form"
-                    )
-                })
-            {
-                continue;
-            }
-            text.push_str(value);
-            text.push(' ');
-        }
-        text
     } else {
-        body.to_owned()
-    };
-    let normalized = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+        truncated = append_text(&mut normalized, body);
+    }
     if normalized.is_empty() && links.is_empty() {
         return Err("empty_page");
     }
-    let mut end = normalized.floor_char_boundary(6144.min(normalized.len()));
+    let mut end = normalized.len();
     loop {
-        let result = json!({"url":base.as_str(),"links":links,"untrusted_text":&normalized[..end],"truncated":end<normalized.len()});
+        let result = json!({"url":base.as_str(),"links":links,"untrusted_text":&normalized[..end],"truncated":truncated || end<normalized.len()});
         if result.to_string().len() <= ActionStatus::MAX_RESULT_BYTES {
             return Ok(result);
         }
@@ -329,6 +354,27 @@ mod tests {
         }
         assert!(public("1.1.1.1".parse().unwrap()));
     }
+    #[test]
+    fn bounds_text_and_prunes_hidden_links() {
+        let base = parse("example.org").unwrap();
+        let html = format!(
+            "<form><a href='/private'>hidden</a></form><p>{}猫</p><a href='/next'>next</a>",
+            "a".repeat(TEXT_LIMIT - 1)
+        );
+        let page = extract(&html, true, &base, true).unwrap();
+        assert_eq!(
+            page["untrusted_text"].as_str().unwrap().len(),
+            TEXT_LIMIT - 1
+        );
+        assert_eq!(page["truncated"], true);
+        assert_eq!(
+            page["links"],
+            json!([{"url":"https://example.org/next","text":"next"}])
+        );
+        let exact = extract(&"猫".repeat(TEXT_LIMIT / 3), false, &base, false).unwrap();
+        assert_eq!(exact["truncated"], false);
+    }
+
     #[test]
     fn extracts_visible_bounded_text() {
         let base = parse("example.org/area/").unwrap();

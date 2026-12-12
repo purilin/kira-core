@@ -163,15 +163,18 @@ impl Inbox {
         cursor: Option<i64>,
     ) -> Result<Value, sqlx::Error> {
         let entries: Vec<ScopeRow> = sqlx::query_as(
-            "SELECT e.client_id,coalesce(c.label,e.client_id),e.account,e.payload ->> '$.conversation',max(e.seq),e.payload ->> '$.conversation_title', b.client_id IS NOT NULL
-             FROM events e LEFT JOIN clients c ON c.id=e.client_id
-             LEFT JOIN blocked_conversations b ON b.client_id=e.client_id AND b.account=e.account
-                 AND b.conversation=e.payload ->> '$.conversation'
-             WHERE json_type(e.payload,'$.conversation')='text'
-             GROUP BY e.client_id,e.account,e.payload ->> '$.conversation'
-             HAVING (?1 IS NULL OR max(e.seq)<?1)
-             ORDER BY max(e.seq) DESC LIMIT 301"
-        ).bind(cursor).fetch_all(&self.0).await?;
+            "SELECT s.client_id,coalesce(c.label,s.client_id),s.account,s.conversation,
+                    s.last_seq,e.payload ->> '$.conversation_title',b.client_id IS NOT NULL
+             FROM conversation_scopes s CROSS JOIN events e ON e.seq=s.last_seq
+             LEFT JOIN clients c ON c.id=s.client_id
+             LEFT JOIN blocked_conversations b ON b.client_id=s.client_id AND b.account=s.account
+                 AND b.conversation=s.conversation
+             WHERE s.last_seq<=coalesce(?1-1,9223372036854775807)
+             ORDER BY s.last_seq DESC LIMIT 301",
+        )
+        .bind(cursor)
+        .fetch_all(&self.0)
+        .await?;
         let next = (entries.len() > 300).then(|| entries[299].4);
         Ok(
             json!({"items": entries.into_iter().take(300).map(|(client,platform,account,conversation,_,title,blocked)|
@@ -191,30 +194,47 @@ impl Inbox {
             AdminLibraryKind::Fact => ("fact",
                 "SELECT f.fact_id,f.client_id,f.account,f.conversation,f.actor,f.topic,f.value,
                     f.valid_from_ms,json_array(f.source_seq),f.operator_revision,NULL
-                 FROM memory_facts f JOIN searchable_memory_events e ON e.seq=f.source_seq
+                 FROM memory_facts f CROSS JOIN searchable_memory_events e ON e.seq=f.source_seq
                  WHERE f.value<>'' AND f.ended_ms IS NULL
                    AND (f.valid_until_ms IS NULL OR f.valid_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))"),
             AdminLibraryKind::History => ("history",
-                "SELECT e.seq,e.client_id,e.account,e.payload ->> '$.conversation',
+                "SELECT e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                     coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
                     e.payload ->> '$.kind',
-                    coalesce((SELECT group_concat(CASE WHEN part.type='object' THEN
+                    coalesce(CASE WHEN json_type(e.payload,'$.content.parts')='array' THEN (SELECT group_concat(CASE WHEN part.type='object' THEN
                         CASE WHEN part.value ->> 'type'='text' THEN part.value ->> 'text' END END,' ')
-                        FROM json_each(e.payload,'$.content.parts') part WHERE part.key<32),
+                        FROM json_each(e.payload,'$.content.parts') part WHERE part.key<32) END,
                         e.payload ->> '$.content.text',e.payload ->> '$.content.summary',''),
                     e.received_ms,json_array(e.seq),0,NULL
                  FROM searchable_memory_events e
                  WHERE e.payload ->> '$.kind' IN ('message','message.edit','interaction')"),
         };
+        // Keep the expression index usable. Both client IDs and display labels
+        // are accepted by this endpoint, including non-unique display labels.
+        let mut predicates = String::new();
+        for (present, clause) in [
+            (filter.cursor.is_some(), " AND e.id<?1"),
+            (
+                filter.platform.is_some(),
+                " AND e.client IN (SELECT ?2 UNION SELECT id FROM clients WHERE label=?2)",
+            ),
+            (filter.account.is_some(), " AND e.account=?3"),
+            (filter.conversation.is_some(), " AND e.room=?4"),
+            (
+                filter.query.is_some(),
+                " AND instr(lower(e.topic || ' ' || e.body),lower(?5))>0",
+            ),
+        ] {
+            if present {
+                predicates.push_str(clause);
+            }
+        }
         let rows: Vec<LibraryRow> = sqlx::query_as(&format!(
             "WITH entries(id,client,account,room,actor,topic,body,at,sources,revision,importance) AS ({source})
              SELECT e.id,coalesce(c.label,e.client),e.account,e.room,e.actor,e.topic,substr(e.body,1,1400),
                     e.at,e.sources,e.revision,e.importance
              FROM entries e LEFT JOIN clients c ON c.id=e.client
-             WHERE trim(e.body)<>'' AND (?1 IS NULL OR e.id<?1)
-               AND (?2 IS NULL OR e.client=?2 OR c.label=?2)
-               AND (?3 IS NULL OR e.account=?3) AND (?4 IS NULL OR e.room=?4)
-               AND instr(lower(e.topic || ' ' || e.body),lower(coalesce(?5,'')))>0
+             WHERE trim(e.body)<>'' {predicates}
              ORDER BY e.id DESC LIMIT ?6"
         )).bind(filter.cursor).bind(&filter.platform).bind(&filter.account).bind(&filter.conversation)
             .bind(&filter.query).bind(filter.limit()+1).fetch_all(&self.0).await?;
@@ -248,11 +268,11 @@ impl Inbox {
                 .collect();
             let replies: Vec<(i64, String)> = sqlx::query_as(
                 "SELECT event_seq,substr(a.payload ->> '$.text',1,1024) FROM actions a
-                 JOIN events e ON e.seq=a.event_seq
+                 CROSS JOIN events e ON e.seq=a.event_seq
                  WHERE a.event_seq IN (SELECT value FROM json_each(?1)) AND a.status='succeeded'
                    AND a.payload ->> '$.tool' IS NULL AND json_type(a.payload,'$.text')='text'
                    AND a.payload ->> '$.client_id'=e.client_id AND a.payload ->> '$.account'=e.account
-                   AND a.payload ->> '$.conversation'=e.payload ->> '$.conversation'
+                   AND a.payload ->> '$.conversation'=json_extract(e.payload,'$.conversation')
                  ORDER BY a.action_id LIMIT 300"
             ).bind(json!(ids).to_string()).fetch_all(&self.0).await?;
             for item in &mut items {
@@ -391,7 +411,7 @@ impl Inbox {
                        coalesce(source.payload ->> '$.conversation_kind'='group',false) AS group_room,
                        (r.peer='') AS with_kira
                 FROM memory_relationship_edges r JOIN live_memory_episodes e ON e.id=r.episode_id
-                JOIN events source ON source.seq=r.source_seq JOIN memory_jobs j ON j.job_id=r.job_id
+                CROSS JOIN events source ON source.seq=r.source_seq JOIN memory_jobs j ON j.job_id=r.job_id
                 WHERE r.ended_at_seq IS NULL AND NOT r.retired_by_admin
                 UNION ALL
                 SELECT -f.source_seq,NULL,f.source_seq,f.client_id,f.account,f.conversation,

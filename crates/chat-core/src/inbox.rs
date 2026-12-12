@@ -71,12 +71,16 @@ impl Inbox {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true);
-        let pool = SqlitePool::connect_with(options).await?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(6)
+            .idle_timeout(std::time::Duration::from_secs(120))
+            .connect_with(options)
+            .await?;
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 39 {
+        if version > 40 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -383,6 +387,11 @@ impl Inbox {
         }
         if version < 39 {
             sqlx::raw_sql(include_str!("../migrations/0039_read_route.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 40 {
+            sqlx::raw_sql(include_str!("../migrations/0040_admin_reads.sql"))
                 .execute(&mut *transaction)
                 .await?;
         }

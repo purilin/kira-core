@@ -2,7 +2,7 @@ use chat_core::media::ImageRequest;
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
-const CAPACITY: usize = 64 * 1024 * 1024;
+const CAPACITY: usize = chat_core::media::MAX_IMAGES_PER_TURN * chat_core::media::MAX_IMAGE_BYTES;
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default)]
@@ -31,6 +31,9 @@ impl ImageCache {
     }
 
     pub(crate) fn insert(&mut self, request: ImageRequest, bytes: Vec<u8>) {
+        if bytes.len() > CAPACITY {
+            return;
+        }
         self.prune();
         if let Some(index) = self
             .entries

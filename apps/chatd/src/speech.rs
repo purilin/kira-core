@@ -17,7 +17,7 @@ pub(crate) const MAX_CHARS: usize = 500;
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 pub(crate) struct Speech {
     database: PathBuf,
-    http: Option<reqwest::Client>,
+    http: std::sync::LazyLock<Option<reqwest::Client>>,
     slots: Semaphore,
     lock: Mutex<()>,
 }
@@ -27,11 +27,13 @@ impl Speech {
             database: db.into(),
             slots: Semaphore::new(2),
             lock: Mutex::new(()),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .ok(),
+            http: std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .ok()
+            }),
         }
     }
     fn path(&self, c: &Tts) -> PathBuf {
@@ -75,12 +77,12 @@ impl Speech {
         c.enabled
             && c.daily_limit > 0
             && (c.provider != SpeechProvider::Elevenlabs || c.voice.is_some())
-            && self.http.is_some()
             && self.key(c).is_some()
+            && self.http.is_some()
     }
     fn request(&self, c: &Tts, text: &str) -> Result<reqwest::Request, &'static str> {
-        let http = self.http.as_ref().ok_or("tts_unavailable")?;
         let (key, _) = self.key(c).ok_or("tts_key_missing")?;
+        let http = self.http.as_ref().ok_or("tts_unavailable")?;
         let (path, body) = payload(c, text)?;
         let (header, value) = if c.provider == SpeechProvider::Elevenlabs {
             ("xi-api-key", key)

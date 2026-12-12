@@ -70,6 +70,26 @@ fn read(path: &Path) -> AppResult<String> {
     fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
+// Include inode and change time so same-length edits and atomic admin saves
+// are detected even when a file editor preserves the modification time.
+#[cfg(unix)]
+type ConfigStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn config_stamp(path: &Path) -> Option<ConfigStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+
 async fn run() -> AppResult<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     let override_path = if args.peek().is_some_and(|arg| arg == "--config") {
@@ -111,7 +131,7 @@ async fn run() -> AppResult<()> {
                     &paths,
                     &config,
                     &source,
-                    web_search::WebSearch::from_env().is_some()
+                    web_search::WebSearch::key().is_some()
                 ))?
             );
         }
@@ -349,6 +369,9 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     };
     tokio::pin!(server);
     let mut timer = tokio::time::interval(Duration::from_millis(500));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    #[cfg(unix)]
+    let mut checked = None;
     loop {
         tokio::select! {
             result = &mut server => return Ok(result?),
@@ -356,9 +379,19 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
             _ = &mut worker => return Err("model worker stopped".into()),
             _ = timer.tick() => {}
         }
+        #[cfg(unix)]
+        let stamp = config_stamp(&paths.config);
+        #[cfg(unix)]
+        if stamp.is_some() && stamp == checked {
+            continue;
+        }
         let Ok(source) = read(&paths.config) else {
             continue;
         };
+        #[cfg(unix)]
+        {
+            checked = stamp;
+        }
         if source == last_seen {
             continue;
         }

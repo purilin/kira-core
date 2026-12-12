@@ -146,9 +146,41 @@ pub enum MessagePart {
     Mention { actor: String },
 }
 
+// Measure encoded JSON, including escaping and multibyte UTF-8, without
+// allocating a second copy. Stop serializing at the first over-limit chunk.
+fn json_size_exceeds(args: &Value, max: usize) -> bool {
+    struct Remaining(usize);
+    impl std::io::Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Remaining(max), args).is_err()
+}
+
+#[test]
+fn json_size_counts_wire_bytes_and_escapes() {
+    for data in [
+        json!({ "text": "猫\n\"\t" }),
+        json!([null, true, 1.23]),
+        json!("a".repeat(25000)),
+    ] {
+        let n = data.to_string().len();
+        assert!(!json_size_exceeds(&data, n));
+        assert!(json_size_exceeds(&data, n - 1));
+    }
+}
+
 impl OutgoingMessage {
     fn from_call(args: &Value) -> Option<Self> {
-        if args.to_string().len() > 24 * 1024 {
+        if json_size_exceeds(args, 24 * 1024) {
             return None;
         }
         // Optional presentation hints must never eat an otherwise valid text reply.
@@ -1206,7 +1238,7 @@ where
                 call.arguments
                     .as_ref()
                     .filter(|args| {
-                        args.to_string().len() <= 16 * 1024
+                        !json_size_exceeds(args, 16 * 1024)
                             && matches_schema(args, &tool.spec.input_schema)
                     })
                     .map_or(Effect::Skip("invalid_arguments"), |args| {

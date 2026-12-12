@@ -38,6 +38,11 @@ async fn catalog(
     if !filter.valid() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter"));
     }
+    let _permit = state
+        .report_reads
+        .acquire()
+        .await
+        .map_err(ApiError::internal)?;
     state
         .inbox
         .admin_memory_catalog(&filter)
@@ -57,6 +62,11 @@ async fn recent_uses(
     Path(id): Path<i64>,
     Query(page): Query<UseCursor>,
 ) -> ApiResponse {
+    let _permit = state
+        .report_reads
+        .acquire()
+        .await
+        .map_err(ApiError::internal)?;
     state
         .inbox
         .admin_recent_memory_uses(id, page.cursor)
@@ -77,6 +87,11 @@ fn edit_error(error: AdminMemoryError) -> ApiError {
 }
 
 async fn scopes(State(state): State<AdminState>, Query(page): Query<UseCursor>) -> ApiResponse {
+    let _permit = state
+        .report_reads
+        .acquire()
+        .await
+        .map_err(ApiError::internal)?;
     state
         .inbox
         .admin_memory_scopes_page(page.cursor)
@@ -92,6 +107,11 @@ async fn library(
     if !filter.valid() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter"));
     }
+    let _permit = state
+        .report_reads
+        .acquire()
+        .await
+        .map_err(ApiError::internal)?;
     state
         .inbox
         .admin_memory_library(&filter)
@@ -123,6 +143,11 @@ async fn relationships(
     if !filter.valid() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter"));
     }
+    let _permit = state
+        .report_reads
+        .acquire()
+        .await
+        .map_err(ApiError::internal)?;
     state
         .inbox
         .admin_relationships(&filter)

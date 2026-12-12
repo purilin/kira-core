@@ -67,9 +67,11 @@ impl Inbox {
     }
 
     pub async fn admin_status(&self, utc_day: &str) -> Result<Value, sqlx::Error> {
+        // A time-ordered MIN scan can walk the entire event index looking
+        // for a pending row even when the queue is empty. Drive from the queue.
         let (count, oldest_ms, queued, in_flight): (i64, Option<i64>, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM pending_events),
-                    (SELECT min(e.received_ms) FROM pending_events p JOIN events e ON e.seq = p.seq
+                    (SELECT min(e.received_ms) FROM pending_events p CROSS JOIN events e ON e.seq = p.seq
                      WHERE e.received_ms > 0),
                     (SELECT count(*) FROM actions WHERE status = 'pending'),
                     (SELECT count(*) FROM actions WHERE status = 'in_flight')",
