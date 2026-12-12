@@ -689,19 +689,33 @@ impl Inbox {
                     && (!direct || e.actor == event.actor)
             })
         {
-            let rows: Vec<(i64, String, String, i64, bool)> = sqlx::query_as(
+            let mut rows: Vec<(i64, String, String, i64, bool, i64)> = sqlx::query_as(
                 "SELECT e.id,e.topic,e.summary,e.created_ms,EXISTS(SELECT 1 FROM memory_interests i
                     WHERE i.episode_id=e.id AND ((i.label GLOB '~*' AND instr(?7,substr(i.label,2))>0) OR EXISTS(
                         SELECT 1 FROM memory_labels l JOIN memory_label_aliases a ON a.label_id=l.id
-                        WHERE l.id=i.label AND l.enabled AND instr(?7,a.alias)>0)))
+                        WHERE l.id=i.label AND l.enabled AND instr(?7,a.alias)>0))), e.importance
                     FROM live_memory_episodes e JOIN memory_jobs j USING(job_id)
                  WHERE j.client_id=?1 AND j.account=?2 AND j.conversation=?3 AND e.actor=?4 AND NOT e.relationship_only
                  AND (e.created_ms>=?5 - (CASE WHEN e.importance=3 THEN 7776000000 ELSE 2592000000 END)
                       OR (?6 AND (e.importance=3 OR e.created_ms>=?5 - 15552000000)))
                  ORDER BY (instr(?7,e.topic)>0) DESC,5 DESC,e.importance DESC,e.created_ms DESC LIMIT 100")
                 .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(actor)
-                .bind(now_ms).bind(asks_past).bind(now_ms).fetch_all(&self.0).await?;
-            for (id, topic, summary, time, topic_match) in rows {
+                .bind(now_ms).bind(asks_past).bind(&input).fetch_all(&self.0).await?;
+            // Explicit recall can still reach older material. Never promote an unrelated episode.
+            rows.sort_by_cached_key(|(_, topic, _, time, _, importance)| {
+                let age = now_ms.saturating_sub(*time).max(0) as f64 / DAY as f64;
+                let half_life = match importance {
+                    3 => 60.,
+                    2 => 21.,
+                    _ => 7.,
+                };
+                let retention = (-age / half_life).exp2();
+                std::cmp::Reverse((
+                    input.contains(topic),
+                    ((*importance as f64 + 2.) * retention * 10000.) as u32,
+                ))
+            });
+            for (id, topic, summary, time, topic_match, _) in rows {
                 if input.contains(&topic) || topic_match {
                     context.push(HistoryItem { role: "remembered_episode",
                         content: json!({"summary":summary,"occurred_ms":time,"usage":"Mention only if relevant, as a past event."}) });
@@ -882,6 +896,13 @@ mod tests {
             client_id: "client".into(),
             ..scope
         };
+        let mut alias = query("今晚天很清");
+        alias.actor = "friend".into();
+        let (matched, _) = inbox
+            .episodic_context(&original, &[alias], 10, now)
+            .await
+            .unwrap();
+        assert_eq!(matched[0].role, "remembered_episode");
         let older = now + 181 * super::DAY;
         let mut event: Event = query("还记得我们观星那次吗");
         event.actor = "friend".into();

@@ -138,7 +138,8 @@ async fn only_eligible_contact_spends_quota_and_restart_preserves_unanswered_gat
             .unwrap(),
         TurnOutcome::Silent
     );
-    assert!(claim(&db, due + 9 * DAY, 10).await.is_none());
+    assert!(claim(&db, due + 8 * DAY + 60_000, 10).await.is_none());
+    assert!(claim(&db, due + 9 * DAY, 10).await.is_some());
     assert_eq!(process(&db, &sent).await, TurnOutcome::Idle);
 }
 
@@ -187,5 +188,122 @@ async fn group_observation_blocks_a_claimed_private_greeting() {
             .await
             .unwrap(),
         TurnOutcome::Silent
+    );
+}
+
+#[tokio::test]
+async fn observation_ceiling_preserves_the_private_contact_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("cap.db")).await.unwrap();
+    let mut cfg = chat_core::config::Config::parse(
+        "[budget]\ntotal_cloud_calls_per_day=30\nproactive_cloud_calls_per_day=2",
+    )
+    .unwrap();
+    cfg.attention.group_quiet_ms = 0;
+    cfg.attention.group_observation_calls_per_day = 1;
+    let sent = Mutex::new(Vec::new());
+    db.publish("ws", &event("first")).await.unwrap();
+    process(&db, &sent).await;
+    for (id, expected) in [
+        ("g1", TurnOutcome::ActionRecorded),
+        ("g2", TurnOutcome::BudgetExhausted),
+    ] {
+        let e=serde_json::from_value(json!({"account":"bot","conversation":"group","conversation_kind":"group","kind":"message","actor":"someone","external_event_id":id,"hint":"background","content":{"text":"chat"}})).unwrap();
+        db.publish("ws", &e).await.unwrap();
+        let result = run_with_catalog(
+            &db,
+            &Fake { silent: false },
+            &cfg.budget,
+            (&cfg.turn, &cfg.attention),
+            ("social", true),
+            &Available,
+            |_| async { ActionStatus::Succeeded },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, expected);
+    }
+    assert!(
+        !db.observation_available("social", 1, &cfg.budget)
+            .await
+            .unwrap()
+    );
+    assert!(
+        claim(&db, jiff::Timestamp::now().as_millisecond() + DAY, 2)
+            .await
+            .is_some()
+    );
+    let usage = db.runtime_status("social", &cfg).await.unwrap();
+    assert_eq!(usage["group_observation"]["used"], 1);
+    assert_eq!(usage["proactive"]["remaining"], 0);
+}
+
+#[tokio::test]
+async fn failed_contact_backs_off_without_week_lock_or_losing_plain_text() {
+    struct Proposal(bool);
+    impl ModelDriver for Proposal {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn contact(&self, _: &ContactRequest) -> Result<ModelStep, String> {
+            Ok(ModelStep {
+                incomplete: self.0,
+                text: "最近还在做陶杯吗？".into(),
+                ..Default::default()
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("state.db")).await.unwrap();
+    let sent = Mutex::new(Vec::new());
+    db.publish("ws", &event("first")).await.unwrap();
+    process(&db, &sent).await;
+    let due = jiff::Timestamp::now().as_millisecond() + 5 * 3_600_000;
+    let first = claim(&db, due, 5).await.unwrap();
+    assert_eq!(
+        run_contact(&db, &Proposal(true), first).await.unwrap(),
+        TurnOutcome::Silent
+    );
+    assert!(claim(&db, due + 60_000, 5).await.is_none());
+    let retry = claim(&db, due + 3_600_000, 5).await.unwrap();
+    assert_eq!(
+        run_contact(&db, &Proposal(false), retry).await.unwrap(),
+        TurnOutcome::ActionRecorded
+    );
+    process(&db, &sent).await;
+    assert_eq!(sent.lock().unwrap().last().unwrap(), "最近还在做陶杯吗？");
+}
+
+#[tokio::test]
+async fn wake_only_group_skips_background_and_keeps_explicit_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("state.db")).await.unwrap();
+    let mut cfg =
+        chat_core::config::Config::parse("[attention]\ngroup_observation_calls_per_day=0").unwrap();
+    cfg.budget.proactive_cloud_calls_per_day = 5;
+    for (id, hint, expected) in [
+        ("first", "wake", TurnOutcome::ActionRecorded),
+        ("chatter", "background", TurnOutcome::Idle),
+        ("later", "wake", TurnOutcome::ActionRecorded),
+    ] {
+        let e=serde_json::from_value(json!({"account":"bot","conversation":"group","conversation_kind":"group","kind":"message","actor":"someone","external_event_id":id,"hint":hint,"content":{"text":"chat"}})).unwrap();
+        db.publish("ws", &e).await.unwrap();
+        let result = run_with_catalog(
+            &db,
+            &Fake { silent: false },
+            &cfg.budget,
+            (&cfg.turn, &cfg.attention),
+            ("test", true),
+            &Available,
+            |_| async { ActionStatus::Succeeded },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, expected);
+        assert!(db.pending(1).await.unwrap().is_empty());
+    }
+    assert_eq!(
+        db.runtime_status("test", &cfg).await.unwrap()["proactive"]["used"],
+        0
     );
 }

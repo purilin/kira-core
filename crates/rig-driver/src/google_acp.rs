@@ -20,7 +20,16 @@ use tokio::process::Command;
 const TOOL_INSTRUCTION: &str = r#"Return a single JSON object of the form {"text":"","calls":[]}. If you decide to send a chat reply and message_send is available, put the actual reply in a message_send call, for example {"text":"","calls":[{"name":"message_send","arguments":{"text":"your reply"}}]}. Use one call per message, even for a single ordinary reply. For silence, leave text and calls empty. Use other offered tools with their exact names and declared arguments. Wait for their real results when they are needed to answer. Leave text empty when requesting tools. Use no Markdown around the object."#;
 const TIMEOUT: Duration = Duration::from_secs(90);
 
+struct Process {
+    child: tokio::process::Child,
+    client: rpc::Client,
+    workspace: tempfile::TempDir,
+    instructions: String,
+    last: tokio::time::Instant,
+    uses: u8,
+}
 pub(super) struct GoogleAcp {
+    idle: Option<std::sync::Arc<std::sync::Mutex<Option<Process>>>>,
     binary: OsString,
     home: Option<PathBuf>,
     model: String,
@@ -61,6 +70,7 @@ impl GoogleAcp {
             return Err("KIRA_GOOGLE_ACP_BIN must be an absolute path".into());
         }
         Ok(Self {
+            idle: None,
             binary,
             home,
             model: name.into(),
@@ -69,8 +79,16 @@ impl GoogleAcp {
         })
     }
 
-    pub(super) async fn complete(&self, request: CompletionRequest) -> Result<ModelStep, String> {
-        tokio::time::timeout(TIMEOUT, self.run(request))
+    pub(super) fn reuse(mut self, enabled: bool) -> Self {
+        self.idle = enabled.then(Default::default);
+        self
+    }
+    pub(super) async fn complete(
+        &self,
+        request: CompletionRequest,
+        plain_reply: bool,
+    ) -> Result<ModelStep, String> {
+        tokio::time::timeout(TIMEOUT, self.run(request, plain_reply))
             .await
             .map_err(|_| "Google ACP processing timed out".to_owned())?
     }
@@ -148,32 +166,80 @@ impl GoogleAcp {
         })
     }
 
-    async fn run(&self, request: CompletionRequest) -> Result<ModelStep, String> {
+    async fn start(&self, instructions: String) -> Result<Process, String> {
         let workspace = tempfile::tempdir().map_err(|_| "Google ACP workspace unavailable")?;
+        let mut child = self.spawn_agent(workspace.path(), &instructions).await?;
+        let client = rpc::Client::new(&mut child)?;
+        Ok(Process {
+            child,
+            client,
+            workspace,
+            instructions,
+            last: tokio::time::Instant::now(),
+            uses: 0,
+        })
+    }
+
+    async fn run(
+        &self,
+        request: CompletionRequest,
+        plain_reply: bool,
+    ) -> Result<ModelStep, String> {
         let EncodedRequest {
             instructions,
             prompt,
             previous_calls,
-        } = encode(&request)?;
-        let mut child = self.spawn_agent(workspace.path(), &instructions).await?;
-        let cwd = workspace
+        } = encode(&request, plain_reply)?;
+        let cached = self.idle.as_ref().and_then(|slot| slot.lock().ok()?.take());
+        let mut process = match cached {
+            Some(mut p) if p.instructions == instructions && p.child.id().is_some() => {
+                if matches!(p.child.try_wait(), Ok(None)) {
+                    p
+                } else {
+                    self.start(instructions).await?
+                }
+            }
+            _ => self.start(instructions).await?,
+        };
+        let cwd = process
+            .workspace
             .path()
             .to_str()
             .ok_or("Google ACP workspace path must be UTF-8")?;
-        let mut client = rpc::Client::new(&mut child)?;
-        let has_api_key = self.api_key.is_some();
-        let reply = client
+        // Each request negotiates a fresh session. Never retry a submitted prompt.
+        let reply = process
+            .client
             .prompt(
                 cwd,
                 prompt,
-                has_api_key,
+                self.api_key.is_some(),
                 &self.model,
                 self.thinking_level.as_deref(),
             )
-            .await;
-        // Reap the subprocess before removing its temporary files.
-        let _ = child.kill().await;
-        let reply = reply?;
+            .await?;
+        process.uses += 1;
+        if let Some(slot) = &self.idle
+            && process.uses < 12
+            && !reply.incomplete
+        {
+            process.last = tokio::time::Instant::now();
+            let deadline = process.last + Duration::from_secs(60);
+            *slot.lock().expect("ACP idle") = Some(process);
+            let weak = std::sync::Arc::downgrade(slot);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                if let Some(slot) = weak.upgrade()
+                    && let Ok(mut guard) = slot.lock()
+                    && guard
+                        .as_ref()
+                        .is_some_and(|p| p.last + Duration::from_secs(60) <= deadline)
+                {
+                    guard.take();
+                }
+            });
+        } else {
+            let _ = process.child.kill().await;
+        }
         if reply.incomplete || request.tools.is_empty() {
             return Ok(reply);
         }
@@ -187,7 +253,7 @@ struct EncodedRequest {
     previous_calls: usize,
 }
 
-fn encode(request: &CompletionRequest) -> Result<EncodedRequest, String> {
+fn encode(request: &CompletionRequest, plain_reply: bool) -> Result<EncodedRequest, String> {
     let mut instructions = String::new();
     let mut prompt = Vec::new();
     let mut previous_calls = 0;
@@ -236,7 +302,9 @@ fn encode(request: &CompletionRequest) -> Result<EncodedRequest, String> {
         }
     }
     if !request.tools.is_empty() {
-        instructions.push_str(TOOL_INSTRUCTION);
+        instructions.push_str(if plain_reply {
+            r#"只输出一个 JSON 对象。普通私聊单条回复用 {"text":"回复内容","calls":[]}。调用工具时用 {"text":"","calls":[{"name":"工具名","arguments":{}}]}，多条消息逐条调用 message_send。需要结果时等待真实结果。沉默用 {"text":"","calls":[]}。"#
+        } else { TOOL_INSTRUCTION });
         let tools: Vec<_> = request.tools.iter().map(|tool| tool.as_ref()).collect();
         let catalog = json!({"available_kira_tools": tools});
         prompt.insert(0, text_part(&catalog.to_string()));
@@ -301,6 +369,7 @@ mod tests {
         std::fs::write(&binary, include_str!("google_acp/mock-agy.sh")).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut backend = GoogleAcp {
+            idle: None,
             binary: binary.into_os_string(),
             home: None,
             model: "flash".into(),
@@ -326,7 +395,10 @@ mod tests {
             tool,
             r#"{"outcome":"succeeded"}"#,
         ));
-        let reply = backend.complete(request.clone()).await.unwrap();
+        let direct = encode(&request, true).unwrap();
+        assert!(direct.instructions.contains("普通私聊单条回复"));
+        assert!(!direct.instructions.contains(TOOL_INSTRUCTION));
+        let reply = backend.complete(request.clone(), false).await.unwrap();
         assert!(!reply.incomplete);
         assert_eq!(reply.input_tokens, Some(25));
         assert_eq!(reply.output_tokens, Some(9));
@@ -338,16 +410,56 @@ mod tests {
         // Old agy has no thinking selector for this alias. Explicit preferences must not stop a reply.
         backend.thinking_level = Some("high".into());
         assert_eq!(
-            backend.complete(request.clone()).await.unwrap().calls.len(),
+            backend
+                .complete(request.clone(), false)
+                .await
+                .unwrap()
+                .calls
+                .len(),
             2
         );
         backend.model = "gemini-fixture-low".into();
         // The selected model only offers its current low level; skip stale and already-active settings.
-        let selected = backend.complete(request.clone()).await.unwrap();
+        let selected = backend.complete(request.clone(), false).await.unwrap();
         backend.thinking_level = Some("low".into());
-        assert_eq!(backend.complete(request).await.unwrap().calls.len(), 2);
+        assert_eq!(
+            backend.complete(request, false).await.unwrap().calls.len(),
+            2
+        );
         assert!(!selected.incomplete);
         assert_eq!(selected.calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reuse_only_process_not_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agy");
+        std::fs::write(&binary,r#"#!/bin/sh
+read init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+for i in 2 4; do
+read session
+echo "{\"jsonrpc\":\"2.0\",\"id\":$i,\"result\":{\"sessionId\":\"session$i\"}}"
+read prompt
+echo "{\"jsonrpc\":\"2.0\",\"id\":$((i+1)),\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":$i}}}"
+done
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = GoogleAcp {
+            idle: Some(Default::default()),
+            binary: binary.into_os_string(),
+            home: None,
+            model: "flash".into(),
+            thinking_level: None,
+            api_key: None,
+        };
+        for count in [2, 4] {
+            let request = CompletionRequest::new(Message::user("hello")).preamble("same");
+            assert_eq!(
+                backend.complete(request, false).await.unwrap().input_tokens,
+                Some(count)
+            );
+        }
     }
 
     #[test]

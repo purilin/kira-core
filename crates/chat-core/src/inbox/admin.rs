@@ -26,6 +26,34 @@ type TurnDetailRow = (
 type ActionRow = (i64, i64, i64, String, Option<i64>, Option<String>);
 
 impl Inbox {
+    pub async fn runtime_status(
+        &self,
+        day: &str,
+        config: &crate::config::Config,
+    ) -> Result<Value, sqlx::Error> {
+        let (total, proactive, observations, memory, images, searches):(u32,u32,u32,u32,u32,u32)=sqlx::query_as(
+            "SELECT coalesce(c.total,0),coalesce(c.proactive,0),coalesce(c.observations,0),coalesce(m.count,0),
+             (SELECT count(*) FROM image_generation_usage WHERE utc_day=?1),
+             (SELECT count(*) FROM web_search_usage WHERE utc_day=?1)
+             FROM (SELECT ?1 AS utc_day) d LEFT JOIN cloud_usage c USING(utc_day) LEFT JOIN memory_semantic_usage m USING(utc_day)")
+            .bind(day).fetch_one(&self.0).await?;
+        let latest: Option<(String, i64)> =
+            sqlx::query_as("SELECT result,ended_ms FROM turn_attempts ORDER BY rowid DESC LIMIT 1")
+                .fetch_optional(&self.0)
+                .await?;
+        let meter = |used: u32, limit: u32| json!({"used":used,"limit":limit,"remaining":limit.saturating_sub(used)});
+        Ok(
+            json!({"utc_day":day,"total":meter(total,config.budget.total_cloud_calls_per_day),
+            "proactive":meter(proactive,config.budget.proactive_cloud_calls_per_day),
+            "group_observation":meter(observations,config.attention.group_observation_calls_per_day),
+            "memory":meter(memory,config.memory.semantic_calls_per_day),
+            "drawing":meter(images,config.image_generation.daily_limit),"drawing_enabled":config.image_generation.available() && config.workspace.enabled,
+            "drawing_provider":config.image_generation.provider,"web_search":meter(searches,20),"search_enabled":config.tools.web_search_enabled,
+            "latest_chat_attempt":latest.map(|(result,at)|json!({"result":result,"at_ms":at})),"current_chat_provider":config.model.provider,"provider_balance":"unknown",
+            "usage":"本次快照只反映 Core 本地配额，群巡检计入主动，主动及记忆计入总量。功能开关不保证凭据、权限或服务可用。"}),
+        )
+    }
+
     pub async fn admin_status(&self, utc_day: &str) -> Result<Value, sqlx::Error> {
         let (count, oldest_ms, queued, in_flight): (i64, Option<i64>, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM pending_events),
@@ -36,12 +64,13 @@ impl Inbox {
         )
         .fetch_one(&self.0)
         .await?;
-        let usage: Option<(i64, i64)> =
-            sqlx::query_as("SELECT total, proactive FROM cloud_usage WHERE utc_day = ?")
-                .bind(utc_day)
-                .fetch_optional(&self.0)
-                .await?;
-        let (total, proactive) = usage.unwrap_or_default();
+        let usage: Option<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT total, proactive, observations FROM cloud_usage WHERE utc_day = ?",
+        )
+        .bind(utc_day)
+        .fetch_optional(&self.0)
+        .await?;
+        let (total, proactive, observations) = usage.unwrap_or_default();
         let semantic: Option<i64> =
             sqlx::query_scalar("SELECT count FROM memory_semantic_usage WHERE utc_day=?")
                 .bind(utc_day)
@@ -50,7 +79,7 @@ impl Inbox {
         Ok(json!({
             "unread_count": count, "oldest_pending_received_ms": oldest_ms,
             "queued_actions": queued, "in_flight_actions": in_flight,
-            "budget": {"utc_day": utc_day, "used": total, "proactive_used": proactive, "memory_used":semantic.unwrap_or_default()}
+            "budget": {"utc_day": utc_day, "used": total, "proactive_used": proactive, "observation_used":observations, "memory_used":semantic.unwrap_or_default()}
         }))
     }
 

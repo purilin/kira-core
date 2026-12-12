@@ -195,6 +195,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
         fs::write(&binary, script).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         let generator = GoogleImageGenerator(GoogleAcp {
+            idle: None,
             binary: binary.clone().into_os_string(),
             model: "auto".into(),
             thinking_level: None,

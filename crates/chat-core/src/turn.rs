@@ -553,6 +553,12 @@ where
         .recent_context(&pending, &timezone, config.turn, !proactive)
         .await
         .map_err(|e| e.to_string())?;
+    if crate::context::repeating_opening(&recent) {
+        recent.push(HistoryItem {
+            role: "style_hint",
+            content: json!("最近几条回复开头相似，合适时自然换个说法，不必刻意加语气词。"),
+        });
+    }
     let unread: Vec<_> = batch.iter().map(|entry| entry.event.clone()).collect();
     if unread.len() > 1
         && unread
@@ -762,6 +768,12 @@ where
     {
         recent.extend(
             inbox
+                .current_self_state(pending.seq, now, &timezone, &mut memory_dependencies)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        recent.extend(
+            inbox
                 .recent_own_activity(&pending, now, &timezone, &mut memory_dependencies)
                 .await
                 .map_err(|err| err.to_string())?,
@@ -841,7 +853,15 @@ where
             }
         }
         if !inbox
-            .reserve_cloud_call(config.day, proactive, config.budget)
+            .reserve_step(
+                config.day,
+                proactive,
+                config.budget,
+                (proactive
+                    && pending.event.conversation_options.conversation_kind
+                        == Some(crate::event::ConversationKind::Group))
+                .then_some(config.attention.group_observation_calls_per_day),
+            )
             .await
             .map_err(|e| e.to_string())?
         {

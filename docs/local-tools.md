@@ -80,3 +80,7 @@ workspace_overwrite = false
 目录按需创建，不在启动时批量写入。cp 限制 256 KiB，mv 只移动常规文件，不能跨文件系统。所有整理操作都拒绝覆盖，终端没有删除命令。启用整理时仍需满足工作区、终端和整理三者中最严格的角色限制。所有命令均不向访客或群聊开放。
 
 **升级提示**：旧版 `workspace_command` 已由 `workspace_exec` 取代，未完成的旧请求仍可通过虚拟实现处理。严格模式需添加新的权限键。独立的 `workspace_write` 现在默认拒绝同名覆盖，即使未开启虚拟终端也适用。确需替换时须同时满足 `tools.workspace_overwrite=true`、私聊、平台验证的管理员、模型明确传入 `create_only=false`。严格模式还需授予 `workspace.overwrite`。没有逐次弹窗确认。常规的文件读写、上传和附件保存仍由原有的工作区权限控制，关闭终端不会关闭它们。
+
+## 运行情况
+
+支持角色验证的适配器可在管理员私聊中使用 `runtime_status`（分类 `status`，参数 `{}`）。若使用严格模式，还需将 `runtime_status = "admin"` 加入 `[permissions.internal.min_role]`，并允许该适配器验证管理员。工具仅返回本地额度快照、功能开关、模型供应商和最近一次聊天推理结果，不读取凭据或执行联网探测。发送和取回结果时都会重新校验角色。

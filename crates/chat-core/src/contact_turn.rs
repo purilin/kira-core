@@ -77,6 +77,10 @@ pub async fn run_contact(
 }
 
 fn contact_send(step: &ModelStep) -> Option<(&str, String)> {
+    let text = step.text.trim();
+    if !step.incomplete && step.calls.is_empty() && !text.is_empty() && text.len() <= 16384 {
+        return Some(("contact-text", text.to_owned()));
+    }
     let [call] = step.calls.as_slice() else {
         return None;
     };

@@ -272,22 +272,53 @@ async fn step(
         *last_proactive = Instant::now();
     }
     let day = time::OffsetDateTime::now_utc().date().to_string();
+    let contact_due = background && config.budget.proactive_cloud_calls_per_day > 0;
+    let first = contact_due
+        && proactive_due
+        && !inbox
+            .has_interactive_work()
+            .await
+            .map_err(|e| e.to_string())?;
+    if first {
+        let result = check_contacts(inbox, tools, config, driver, last_social_check).await?;
+        if result != TurnOutcome::Idle {
+            return Ok(result);
+        }
+    }
+    let observe = proactive_due
+        && inbox
+            .observation_available(
+                &day,
+                config.attention.group_observation_calls_per_day,
+                &config.budget,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
     let outcome = run_with_catalog(
         inbox,
         driver,
         &config.budget,
         (&config.turn, &config.attention),
-        (&day, proactive_due),
+        (&day, observe),
         tools,
         |action| tools.dispatch(action),
     )
     .await?;
-    if !background
-        || outcome != TurnOutcome::Idle
-        || config.budget.proactive_cloud_calls_per_day == 0
-    {
-        return Ok(outcome);
+    if contact_due && !first && outcome == TurnOutcome::Idle {
+        return check_contacts(inbox, tools, config, driver, last_social_check).await;
     }
+    Ok(outcome)
+}
+
+async fn check_contacts(
+    inbox: &Inbox,
+    tools: &ToolRuntime,
+    config: &Config,
+    driver: &RigDriver,
+    last_social_check: &mut Instant,
+) -> Result<TurnOutcome, String> {
+    let outcome = TurnOutcome::Idle;
+    let day = time::OffsetDateTime::now_utc().date().to_string();
     let now = time::OffsetDateTime::now_utc();
     let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
     if config.social_contact.allows_time(now_ms) {
@@ -319,7 +350,7 @@ async fn step(
             }
         }
     }
-    if last_social_check.elapsed() < interval {
+    if last_social_check.elapsed() < Duration::from_secs(300) {
         return Ok(outcome);
     }
     *last_social_check = Instant::now();

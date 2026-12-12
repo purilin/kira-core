@@ -55,6 +55,7 @@ fn local_allowed(
         return false;
     }
     match tool {
+        "runtime_status" => direct && role == Role::Admin,
         "web_search" => options.web_search_enabled,
         crate::web_fetch::TOOL => options.web_fetch_enabled && role >= options.web_fetch_min_role,
         "workspace.overwrite" => {
@@ -230,7 +231,7 @@ impl ToolRuntime {
         if !drawing
             && !matches!(
                 target.client_id.as_str(),
-                Workspace::TARGET | crate::web_fetch::TARGET | "host:search"
+                Workspace::TARGET | crate::web_fetch::TARGET | "host:search" | "host:status"
             )
             && !origin_managed
             && !target_managed
@@ -292,6 +293,7 @@ impl ToolRuntime {
                 .as_ref()
                 .is_some_and(|v| v["create_only"] == false);
         let direct = !(overwrite
+            || tool == "runtime_status"
             || matches!(
                 tool,
                 Workspace::COMMAND | Workspace::EXEC | Workspace::ORGANIZE

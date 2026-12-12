@@ -73,7 +73,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 35 {
+        if version > 36 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -363,6 +363,11 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
         }
+        if version < 36 {
+            sqlx::raw_sql(include_str!("../migrations/0036_observation_budget.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(Self(pool, Default::default()))
     }
@@ -436,6 +441,19 @@ impl Inbox {
         })
     }
 
+    pub async fn observation_available(
+        &self,
+        day: &str,
+        cap: u32,
+        budget: &crate::config::Budget,
+    ) -> Result<bool, sqlx::Error> {
+        if cap == 0 || budget.proactive_cloud_calls_per_day == 0 {
+            return Ok(false);
+        }
+        sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM cloud_usage WHERE utc_day=? AND (observations>=? OR proactive>=? OR total>=?))")
+          .bind(day).bind(cap).bind(budget.proactive_cloud_calls_per_day).bind(budget.total_cloud_calls_per_day).fetch_one(&self.0).await
+    }
+
     pub async fn reserve_cloud_call(
         &self,
         utc_day: &str,
@@ -452,21 +470,46 @@ impl Inbox {
         proactive: bool,
         budget: &crate::config::Budget,
     ) -> Result<bool, sqlx::Error> {
+        Self::reserve_metered(conn, utc_day, proactive, budget, None).await
+    }
+
+    pub(crate) async fn reserve_step(
+        &self,
+        day: &str,
+        proactive: bool,
+        budget: &crate::config::Budget,
+        cap: Option<u32>,
+    ) -> Result<bool, sqlx::Error> {
+        Self::reserve_metered(&mut *self.0.acquire().await?, day, proactive, budget, cap).await
+    }
+
+    async fn reserve_metered(
+        conn: &mut sqlx::SqliteConnection,
+        utc_day: &str,
+        proactive: bool,
+        budget: &crate::config::Budget,
+        cap: Option<u32>,
+    ) -> Result<bool, sqlx::Error> {
+        if cap == Some(0) {
+            return Ok(false);
+        }
         let units = i64::from(proactive);
         let result = sqlx::query(
-            "INSERT INTO cloud_usage(utc_day, total, proactive)
-             SELECT ?, 1, ? WHERE ? > 0 AND ? <= ?
+            "INSERT INTO cloud_usage(utc_day, total, proactive, observations)
+             SELECT ?, 1, ?, ? WHERE ? > 0 AND ? <= ?
              ON CONFLICT(utc_day) DO UPDATE SET
-               total = cloud_usage.total + 1,
+               total = cloud_usage.total + 1, observations=cloud_usage.observations+excluded.observations,
                proactive = cloud_usage.proactive + excluded.proactive
-             WHERE cloud_usage.total < ?
+             WHERE (excluded.observations=0 OR cloud_usage.observations<?) AND cloud_usage.total < ?
                AND (excluded.proactive = 0 OR cloud_usage.proactive < ?)",
         )
         .bind(utc_day)
         .bind(units)
+        .bind(i64::from(cap.is_some()))
         .bind(budget.total_cloud_calls_per_day)
         .bind(units)
         .bind(budget.proactive_cloud_calls_per_day)
+        .bind(cap.unwrap_or_default())
         .bind(budget.total_cloud_calls_per_day)
         .bind(budget.proactive_cloud_calls_per_day)
         .execute(conn)

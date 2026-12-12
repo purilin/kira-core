@@ -208,6 +208,26 @@ pub(super) fn select(
                 selection.insert(0, tool.clone());
             }
         }
+        if [
+            "额度",
+            "预算",
+            "还能画",
+            "剩几张",
+            "运行状态",
+            "服务状态",
+            "quota",
+            "budget",
+            "runtime_status",
+        ]
+        .iter()
+        .any(|cue| text.contains(cue))
+            && let Some(tool) = catalog
+                .tools
+                .iter()
+                .find(|t| t.target.client_id == "host:status")
+        {
+            selection.insert(0, tool.clone());
+        }
         let asks_activity = ranked.contains(&"memory_search")
             || [
                 "你后来回",

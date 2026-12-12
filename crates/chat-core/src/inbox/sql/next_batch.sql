@@ -44,7 +44,7 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
         ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
 )
 SELECT seq,focused,watched,batchable FROM candidates
-WHERE (?2 OR focused OR watched OR hint IN ('wake','interactive'))
+WHERE (?7 OR conversation_kind IS NOT 'group' OR hint<>'background') AND (?2 OR focused OR watched OR hint IN ('wake','interactive'))
   AND (NOT batchable OR batch_size>=32 OR received_ms=0
       OR min(last_ms+quiet_time,received_ms+?5)<=CAST(unixepoch('subsec')*1000 AS INTEGER))
 ORDER BY CASE WHEN NOT batchable AND hint IN ('wake','interactive') THEN 0

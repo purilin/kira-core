@@ -83,10 +83,14 @@ impl Inbox {
                    WHERE b.client_id=e.client_id AND b.account=e.account
                      AND b.conversation=e.payload ->> '$.conversation'))",
         ).bind(trigger.seq).fetch_one(&mut *txn).await?;
-        let mut outcome = if step.is_some() {
-            "silent"
-        } else {
-            "provider_failed"
+        let mut outcome = match step {
+            _ if !current => "superseded",
+            None => "provider_failed",
+            Some(s) if s.incomplete => "incomplete",
+            Some(s) if send.is_none() && (!s.calls.is_empty() || !s.text.trim().is_empty()) => {
+                "invalid_contact_reply"
+            }
+            _ => "silent",
         };
         let mut recorded = false;
         if let Some((id, text)) = send.filter(|_| current) {
@@ -116,6 +120,7 @@ impl Inbox {
             .execute(&mut *txn)
             .await?;
             outcome = "action_recorded";
+            sqlx::query("UPDATE contact_thoughts SET consumed=1 WHERE source_seq=(SELECT thought_seq FROM contact_claims WHERE event_seq=?)").bind(trigger.seq).execute(&mut *txn).await?;
             recorded = true;
         }
         sqlx::query(
@@ -134,6 +139,11 @@ impl Inbox {
         .bind(trigger.seq)
         .execute(&mut *txn)
         .await?;
+        if !recorded && current && outcome != "silent" {
+            sqlx::query("UPDATE direct_follow_ups SET state='open',retries=retries+1,claimed_seq=NULL,ended_ms=NULL,due_ms=?2
+                WHERE claimed_seq=?1 AND state='claimed' AND retries=0 AND expires_ms>?2")
+                .bind(trigger.seq).bind(jiff::Timestamp::now().as_millisecond()+300_000).execute(&mut *txn).await?;
+        }
         txn.commit().await?;
         if recorded {
             self.1.outbox.notify_one();

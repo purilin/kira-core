@@ -203,6 +203,11 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.model.name),
     },
     Field {
+        path: "model.acp_reuse_process",
+        kind: ValueType::Bool,
+        get: |c| json!(c.model.acp_reuse_process),
+    },
+    Field {
         path: "model.acp_thinking_level",
         kind: ValueType::Text,
         get: |c| json!(c.model.acp_thinking_level),
@@ -256,6 +261,11 @@ const FIELDS: &[Field] = &[
         path: "attention.group_quiet_ms",
         kind: ValueType::Integer,
         get: |c| json!(c.attention.group_quiet_ms),
+    },
+    Field {
+        path: "attention.group_observation_calls_per_day",
+        kind: ValueType::Integer,
+        get: |c| json!(c.attention.group_observation_calls_per_day),
     },
     Field {
         path: "attention.group_sleep_minutes",

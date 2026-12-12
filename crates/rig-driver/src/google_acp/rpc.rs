@@ -15,6 +15,8 @@ pub(super) struct Client {
     output: BufReader<ChildStdout>,
     frame: Vec<u8>,
     next_id: u64,
+    images: Option<bool>,
+    sessions: std::collections::HashSet<String>,
     image_tool: Option<ImageTool>,
 }
 
@@ -31,6 +33,8 @@ impl Client {
             output: BufReader::new(child.stdout.take().ok_or("Google ACP stdout unavailable")?),
             frame: Vec::new(),
             next_id: 0,
+            images: None,
+            sessions: Default::default(),
             image_tool: None,
         })
     }
@@ -69,18 +73,22 @@ impl Client {
         wants_image: bool,
     ) -> Result<Value, String> {
         let mut step = ModelStep::default();
-        let initialized = self
-            .request(
-                "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
-                None,
-                &mut step,
-            )
-            .await?;
-        if initialized["protocolVersion"] != 1 {
-            return Err("Google ACP requires protocol version 1".into());
+        if self.images.is_none() {
+            let initialized = self
+                .request(
+                    "initialize",
+                    json!({"protocolVersion":1,"clientCapabilities":{}}),
+                    None,
+                    &mut step,
+                )
+                .await?;
+            if initialized["protocolVersion"] != 1 {
+                return Err("Google ACP requires protocol version 1".into());
+            }
+            self.images =
+                Some(initialized["agentCapabilities"]["promptCapabilities"]["image"] == true);
         }
-        if wants_image && initialized["agentCapabilities"]["promptCapabilities"]["image"] != true {
+        if wants_image && self.images != Some(true) {
             return Err("Google ACP agent did not advertise image support".into());
         }
         let params = json!({"cwd":cwd,"mcpServers":[]});
@@ -118,6 +126,9 @@ impl Client {
             .filter(|id| !id.is_empty())
             .ok_or("Google ACP session ID missing")?
             .to_owned();
+        if !self.sessions.insert(id.clone()) {
+            return Err("Google ACP reused a session ID".into());
+        }
         if !matches!(model, "" | "auto" | "flash" | "pro") {
             let option = model_option(&session).ok_or(
                 "Google ACP did not expose a session model option. Choose auto or update agy.",

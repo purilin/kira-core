@@ -87,7 +87,7 @@ impl Inbox {
                  )",
             ).bind(&current.client_id).bind(&current.event.account)
             .bind(&current.event.conversation).bind(current.seq)
-            .bind(jiff::Timestamp::now().as_millisecond() - 15 * 60_000)
+            .bind(jiff::Timestamp::now().as_millisecond() - 60 * 60_000)
             .bind(&current.event.actor).fetch_optional(&self.0).await?;
         let Some((received_ms, outcome, model_result, model_ended_ms, sends, batch_count)) = row
         else {

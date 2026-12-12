@@ -38,7 +38,7 @@ const views = {
 
 const groups = [
   { id: "model", title: "模型与人格", icon: "chip", sections: [
-    ["模型", ["model.provider", "model.name", "model.acp_thinking_level", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
+    ["模型", ["model.provider", "model.name", "model.acp_thinking_level", "model.acp_reuse_process", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
     ["核心人格", ["persona.system_prompt"]],
     ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
   ] },
@@ -53,7 +53,7 @@ const groups = [
   ] },
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
     ["回复节奏", ["attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
-    ["群聊注意力", ["attention.group_sleep_minutes", "attention.wake_keywords"]],
+    ["群聊注意力", ["attention.group_observation_calls_per_day", "attention.group_sleep_minutes", "attention.wake_keywords"]],
     ["回合限制", ["turn.parallel_conversations", "turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
     ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
   ] },
@@ -88,6 +88,7 @@ const descriptions = {
   "image_generation.timeout_secs": ["生成超时", "每次供应商请求等待的秒数。", 15, 240],
   "model.provider": ["模型供应商", "使用兼容 OpenAI 的端点或本机的 Google Antigravity CLI。"],
   "model.name": ["模型名称", "填供应商提供的模型 ID。留空时只接收事件。"],
+  "model.acp_reuse_process": ["复用 AGY 进程（实验）","仅相同指令复用，每次新建会话。空闲 60 秒后释放，旧版 CLI 不兼容时请关闭。"],
   "model.acp_thinking_level": ["思考强度", "按当前模型查询可用档位，保存后从下一轮生效。"],
   "model.input_modalities": ["输入类型", "启用图片前，确认端点支持图文与工具调用。"],
   "model.image_read_mode": ["读图方式", "可以按需打开，也可以随当前回合发送图片。"],
@@ -101,7 +102,8 @@ const descriptions = {
   "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.wake_keywords": ["群聊唤醒词", "每行一个关键词。群聊正文包含关键词时会唤醒，英文匹配忽略大小写。留空关闭。"],
-  "attention.group_sleep_minutes": ["活跃群休眠时长", "分钟。她多次明确选择略过活跃群时暂时休眠。设为 0 可关闭。", 0],
+  "attention.group_observation_calls_per_day": ["每日群聊巡检上限", "计入主动额度。建议为私聊留出余量。0 只响应明确唤醒或互动，忽略群内自动聚焦。", 0],
+  "attention.group_sleep_minutes": ["活跃群休眠时长", "分钟。她连续略过活跃群时暂时休眠。设为 0 可关闭。", 0],
   "attention.max_batch_wait_ms": ["最长合批等待", "毫秒。不能小于任一静默窗口。", 1],
   "attention.background_check_interval_secs": ["后台检查间隔", "秒。后台主动检查的最小间隔。", 1],
   "social_contact.relationship_mode": ["主动联系对象", "自动选择沿用配置文件中的旧名单。未设置名单时按熟人关系判断。"],
@@ -403,7 +405,7 @@ function settingApplies(path) {
   if (path === "image_generation.base_url" || path === "image_generation.model") {
     return draftValue("image_generation.provider") === "openai";
   }
-  if (path === "model.acp_thinking_level") return usesGoogleAcp();
+  if (path === "model.acp_thinking_level" || path === "model.acp_reuse_process") return usesGoogleAcp();
   return !openAiOnly.has(path) || !usesGoogleAcp();
 }
 

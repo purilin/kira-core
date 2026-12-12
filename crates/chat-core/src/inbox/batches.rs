@@ -96,6 +96,20 @@ impl Inbox {
             return Ok(None);
         }
         // Ordinary polls only need a WAL read snapshot, even with group sleep enabled.
+        let cap = options.group_observation_calls_per_day;
+        if cap == 0 {
+            let drop_sql = "FROM pending_inputs WHERE conversation_kind='group' AND hint='background' AND kind IN ('message','interaction') LIMIT 512";
+            if sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS(SELECT 1 {drop_sql})"))
+                .fetch_one(&self.0)
+                .await?
+            {
+                sqlx::query(&format!(
+                    "DELETE FROM pending_events WHERE seq IN (SELECT seq {drop_sql})"
+                ))
+                .execute(&self.0)
+                .await?;
+            }
+        }
         let mut txn = self.0.begin().await?;
         if options.group_sleep_minutes > 0 && Self::sleep_cleanup_needed(&mut txn).await? {
             txn.commit().await?;
@@ -111,6 +125,7 @@ impl Inbox {
                 .bind(options.group_quiet_ms)
                 .bind(options.max_batch_wait_ms)
                 .bind(self.active_rooms())
+                .bind(cap > 0)
                 .fetch_optional(&mut *txn)
                 .await?;
         let Some((seq, focused, watched, batchable)) = row else {

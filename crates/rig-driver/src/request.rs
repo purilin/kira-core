@@ -53,7 +53,7 @@ impl Sampling {
 
 fn user_message(request: &ModelRequest<'_>) -> Message {
     let Some(parts) = request.media_input else {
-        return Message::user(request.text_context().to_string());
+        return Message::user(chat_core::model::render_context(request.text_context()));
     };
     if parts.iter().all(|part| matches!(part, InputPart::Text(_))) {
         let text = parts

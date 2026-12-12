@@ -150,6 +150,18 @@ impl ToolRuntime {
                 return ActionStatus::Rejected;
             }
             search.run(&self.inbox, action.action_id, query).await
+        } else if action.client_id == "host:status" {
+            if action.effect != Some(EffectKind::Read)
+                || action.tool.as_deref() != Some("runtime_status")
+            {
+                return ActionStatus::Rejected;
+            }
+            let day = time::OffsetDateTime::now_utc().date().to_string();
+            let config = self.settings.borrow().clone();
+            match self.inbox.runtime_status(&day, &config).await {
+                Ok(data) => ActionStatus::checked_output(data, &json!({"type":"object"})),
+                Err(_) => ActionStatus::Rejected,
+            }
         } else if action.client_id == "host:history" {
             let Some(origin) = &action.origin else {
                 return ActionStatus::Rejected;
@@ -650,6 +662,25 @@ impl CatalogProvider for ToolRuntime {
                 spec: cap.spec,
             })
             .collect();
+        tools.push(CatalogTool {
+            model_name: "runtime_status".into(),
+            platform: "core".into(),
+            target: Scope {
+                client_id: "host:status".into(),
+                ..scope.clone()
+            },
+            spec: ToolSpec {
+                id: "runtime_status".into(),
+                category: "status".into(),
+                effect: EffectKind::Read,
+                min_role: None,
+                activity_kind: None,
+                description: "查询今日预算、剩余绘图次数、搜索和模型服务状态".into(),
+                usage: "Core 本地额度，按 UTC 重置。供应商实时余额未知。".into(),
+                input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+                output_schema: json!({"type":"object"}),
+            },
+        });
         tools.push(CatalogTool {
             model_name: "history_search".into(),
             platform: "history".into(),

@@ -469,6 +469,7 @@ async function showOverview() {
       ["今日模型调用", budget.used + " / " + budget.limit], ["在线适配器", adapters.items.length]]) {
       const card = el("section", "card stat");
       card.append(el("p", "", label), el("strong", "", count));
+      if (label === "今日模型调用") card.append(el("small", "", `主动 ${budget.proactive_used} / ${budget.proactive_limit} · 其中巡检 ${budget.observation_used} / ${budget.observation_limit}`));
       stats.append(card);
     }
     const names = adapters.items.map(item => item.label || item.id);

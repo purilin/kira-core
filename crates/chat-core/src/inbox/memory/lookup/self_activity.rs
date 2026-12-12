@@ -67,6 +67,60 @@ impl Inbox {
         Ok(())
     }
 
+    /// Derive a short-lived state from confirmed activity. Only fixed labels
+    /// leave the source room, never names, arguments, results or message text.
+    pub(crate) async fn current_self_state(
+        &self,
+        turn: i64,
+        now: i64,
+        zone: &str,
+        deps: &mut MemoryDependencies,
+    ) -> Result<Option<HistoryItem>, sqlx::Error> {
+        let rows: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
+            "WITH recent AS MATERIALIZED (
+                SELECT id FROM self_activity WHERE at_ms BETWEEN ?1 AND ?2 AND turn_id<?3
+                ORDER BY at_ms DESC,id DESC LIMIT 32)
+             SELECT a.id,a.at_ms,a.kind,s.payload ->> '$.text'
+             FROM recent r CROSS JOIN visible_self_activity a ON a.id=r.id
+             JOIN searchable_memory_events origin ON origin.seq=a.turn_id
+             LEFT JOIN actions s ON s.action_id=a.action_id AND s.status='succeeded'
+             WHERE a.kind<>'viewed' ORDER BY a.at_ms DESC,a.id DESC",
+        )
+        .bind(now - 3_600_000)
+        .bind(now)
+        .bind(turn)
+        .fetch_all(&self.0)
+        .await?;
+        let mut entries = Vec::new();
+        let mut domains = std::collections::HashSet::new();
+        for (id, at, kind, text) in rows {
+            let (domain, state) = match kind.as_str() {
+                "published" | "commented" | "reacted" => ("activity", kind.as_str()),
+                "sent" => match text
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(['。', '！', '~', '～', '!'])
+                {
+                    "我还没吃" | "我还没吃饭" => ("meal", "此前说还没吃饭"),
+                    "我刚吃完" | "我吃过了" | "我吃了" | "我已经吃过了" => {
+                        ("meal", "此前说吃过饭了")
+                    }
+                    "我有点困" | "我好困" => ("energy", "此前说有点困"),
+                    "我刚睡醒" | "我刚醒" => ("energy", "此前说刚醒"),
+                    _ if now - at < 900_000 => ("activity", "刚刚在聊天"),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if domains.insert(domain) {
+                deps.self_activity.push(id);
+                entries.push(json!({"state":state,"time":crate::model::time_value(Some(at),"core_activity",zone)}));
+            }
+        }
+        Ok((!entries.is_empty()).then(||HistoryItem{role:"self_state",content:json!({"recent":entries,"usage":"仅作短期连续性参考。此前的自述不证明真实经历，不要主动复述或编造生活细节。"})}))
+    }
+
     pub(crate) async fn recent_own_activity(
         &self,
         current: &PendingEvent,

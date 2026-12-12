@@ -277,9 +277,10 @@ impl Inbox {
             let disengaged = proactive
                 && !has_actions
                 && !has_watch
-                && decisions
+                && (decisions
                     .iter()
-                    .any(|decision| matches!(decision.effect, Effect::Disengage));
+                    .any(|decision| matches!(decision.effect, Effect::Disengage))
+                    || (step.calls.is_empty() && step.text.trim().is_empty()));
             Self::record_group_attention(
                 &mut txn,
                 pending,

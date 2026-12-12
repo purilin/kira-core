@@ -113,7 +113,7 @@ impl Inbox {
     }
 
     /// Reserves the proactive cloud call and consumes one opportunity together.
-    /// A crash after commit spends that opportunity, so it cannot produce another greeting on restart.
+    /// Interrupted attempts back off briefly. Delivery risk keeps the longer cooldown.
     pub async fn claim_contact(
         &self,
         person: &str,
@@ -158,12 +158,16 @@ impl Inbox {
                      AND r.payload ->> '$.kind' = 'message')
                AND NOT EXISTS (SELECT 1 FROM replies WHERE status IN ('pending','in_flight') OR completed_ms > ?6)
                AND NOT EXISTS (SELECT 1 FROM contact_claims c WHERE c.person_key = ?4 AND
-                   (c.claimed_ms + ?7 * COALESCE(pref.interval_multiplier, 1) > ?5
+                   (c.claimed_ms + CASE
+                        WHEN EXISTS(SELECT 1 FROM actions a WHERE a.event_seq=c.event_seq AND a.status IN ('pending','in_flight','succeeded','unknown'))
+                            THEN ?7 * COALESCE(pref.interval_multiplier, 1)
+                        WHEN EXISTS(SELECT 1 FROM turns t WHERE t.event_seq=c.event_seq AND t.outcome='silent') THEN 21600000
+                        ELSE 1800000 END > ?5
                     OR (m.seq <= c.event_seq AND EXISTS (
                        SELECT 1 FROM actions a WHERE a.event_seq = c.event_seq
                        AND a.status IN ('pending','in_flight','succeeded','unknown')))))",
         ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(person).bind(now_ms)
-         .bind(now_ms.saturating_sub(DAY_MS)).bind(WEEK_MS)
+         .bind(now_ms.saturating_sub(3_600_000 * 4)).bind(WEEK_MS)
          .fetch_optional(&mut *txn).await?;
         let Some(inbound_seq) = inbound else {
             return Ok(None);
@@ -199,9 +203,7 @@ impl Inbox {
             .bind(seq)
             .execute(&mut *txn)
             .await?;
-        if let Some((id, _)) = &thought {
-            Self::consume_contact_thought(&mut txn, *id).await?;
-        }
+
         let trigger = Self::decode_pending(seq, scope.client_id.clone(), &payload, now_ms)?;
         txn.commit().await?;
         Ok(Some(ContactClaim {

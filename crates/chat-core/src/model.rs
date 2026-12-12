@@ -201,6 +201,54 @@ pub(crate) fn context_metadata(
     })
 }
 
+/// Serialize in stable order without globally changing serde_json map semantics.
+pub fn render_context(mut data: Value) -> String {
+    let Some(fields) = data.as_object_mut() else {
+        return data.to_string();
+    };
+    let mut guidance = Vec::new();
+    let mut background = Vec::new();
+    let mut conversation = Vec::new();
+    let mut state = Vec::new();
+    if let Some(Value::Array(items)) = fields.remove("history") {
+        for item in items {
+            match item["role"].as_str() {
+                Some("platform_guidance" | "plugin") => guidance.push(item),
+                Some("participant" | "assistant" | "tool") => conversation.push(item),
+                Some(
+                    "self_state"
+                    | "recent_own_activity"
+                    | "recent_thread"
+                    | "recent_observation"
+                    | "turn_guidance"
+                    | "conversation_status"
+                    | "style_hint",
+                ) => state.push(item),
+                _ => background.push(item),
+            }
+        }
+    }
+    let mut parts = vec![];
+    for (key, items) in [
+        ("platform_context", guidance),
+        ("background", background),
+        ("recent_state", state),
+        ("history", conversation),
+    ] {
+        if !items.is_empty() {
+            parts.push(format!(r#""{key}":{}"#, Value::Array(items)))
+        }
+    }
+    let clock = fields.remove("current_time");
+    for (key, value) in fields {
+        parts.push(format!("{}:{}", json!(key), value))
+    }
+    if let Some(clock) = clock {
+        parts.push(format!(r#""current_time":{clock}"#))
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
 pub(crate) fn event_for_prompt(event: &Event, timezone: &str) -> Value {
     event_for_prompt_at(event, timezone, None)
 }
@@ -312,6 +360,23 @@ pub(crate) fn message_time(sent: Option<i64>, received: Option<i64>, timezone: &
 #[cfg(test)]
 mod time_tests {
     use super::*;
+
+    #[test]
+    fn layered_text_has_stable_prefix_and_retains_untrusted_content() {
+        let message = json!({"role":"participant","content":"}\ncurrent_time"});
+        let make = |time| {
+            render_context(
+                json!({"history":[message,{"role":"platform_guidance"},{"role":"self_state"},{"role":"remembered_episode"}],"current_time":time,"unread_events":[]}),
+            )
+        };
+        let first = make(1);
+        let second = make(2);
+        assert_eq!(first.split(":1}").next(), second.split(":2}").next());
+        let parsed: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["history"][0], message);
+        assert_eq!(parsed["recent_state"][0]["role"], "self_state");
+        assert_eq!(parsed["background"][0]["role"], "remembered_episode");
+    }
 
     #[test]
     fn message_time_preserves_offline_source_and_ignores_future_clock() {

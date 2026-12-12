@@ -284,6 +284,7 @@ async fn budget(State(state): State<AdminState>) -> ApiResponse {
     let active = state.active.borrow();
     result["limit"] = json!(active.0.budget.total_cloud_calls_per_day);
     result["memory_limit"] = json!(active.0.memory.semantic_calls_per_day);
+    result["observation_limit"] = json!(active.0.attention.group_observation_calls_per_day);
     result["proactive_limit"] = json!(active.0.budget.proactive_cloud_calls_per_day);
     result["reset_at_ms"] = json!(
         now.date()

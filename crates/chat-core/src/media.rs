@@ -607,7 +607,7 @@ impl OpenImages {
                     })
             });
         }
-        let mut output = vec![InputPart::Text(metadata.to_string())];
+        let mut output = vec![InputPart::Text(crate::model::render_context(metadata))];
         for (seq, event) in events {
             if affected.contains(&seq) {
                 output.push(InputPart::Text(
@@ -758,7 +758,7 @@ impl OpenImages {
         if !quoted.is_empty() {
             metadata["quoted_images"] = json!(quoted);
         }
-        let mut output = vec![InputPart::Text(metadata.to_string())];
+        let mut output = vec![InputPart::Text(crate::model::render_context(metadata))];
         let mut sources = Vec::new();
         let deadline = Instant::now() + IMAGE_TIMEOUT;
         for exchange in exchanges {

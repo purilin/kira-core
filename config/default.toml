@@ -10,6 +10,7 @@ provider = "openai"
 # google_acp 的 name 可填 auto、flash、pro，认证见 docs/google-acp.md。
 name = ""
 # Google ACP 可在网页查询当前模型支持的思考强度；省略时沿用 agy 默认值。
+acp_reuse_process = false
 # acp_thinking_level = "high"
 # base_url = "https://api.deepseek.com"
 # 实际端点支持图文和工具调用时可添加 "image"。
@@ -64,8 +65,10 @@ direct_quiet_ms = 1500
 # 为同一会话中的连续聊天回复留出发送间隔。
 pace_replies = true
 group_quiet_ms = 3000
-# 活跃群被连续三次明确跳过后休眠多久。0 关闭自动休眠。
+# 活跃群被连续三次略过后休眠多久。0 关闭自动休眠。
 group_sleep_minutes = 15
+# 群聊巡检占用主动额度的上限。0 仅响应显式唤醒和互动。
+group_observation_calls_per_day = 20
 # Case-insensitive group chat phrases. Empty disables keyword wake.
 wake_keywords = []
 max_batch_wait_ms = 6000
