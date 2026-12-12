@@ -120,6 +120,8 @@ enum Frame {
         #[serde(default)]
         processing: bool,
         #[serde(default)]
+        turn_status: bool,
+        #[serde(default)]
         conversation_guidance: ConversationGuidance,
     },
     Event(Event),
@@ -227,6 +229,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         media,
         mut message_send,
         processing,
+        turn_status,
         conversation_guidance,
         authorization,
     }) = serde_json::from_str(&text)
@@ -300,7 +303,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if roles && gateway.inbox.require_adapter_roles(&client).await.is_err() {
         return;
     }
-    let (processing_tx, mut processing_rx) = mpsc::channel(16);
+    let (signal_tx, mut signal_rx) = mpsc::channel(16);
     let (authorization_tx, mut authorization_rx) = mpsc::channel(16);
     let mut checks = HashMap::<Uuid, oneshot::Sender<Decision>>::new();
     let session = Uuid::new_v4();
@@ -330,7 +333,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         .register(
             client.clone(),
             Session {
-                processing: processing.then_some(processing_tx),
+                turn_status: turn_status.then(|| signal_tx.clone()),
+                processing: processing.then_some(signal_tx),
                 message_send: tools.contains("message.send"),
                 reply_media: chat_core::turn::ReplyCapabilities {
                     stickers: message_send.stickers,
@@ -354,6 +358,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     drop(registration);
     let mut ack =
         json!({"type":"hello_ack","version":1,"client_id":client,"actor_scope":actor_scope});
+    if turn_status {
+        ack["turn_status"] = json!(true);
+    }
     if processing {
         ack["processing"] = json!(true);
     }
@@ -407,7 +414,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         break;
                     }
                 }
-                Some(frame)=processing_rx.recv(), if processing => {
+                Some(frame)=signal_rx.recv(), if processing || turn_status => {
                     if !send(&mut socket,frame).await {break;}
                 }
                 request = authorization_rx.recv(), if roles => {

@@ -95,6 +95,7 @@ pub(crate) struct Session {
     pub(crate) message_send: bool,
     pub(crate) reply_media: chat_core::turn::ReplyCapabilities,
     pub(crate) processing: Option<mpsc::Sender<serde_json::Value>>,
+    pub(crate) turn_status: Option<mpsc::Sender<serde_json::Value>>,
     pub(crate) label: String,
     pub(crate) conversation_guidance: ConversationGuidance,
     pub(crate) accounts: HashSet<String>,
@@ -130,6 +131,18 @@ pub(crate) struct PlatformSessions {
 }
 
 impl PlatformSessions {
+    pub(crate) async fn turn_status_sender(
+        &self,
+        scope: &Scope,
+    ) -> Option<mpsc::Sender<serde_json::Value>> {
+        self.sessions
+            .lock()
+            .await
+            .get(&scope.client_id)
+            .filter(|session| session.accounts.contains(&scope.account))
+            .and_then(|session| session.turn_status.clone())
+    }
+
     pub(crate) async fn processing(&self, scope: &Scope, external_id: &str, active: bool) {
         let sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get(&scope.client_id)
@@ -545,6 +558,7 @@ mod guidance_tests {
             file_upload: false,
             message_send: false,
             reply_media: Default::default(),
+            turn_status: None,
             processing: None,
             label: label.into(),
             accounts: HashSet::from(["bot".into()]),

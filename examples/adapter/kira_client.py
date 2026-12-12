@@ -48,6 +48,13 @@ def interaction(account, conversation, native_id, actor, kind, content, *,
     return event
 
 
+def immediate_interaction(account, conversation, native_id, actor, action, summary, *, direct=True):
+    """One independent UI operation. The action name is local to the adapter."""
+    return interaction(account, conversation, native_id, actor, "interaction",
+                       {"type": action, "summary": summary},
+                       conversation_kind="direct" if direct else "group")
+
+
 class PlatformRejected(Exception):
     """The platform explicitly rejected the action and did not publish it."""
 
@@ -73,7 +80,7 @@ class KiraClient:
         self.capabilities = list(capabilities)
         self.invoke = invoke
 
-    async def run(self, events, on_receipt=None):
+    async def run(self, events, on_receipt=None, *, on_turn_status=None):
         """Run one connection. Supply an async iterator of stable-ID event frames."""
         tools = ["message.send"]
         if self.upload_file:
@@ -83,6 +90,8 @@ class KiraClient:
                 hello = dict(type="hello", version=1, accounts=self.accounts,
                              tools=tools, media={"fetch": self.resolve_image is not None},
                              message_send={"parts": bool(self.send_structured), "reply": bool(self.send_structured)})
+                if on_turn_status:
+                    hello["turn_status"] = True
                 if self.media_senders["sticker"]:
                     hello["message_send"]["stickers"] = True
                 if self.media_senders["voice"]:
@@ -117,6 +126,8 @@ class KiraClient:
                         kind = item.get("type")
                         if kind == "receipt" and on_receipt:
                             await on_receipt(item)
+                        elif kind == "turn.status" and on_turn_status:
+                            await on_turn_status(item)
                         elif kind == "error":
                             raise ConnectionError(f"Gateway error: {item.get('code')}")
                         elif kind == "authz.check":

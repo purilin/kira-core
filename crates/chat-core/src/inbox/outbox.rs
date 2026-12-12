@@ -18,6 +18,7 @@ const OUTBOX_TIMING: &str = "WITH pending AS MATERIALIZED (
                     NOT EXISTS (SELECT 1 FROM contact_claims WHERE event_seq=a.event_seq)
                         AND trigger.payload ->> '$.kind' IN ('message','interaction')
                         AND COALESCE(trigger.payload ->> '$.delivery',
+                            (SELECT delivery FROM turn_attempts WHERE turn_id=a.event_seq AND attempt=1),
                             CASE WHEN ?2 OR (trigger.payload ->> '$.conversation_kind' = 'direct'
                                 AND COALESCE(trigger.payload ->> '$.hint','background') = 'background')
                             THEN 'conversational' ELSE 'immediate' END) = 'conversational' AS paced

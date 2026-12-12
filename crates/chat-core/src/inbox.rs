@@ -76,7 +76,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 38 {
+        if version > 39 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -381,6 +381,11 @@ impl Inbox {
                 .execute(&mut *transaction)
                 .await?;
         }
+        if version < 39 {
+            sqlx::raw_sql(include_str!("../migrations/0039_read_route.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(Self(pool, Default::default()))
     }
@@ -432,10 +437,13 @@ impl Inbox {
 
     pub async fn unread_count(&self, target: &Scope) -> Result<u32, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT count(*) FROM events e JOIN pending_events p ON p.seq = e.seq
-             WHERE e.client_id = ? AND e.account = ? AND json_extract(e.payload, '$.conversation') = ?",
-        ).bind(&target.client_id).bind(&target.account).bind(&target.conversation)
-            .fetch_one(&self.0).await
+            "SELECT count(*) FROM pending_inputs WHERE client_id=? AND account=? AND room=?",
+        )
+        .bind(&target.client_id)
+        .bind(&target.account)
+        .bind(&target.conversation)
+        .fetch_one(&self.0)
+        .await
     }
 
     fn decode_pending(
@@ -465,6 +473,18 @@ impl Inbox {
         }
         sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM cloud_usage WHERE utc_day=? AND (observations>=? OR proactive>=? OR total>=?))")
           .bind(day).bind(cap).bind(budget.proactive_cloud_calls_per_day).bind(budget.total_cloud_calls_per_day).fetch_one(&self.0).await
+    }
+
+    pub async fn total_budget_spent(
+        &self,
+        day: &str,
+        budget: &crate::config::Budget,
+    ) -> Result<bool, sqlx::Error> {
+        let used: Option<u32> = sqlx::query_scalar("SELECT total FROM cloud_usage WHERE utc_day=?")
+            .bind(day)
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(used.unwrap_or_default() >= budget.total_cloud_calls_per_day)
     }
 
     pub async fn reserve_cloud_call(

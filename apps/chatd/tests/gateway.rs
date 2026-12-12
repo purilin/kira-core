@@ -211,6 +211,7 @@ async fn exercise_three_sends(managed: bool) {
         "conversation_guidance":{"direct":"adapter direct marker","group":"adapter group marker"}});
     if managed {
         hello["processing"] = json!(true);
+        hello["turn_status"] = json!(true);
         hello["authorization"] =
             json!({"version":1,"revision":"r1","standard":{"message.send":"user"}});
     }
@@ -250,6 +251,16 @@ async fn exercise_three_sends(managed: bool) {
             assert_eq!(signal["active"], active);
             assert_eq!(signal["external_event_id"], "1");
         }
+    }
+    if managed {
+        // Natural delivery paces the first action; the turn has already ended.
+        let status: Value =
+            serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(status["type"], "turn.status");
+        assert_eq!(status["read_reason"], "wake");
+        assert_eq!(status["delivery"], "conversational");
+        assert_eq!(status["event_seqs"], json!([1]));
+        assert_eq!(status["reply_count"], 3);
     }
     let mut last_ack = None;
     for part in 1..=3 {

@@ -1,10 +1,16 @@
 import struct
 import unittest
 import uuid
-from kira_client import KiraClient, PlatformRejected, event_key, chat_message, interaction
+from kira_client import KiraClient, PlatformRejected, event_key, chat_message, interaction, immediate_interaction
 
 
 class AdapterMapping(unittest.TestCase):
+    def test_interactive_platform_operation(self):
+        item = immediate_interaction("app", "view", "1", "me", "tap", "touch")
+        self.assertEqual((item["kind"], item["conversation_kind"], item["delivery"], item["hint"]),
+                         ("interaction", "direct", "immediate", "wake"))
+        self.assertEqual(item["content"], {"type": "tap", "summary": "touch"})
+
     def test_same_native_id_in_two_rooms_has_different_keys(self):
         first = chat_message("bot", "群甲", "42", "me", [], mentioned=True)
         second = chat_message("bot", "群乙", "42", "me", [])

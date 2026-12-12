@@ -408,6 +408,13 @@ impl CatalogProvider for ToolRuntime {
     async fn processing(&self, scope: &Scope, external_id: &str, active: bool) {
         self.platforms.processing(scope, external_id, active).await
     }
+    async fn turn_status(&self, scope: &Scope, turn_id: i64) {
+        if let Some(sender) = self.platforms.turn_status_sender(scope).await
+            && let Ok(Some(frame)) = self.inbox.turn_status(scope, turn_id).await
+        {
+            let _ = sender.try_send(frame);
+        }
+    }
     fn independent_outbox(&self) -> bool {
         true
     }

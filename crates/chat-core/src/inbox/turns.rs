@@ -34,6 +34,7 @@ impl Inbox {
         commit: StepCommit<'_>,
     ) -> Result<StepResult, sqlx::Error> {
         let StepCommit {
+            timing,
             step_no,
             attempts,
             can_refresh,
@@ -239,8 +240,16 @@ impl Inbox {
         } else {
             "completed"
         });
-        Self::record_model_attempt(&mut txn, seq, attempts, step_no, now_ms, attempt_result)
-            .await?;
+        Self::record_model_attempt(
+            &mut txn,
+            seq,
+            attempts,
+            step_no,
+            now_ms,
+            attempt_result,
+            timing,
+        )
+        .await?;
         // Only consume input that was actually presented to this model step.
         let mut added = false;
         for event in batch {

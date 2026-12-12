@@ -573,6 +573,7 @@ mod tests {
                 file_upload: true,
                 message_send: false,
                 reply_media: Default::default(),
+                turn_status: None,
                 processing: None,
                 label: label.into(),
                 accounts: ["bot".into()].into(),

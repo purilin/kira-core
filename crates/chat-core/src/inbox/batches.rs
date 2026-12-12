@@ -1,10 +1,19 @@
 use super::{Inbox, PendingEvent};
 use crate::{
+    attention::Candidate,
     config::{Attention, LegacyDelivery},
     event::Delivery,
 };
 
 const MAX_BATCH: usize = 32;
+
+pub(crate) struct SelectedBatch {
+    pub trigger: PendingEvent,
+    pub entries: Vec<PendingEvent>,
+    pub candidate: Candidate,
+    pub batchable: bool,
+    pub snapshot_seq: i64,
+}
 
 impl Inbox {
     /// Only a contiguous prefix can join a running conversation. Once a tool has
@@ -17,12 +26,16 @@ impl Inbox {
         snapshot_seq: i64,
         limit: usize,
     ) -> Result<Vec<PendingEvent>, sqlx::Error> {
+        // An immediate UI interaction is self-contained. A chat message
+        // running a tool can still accept conversational clarifications
+        // (e.g. the filename for an attachment); incoming immediates never join.
+        let standalone = matches!(
+            trigger.event.conversation_options.delivery,
+            Some(Delivery::Immediate)
+        ) && (!has_exchanges || trigger.event.kind != "message");
         if !(trigger.event.is_conversational_event()
             || (trigger.event.kind == "attachment" && trigger.event.content["parts"].is_array()))
-            || (matches!(
-                trigger.event.conversation_options.delivery,
-                Some(Delivery::Immediate)
-            ) && (!has_exchanges || trigger.event.kind == "interaction"))
+            || standalone
             || batch.len() >= MAX_BATCH
         {
             return Ok(Vec::new());
@@ -87,7 +100,7 @@ impl Inbox {
         &self,
         proactive_due: bool,
         options: &Attention,
-    ) -> Result<Option<(PendingEvent, Vec<PendingEvent>, bool, bool, i64)>, sqlx::Error> {
+    ) -> Result<Option<SelectedBatch>, sqlx::Error> {
         // A notification arriving just after this probe is retained by Notify.
         if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pending_inputs)")
             .fetch_one(&self.0)
@@ -137,20 +150,15 @@ impl Inbox {
             .bind(seq).fetch_one(&mut *txn).await?;
         let trigger = Self::decode_pending(seq, client_id, &payload, received_ms)?;
         let mut batch = if batchable && trigger.event.is_conversational_event() {
-            let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
-                "WITH chosen AS MATERIALIZED (SELECT e.seq
-                 FROM pending_inputs p CROSS JOIN events e ON p.seq = e.seq
-                 WHERE p.client_id = ?1 AND p.account = ?2 AND p.room = ?3
-                   AND (e.seq = ?4 OR (e.payload ->> '$.delivery' IS NOT 'immediate' AND (json_extract(e.payload, '$.hint') = 'background'
-                     OR COALESCE(json_extract(e.payload, '$.delivery'),
-                         CASE WHEN json_extract(e.payload, '$.kind') IN ('message','interaction') AND (?5 OR (json_extract(e.payload, '$.conversation_kind')='direct' AND COALESCE(json_extract(e.payload, '$.hint'), 'background')='background'))
-                              THEN 'conversational' ELSE 'immediate' END) = 'conversational')))
-                 ORDER BY e.seq != ?4, abs(e.seq - ?4), e.seq LIMIT 32)
-                 SELECT e.seq,e.client_id,e.projected_payload,e.received_ms
-                 FROM chosen CROSS JOIN events_model_projection e ON e.seq=chosen.seq",
-            ).bind(&trigger.client_id).bind(&trigger.event.account).bind(&trigger.event.conversation)
-                .bind(seq).bind(options.legacy_message_delivery == LegacyDelivery::Conversational)
-                .fetch_all(&mut *txn).await?;
+            let rows: Vec<(i64, String, String, i64)> =
+                sqlx::query_as(include_str!("sql/nearby_inputs.sql"))
+                    .bind(&trigger.client_id)
+                    .bind(&trigger.event.account)
+                    .bind(&trigger.event.conversation)
+                    .bind(seq)
+                    .bind(options.legacy_message_delivery == LegacyDelivery::Conversational)
+                    .fetch_all(&mut *txn)
+                    .await?;
             rows.into_iter()
                 .map(|(seq, client, payload, received)| {
                     Self::decode_pending(seq, client, &payload, received)
@@ -180,7 +188,14 @@ impl Inbox {
         if wake {
             Self::wake_group(&mut *self.0.acquire().await?, &trigger).await?;
         }
-        Ok(Some((trigger, batch, focused, watched, snapshot_seq)))
+        let candidate = Candidate::for_event(&trigger.event, watched, focused);
+        Ok(Some(SelectedBatch {
+            trigger,
+            entries: batch,
+            candidate,
+            batchable,
+            snapshot_seq,
+        }))
     }
 }
 
@@ -203,6 +218,81 @@ fn authority(event: &crate::event::Event) -> Option<(crate::permissions::Role, &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn immediate_interaction_cannot_absorb_later_chat_after_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("queue.db")).await.unwrap();
+        let event = |id: &str, kind: &str, delivery: &str| {
+            serde_json::from_value(serde_json::json!({
+                "account":"bot","conversation":"room","actor":"me","external_event_id":id,
+                "kind":kind,"hint":"wake","delivery":delivery,
+                "conversation_kind":"direct","content":{"text":"hello"}
+            }))
+            .unwrap()
+        };
+        inbox
+            .publish("app", &event("1", "interaction", "immediate"))
+            .await
+            .unwrap();
+        let selected = inbox
+            .next_for_turn(false, &Attention::default())
+            .await
+            .unwrap()
+            .unwrap();
+        inbox
+            .publish("app", &event("2", "message", "conversational"))
+            .await
+            .unwrap();
+        assert!(
+            !inbox
+                .has_new_chat(&selected.trigger, &selected.entries)
+                .await
+                .unwrap()
+        );
+        assert!(
+            Inbox::new_chat(
+                &mut inbox.0.acquire().await.unwrap(),
+                &selected.trigger,
+                &selected.entries,
+                true,
+                selected.snapshot_seq,
+                31
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn nearby_batch_contains_late_wake_and_only_its_nearest_31_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("queue.db")).await.unwrap();
+        let mut ids = Vec::new();
+        for i in 0..100 {
+            let event=serde_json::from_value(serde_json::json!({
+              "account":"bot","conversation":"room","actor":"me","external_event_id":i.to_string(),
+              "kind":"message","hint":if i==70 {"wake"} else {"background"},"delivery":"conversational",
+              "conversation_kind":"group","content":{"text":"hello"}
+            })).unwrap();
+            ids.push(inbox.publish("app", &event).await.unwrap().seq);
+        }
+        let batch = inbox
+            .next_for_turn(false, &Attention::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.trigger.seq, ids[70]);
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.seq)
+                .collect::<Vec<_>>(),
+            ids[54..86]
+        );
+    }
 
     #[tokio::test]
     async fn upgraded_pending_group_can_be_selected_while_another_connection_writes() {
@@ -243,7 +333,7 @@ mod tests {
         .expect("group selection must not need a writer")
         .unwrap()
         .unwrap();
-        assert_eq!(batch.0.seq, seq);
+        assert_eq!(batch.trigger.seq, seq);
         lock.rollback().await.unwrap();
     }
 }

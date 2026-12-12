@@ -10,7 +10,7 @@ use axum::{
 };
 use chat_core::{catalog::Scope, inbox::HistoryQuery};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::Mutex,
@@ -104,11 +104,24 @@ pub(super) async fn history(
         ..Default::default()
     };
     let timezone = state.active.borrow().0.social_contact.timezone.clone();
-    let data = state
+    let mut data = state
         .inbox
         .search_history_in_timezone(&scope, &query, &timezone)
         .await
         .map_err(ApiError::internal)?;
+    let ids: Vec<i64> = data["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["id"].as_str()?.strip_prefix("event_")?.parse().ok())
+        .collect();
+    data["turns"] = Value::Array(
+        state
+            .inbox
+            .turn_statuses(&scope, &ids)
+            .await
+            .map_err(ApiError::internal)?,
+    );
     Ok(Json(data))
 }
 

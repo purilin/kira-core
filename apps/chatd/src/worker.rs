@@ -213,7 +213,27 @@ async fn run_turns(
                 )
                 .await
                 {
-                    Ok(TurnOutcome::Idle | TurnOutcome::BudgetExhausted) => {
+                    Ok(TurnOutcome::BudgetExhausted) => {
+                        retry_delay = 1;
+                        // Only the total cap stops interactive work. Don't rebuild
+                        // history every 250 ms while all model calls are blocked.
+                        let now = time::OffsetDateTime::now_utc();
+                        if matches!(
+                            inbox
+                                .total_budget_spent(&now.date().to_string(), &config.budget)
+                                .await,
+                            Ok(true)
+                        ) {
+                            let until_reset = 86_400 - now.unix_timestamp().rem_euclid(86_400);
+                            tokio::select! {
+                                _ = sleep(Duration::from_secs(until_reset.min(60) as u64)) => {},
+                                changed = settings.changed() => if changed.is_err() {return;},
+                                _ = google_auth.changed() => {},
+                            }
+                            continue;
+                        }
+                    }
+                    Ok(TurnOutcome::Idle) => {
                         retry_delay = 1;
                     }
                     Ok(outcome) => {

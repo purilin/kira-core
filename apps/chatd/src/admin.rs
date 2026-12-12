@@ -262,14 +262,11 @@ impl IntoResponse for ApiError {
 
 type ApiResponse = Result<Json<Value>, ApiError>;
 
-fn day_now() -> String {
-    time::OffsetDateTime::now_utc().date().to_string()
-}
-
 async fn status(State(state): State<AdminState>) -> ApiResponse {
+    let now = time::OffsetDateTime::now_utc();
     let mut metrics = state
         .inbox
-        .admin_status(&day_now())
+        .admin_status(&now.date().to_string())
         .await
         .map_err(ApiError::internal)?;
     let active = state.active.borrow();
@@ -281,22 +278,26 @@ async fn status(State(state): State<AdminState>) -> ApiResponse {
     metrics["version"] = json!(env!("CARGO_PKG_VERSION"));
     metrics["config_revision"] = json!(&active.1);
     metrics["timezone"] = json!(&active.0.social_contact.timezone);
+    add_budget_limits(&mut metrics["budget"], &active.0, now);
     Ok(Json(metrics))
 }
 
 async fn budget(State(state): State<AdminState>) -> ApiResponse {
     let now = time::OffsetDateTime::now_utc();
-    let metrics = state
+    let mut result = state
         .inbox
-        .admin_status(&now.date().to_string())
+        .admin_budget(&now.date().to_string())
         .await
         .map_err(ApiError::internal)?;
-    let mut result = metrics["budget"].clone();
-    let active = state.active.borrow();
-    result["limit"] = json!(active.0.budget.total_cloud_calls_per_day);
-    result["memory_limit"] = json!(active.0.memory.semantic_calls_per_day);
-    result["observation_limit"] = json!(active.0.attention.group_observation_calls_per_day);
-    result["proactive_limit"] = json!(active.0.budget.proactive_cloud_calls_per_day);
+    add_budget_limits(&mut result, &state.active.borrow().0, now);
+    Ok(Json(result))
+}
+
+fn add_budget_limits(result: &mut Value, config: &Config, now: time::OffsetDateTime) {
+    result["limit"] = json!(config.budget.total_cloud_calls_per_day);
+    result["memory_limit"] = json!(config.memory.semantic_calls_per_day);
+    result["observation_limit"] = json!(config.attention.group_observation_calls_per_day);
+    result["proactive_limit"] = json!(config.budget.proactive_cloud_calls_per_day);
     result["reset_at_ms"] = json!(
         now.date()
             .next_day()
@@ -306,7 +307,6 @@ async fn budget(State(state): State<AdminState>) -> ApiResponse {
             .unix_timestamp()
             * 1000
     );
-    Ok(Json(result))
 }
 
 async fn set_conversation_block(

@@ -15,7 +15,7 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
     WHERE origin.payload ->> '$.kind'='message'
        OR (origin.payload ->> '$.kind'='interaction' AND origin.payload ->> '$.delivery' IS NOT 'immediate')
        OR (origin.payload ->> '$.kind'='attachment' AND json_type(origin.payload,'$.content.parts')='array')
-), messages AS (
+), messages AS MATERIALIZED (
     SELECT p.seq, p.client_id, p.account, p.room, p.actor, p.kind, p.conversation_kind, e.received_ms,
         CASE WHEN p.kind IN ('message','interaction') AND p.conversation_kind='direct' AND p.hint='background'
              THEN 'interactive' ELSE p.hint END AS hint,
@@ -29,6 +29,11 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
     LEFT JOIN conversation_attention a ON a.client_id=p.client_id AND a.account=p.account AND a.conversation=p.room
     WHERE p.kind NOT IN ('message','interaction') OR p.delivery='immediate'
        OR NOT EXISTS (SELECT 1 FROM busy_rooms b WHERE b.client_id=p.client_id AND b.account=p.account AND b.room=p.room)
+), room_windows AS MATERIALIZED (
+    -- One summary per room, only for chat that can wait. Use the latest
+    -- sequence for the quiet-time policy even when timestamps are out of order.
+    SELECT client_id,account,room, max(seq) AS latest, max(received_ms) AS last_ms, count(*) AS batch_size
+    FROM messages WHERE batchable GROUP BY client_id,account,room
 ), candidates AS (
     SELECT m.*,
         ((m.attention_focus AND m.hint='background') OR EXISTS(SELECT 1 FROM focus f WHERE f.client_id=m.client_id
@@ -36,12 +41,10 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
         EXISTS(SELECT 1 FROM watches w WHERE w.client_id=m.client_id AND w.account=m.account AND w.conversation=m.room
             AND w.actor=m.actor AND (w.event_kind IS NULL OR w.event_kind=m.kind)
             AND m.seq>w.after_seq AND w.expires_at>unixepoch()) AS watched,
-        max(received_ms) OVER room_window AS last_ms,
-        first_value(CASE WHEN conversation_kind='direct' THEN ?3 ELSE ?4 END) OVER room_window AS quiet_time,
-        count(*) OVER room_window AS batch_size
-    FROM messages m WINDOW room_window AS (
-        PARTITION BY client_id,account,room,batchable ORDER BY seq DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+        s.last_ms,s.batch_size,CASE WHEN last.conversation_kind='direct' THEN ?3 ELSE ?4 END AS quiet_time
+    FROM messages m
+    LEFT JOIN room_windows s USING(client_id,account,room)
+    LEFT JOIN pending_inputs last ON last.seq=s.latest
 )
 SELECT seq,focused,watched,batchable FROM candidates
 WHERE (?7 OR conversation_kind IS NOT 'group' OR hint<>'background') AND (?2 OR focused OR watched OR hint IN ('wake','interactive'))

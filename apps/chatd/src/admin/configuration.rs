@@ -304,6 +304,11 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.attention.pace_replies),
     },
     Field {
+        path: "attention.legacy_message_delivery",
+        kind: ValueType::Text,
+        get: |c| json!(c.attention.legacy_message_delivery),
+    },
+    Field {
         path: "attention.direct_quiet_ms",
         kind: ValueType::Integer,
         get: |c| json!(c.attention.direct_quiet_ms),

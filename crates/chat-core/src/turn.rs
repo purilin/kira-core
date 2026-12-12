@@ -3,7 +3,7 @@ mod tools;
 pub use reply::{ReplyCapabilities, ReplyOptions};
 
 use crate::{
-    attention::{Candidate, Decision, DefaultAttention},
+    attention::{Decision, DefaultAttention},
     catalog::{Catalog, CatalogTool, Scope, matches_schema, offer_tools},
     config::{Attention, Budget, Turn},
     context::{HistoryItem, TurnContext},
@@ -17,7 +17,20 @@ pub use crate::model::{ModelDriver, ModelStep, RequestedCall};
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future};
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadRoute {
+    pub reason: &'static str,
+    pub delivery: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptTiming {
+    pub started_ms: i64,
+    pub route: Option<ReadRoute>,
+}
+
 pub(crate) struct StepCommit<'a> {
+    pub timing: AttemptTiming,
     pub image_sources: &'a [ImageSource],
     pub memory_dependencies: &'a MemoryDependencies,
     pub step_no: i64,
@@ -274,6 +287,11 @@ pub trait CatalogProvider {
     ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
+    /// Optional, metadata-only notification after a committed turn. This is
+    /// independent of message delivery receipts and the transient typing signal.
+    fn turn_status(&self, _scope: &Scope, _turn_id: i64) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     fn independent_outbox(&self) -> bool {
         false
     }
@@ -456,59 +474,55 @@ where
         return Ok(TurnOutcome::ActionRecorded);
     }
     let selection_guard = inbox.select_room().await;
+    let mut route = None;
     let mut turn =
         if let Some(active) = inbox.continuation(None).await.map_err(|e| e.to_string())? {
             active
         } else {
             let proactive_due = proactive_due && budget.proactive_cloud_calls_per_day > 0;
-            let Some((pending, batch, focused, watched, snapshot_seq)) = inbox
+            let Some(selected) = inbox
                 .next_for_turn(proactive_due, settings.1)
                 .await
                 .map_err(|e| e.to_string())?
             else {
                 return Ok(TurnOutcome::Idle);
             };
-            let decision = DefaultAttention::decide(
-                Candidate {
-                    hint: if pending.event.is_conversational_event()
-                        && pending.event.conversation_options.conversation_kind
-                            == Some(crate::event::ConversationKind::Direct)
-                        && pending.event.hint == crate::event::Hint::Background
-                    {
-                        crate::event::Hint::Interactive
-                    } else {
-                        pending.event.hint
-                    },
-                    watched,
-                    focused,
-                },
-                proactive_due,
-            );
+            let decision = DefaultAttention::decide(selected.candidate, proactive_due);
             if decision == Decision::Wait {
                 return Ok(TurnOutcome::Idle);
             }
+            route = Some(ReadRoute {
+                reason: selected.candidate.reason(selected.trigger.event.hint),
+                delivery: if selected.batchable {
+                    "conversational"
+                } else {
+                    "immediate"
+                },
+            });
             Continuation {
-                trigger: pending,
-                batch,
+                trigger: selected.trigger,
+                batch: selected.entries,
                 proactive: decision == Decision::Proactive,
                 exchanges: Vec::new(),
                 attempts: 0,
                 has_actions: false,
                 committed_inputs: 0,
                 refreshed: false,
-                snapshot_seq,
+                snapshot_seq: selected.snapshot_seq,
             }
         };
-    let Some(_active) = inbox.start_selected(Scope {
+    let scope = Scope {
         client_id: turn.trigger.client_id.clone(),
         account: turn.trigger.event.account.clone(),
         conversation: turn.trigger.event.conversation.clone(),
-    }) else {
+    };
+    let Some(_active) = inbox.start_selected(scope.clone()) else {
         return Ok(TurnOutcome::Idle);
     };
     drop(selection_guard);
     let mut opened = OpenImages::default();
     let config = RunConfig {
+        route,
         day,
         budget,
         turn: settings.0,
@@ -516,7 +530,7 @@ where
     };
     loop {
         let id = turn.trigger.seq;
-        if let Some(outcome) = run_batch(
+        let result = run_batch(
             inbox,
             driver,
             &config,
@@ -525,8 +539,11 @@ where
             &mut dispatch,
             turn,
         )
-        .await?
-        {
+        .await;
+        if !matches!(result, Ok(None | Some(TurnOutcome::BudgetExhausted))) {
+            catalog_for.turn_status(&scope, id).await;
+        }
+        if let Some(outcome) = result? {
             return Ok(outcome);
         }
         // Rebuild every input derived from the unread batch, including the tool
@@ -540,6 +557,7 @@ where
 }
 
 struct RunConfig<'a> {
+    route: Option<ReadRoute>,
     day: &'a str,
     budget: &'a Budget,
     turn: &'a Turn,
@@ -1055,6 +1073,10 @@ where
                 .processing(&origin, &pending.event.external_event_id, true)
                 .await;
         }
+        let timing = AttemptTiming {
+            started_ms: jiff::Timestamp::now().as_millisecond(),
+            route: config.route.filter(|_| attempts == 1),
+        };
         let response = driver.complete(&request).await;
         if signal {
             catalog_for
@@ -1073,6 +1095,7 @@ where
                             &ModelStep::default(),
                             &[],
                             StepCommit {
+                                timing,
                                 step_no: step_no as i64,
                                 attempts,
                                 can_refresh: false,
@@ -1093,7 +1116,13 @@ where
                         .map_err(|e| e.to_string())?;
                 } else {
                     inbox
-                        .record_continuation_failure(pending.seq, attempts, step_no as i64, reason)
+                        .record_continuation_failure(
+                            pending.seq,
+                            attempts,
+                            step_no as i64,
+                            reason,
+                            timing,
+                        )
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -1263,6 +1292,7 @@ where
                 &step,
                 &decisions,
                 StepCommit {
+                    timing,
                     step_no: step_no as i64,
                     attempts,
                     can_refresh: attempts < config.turn.max_model_calls

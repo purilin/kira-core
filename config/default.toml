@@ -73,7 +73,9 @@ proactive_cloud_calls_per_day = 0
 # 后台查看间隔，单位为秒，下一轮生效。
 policy = "attention-default"
 background_check_interval_secs = 300
-# 合批等待以毫秒计，从末条消息开始计静默，从首条开始计算等待上限。
+# 私聊不等巡检。普通聊天按下方窗口合批，单位为毫秒。
+# 独立操作由适配器指定 kind="interaction"、hint="wake"、delivery="immediate"。
+# 即时交互跳过合批与模拟打字，模型仍可选择沉默。
 direct_quiet_ms = 1500
 # 为同一会话中的连续聊天回复留出发送间隔。
 pace_replies = true
@@ -82,7 +84,7 @@ group_quiet_ms = 3000
 group_sleep_minutes = 15
 # 群聊巡检占用主动额度的上限。0 仅响应显式唤醒和互动。
 group_observation_calls_per_day = 20
-# Case-insensitive group chat phrases. Empty disables keyword wake.
+# 群聊唤醒词，英文匹配忽略大小写。留空关闭。
 wake_keywords = []
 max_batch_wait_ms = 6000
 # 如果旧客户端将普通聊天都标为 wake，可改为 "conversational"。

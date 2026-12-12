@@ -14,6 +14,37 @@ pub struct Candidate {
     pub focused: bool,
 }
 
+impl Candidate {
+    pub(crate) fn for_event(event: &crate::event::Event, watched: bool, focused: bool) -> Self {
+        let private_chat = event.is_conversational_event()
+            && event.conversation_options.conversation_kind
+                == Some(crate::event::ConversationKind::Direct);
+        let hint = if private_chat && event.hint == Hint::Background {
+            Hint::Interactive
+        } else {
+            event.hint
+        };
+        Self {
+            hint,
+            watched,
+            focused,
+        }
+    }
+
+    // Match the same precedence as next_batch.sql. A promoted private chat
+    // can be distinguished from an explicit interaction using the stored hint.
+    pub(crate) fn reason(self, original: Hint) -> &'static str {
+        match self.hint {
+            Hint::Wake => "wake",
+            Hint::Interactive if original == Hint::Background => "private",
+            Hint::Interactive => "interactive",
+            Hint::Background if self.watched => "watched",
+            Hint::Background if self.focused => "focused",
+            Hint::Background => "observation",
+        }
+    }
+}
+
 pub trait AttentionPolicy {
     fn decide(candidate: Candidate, proactive_due: bool) -> Decision;
 }

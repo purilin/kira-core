@@ -1,6 +1,7 @@
 //! Metadata-only queries shared by the CLI and the management application.
 use super::Inbox;
 use serde_json::{Value, json};
+use sqlx::Row;
 
 type TurnSummaryRow = (
     i64,
@@ -12,6 +13,8 @@ type TurnSummaryRow = (
     String,
     String,
     Option<String>,
+    Option<String>,
+    Option<String>,
 );
 type TurnDetailRow = (
     String,
@@ -22,8 +25,16 @@ type TurnDetailRow = (
     String,
     String,
     Option<String>,
+    bool,
 );
-type ActionRow = (i64, i64, i64, String, Option<i64>, Option<String>);
+type ActionRow = (i64, i64, i64, i64, String, Option<i64>, Option<String>);
+
+fn action_detail((id, turn_id, step, ordinal, status, completed_ms, tool): ActionRow) -> Value {
+    json!({
+        "id": id, "turn_id": turn_id, "step": step, "ordinal": ordinal, "status": status,
+        "completed_ms": completed_ms, "tool": tool.as_deref().unwrap_or("message.send"),
+    })
+}
 
 impl Inbox {
     pub async fn runtime_status(
@@ -64,34 +75,42 @@ impl Inbox {
         )
         .fetch_one(&self.0)
         .await?;
-        let usage: Option<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT total, proactive, observations FROM cloud_usage WHERE utc_day = ?",
-        )
-        .bind(utc_day)
-        .fetch_optional(&self.0)
-        .await?;
-        let (total, proactive, observations) = usage.unwrap_or_default();
-        let semantic: Option<i64> =
-            sqlx::query_scalar("SELECT count FROM memory_semantic_usage WHERE utc_day=?")
-                .bind(utc_day)
-                .fetch_optional(&self.0)
-                .await?;
+        let budget = self.admin_budget(utc_day).await?;
         Ok(json!({
             "unread_count": count, "oldest_pending_received_ms": oldest_ms,
-            "queued_actions": queued, "in_flight_actions": in_flight,
-            "budget": {"utc_day": utc_day, "used": total, "proactive_used": proactive, "observation_used":observations, "memory_used":semantic.unwrap_or_default()}
+            "queued_actions": queued, "in_flight_actions": in_flight, "budget":budget
         }))
     }
 
+    pub async fn admin_budget(&self, utc_day: &str) -> Result<Value, sqlx::Error> {
+        let (total, proactive, observations, semantic): (i64, i64, i64, i64) = sqlx::query_as(
+             "SELECT coalesce(c.total,0),coalesce(c.proactive,0),coalesce(c.observations,0),coalesce(m.count,0)
+              FROM (SELECT ? AS utc_day) d LEFT JOIN cloud_usage c USING(utc_day)
+              LEFT JOIN memory_semantic_usage m USING(utc_day)")
+            .bind(utc_day).fetch_one(&self.0).await?;
+        Ok(
+            json!({"utc_day":utc_day,"used":total,"proactive_used":proactive,"observation_used":observations,"memory_used":semantic}),
+        )
+    }
+
     pub async fn admin_event(&self, seq: i64) -> Result<Option<Value>, sqlx::Error> {
-        let row: Option<(i64, Option<i64>, bool)> = sqlx::query_as(
-            "SELECT e.received_ms, te.turn_id, EXISTS(SELECT 1 FROM pending_events p WHERE p.seq=e.seq)
-             FROM events e LEFT JOIN turn_events te ON te.event_seq=e.seq WHERE e.seq=?",
+        let row = sqlx::query(
+            "SELECT e.received_ms, te.turn_id, p.seq IS NOT NULL AS pending, e.payload ->> '$.kind' AS kind,
+                    e.payload ->> '$.conversation_kind' AS conversation_kind, e.payload ->> '$.hint' AS hint,
+                    e.payload ->> '$.delivery' AS delivery
+             FROM events e LEFT JOIN turn_events te ON te.event_seq=e.seq
+             LEFT JOIN pending_events p ON p.seq=e.seq WHERE e.seq=?",
         ).bind(seq).fetch_optional(&self.0).await?;
-        Ok(row.map(|(received_ms, turn_id, pending)| json!({
-            "seq":seq,"received_ms":received_ms,"turn_id":turn_id,"pending":pending,
-            "state": if turn_id.is_some() { "selected" } else if pending { "waiting" } else { "recorded" }
-        })))
+        Ok(row.map(|r| {
+            let pending: bool = r.get("pending");
+            let turn_id: Option<i64> = r.get("turn_id");
+            json!({"seq":seq,"received_ms":r.get::<i64,_>("received_ms"),"turn_id":turn_id,"pending":pending,
+                "conversation_kind":r.get::<Option<String>,_>("conversation_kind"),
+                "kind":r.get::<Option<String>,_>("kind"),"hint":r.get::<Option<String>,_>("hint"),
+                "delivery":r.get::<Option<String>,_>("delivery"),
+                "state": if turn_id.is_some() { "selected" } else if pending { "waiting" } else { "recorded" }
+            })
+        }))
     }
 
     pub async fn admin_turns(&self, before: Option<i64>, limit: u32) -> Result<Value, sqlx::Error> {
@@ -112,8 +131,9 @@ impl Inbox {
         let rows: Vec<TurnSummaryRow> = sqlx::query_as(
             "SELECT t.event_seq,e.received_ms,t.outcome,t.input_tokens,t.output_tokens,
                     coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),''),
-                    e.payload ->> '$.conversation_title'
+                    e.payload ->> '$.conversation_title', first.read_reason, first.delivery
              FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
+             LEFT JOIN turn_attempts first ON first.turn_id=t.event_seq AND first.attempt=1
              WHERE (?1 IS NULL OR t.event_seq < ?1)
                AND (?3 IS NULL OR instr(lower(coalesce(c.label,e.client_id)),lower(?3))>0
                     OR e.client_id=?3)
@@ -146,10 +166,15 @@ impl Inbox {
                     account,
                     conversation,
                     title,
+                    reason,
+                    delivery,
                 )| {
-                    json!({"id": id, "trigger_received_ms": received_ms, "outcome": outcome,
-                "input_tokens": input, "output_tokens": output, "platform":platform,
-                "account":account,"conversation":conversation,"title":title})
+                    json!({
+                        "id":id, "trigger_received_ms":received_ms, "outcome":outcome,
+                        "input_tokens":input, "output_tokens":output, "platform":platform,
+                        "account":account, "conversation":conversation, "title":title,
+                        "read_reason":reason, "delivery":delivery
+                    })
                 },
             )
             .collect();
@@ -159,15 +184,25 @@ impl Inbox {
     pub async fn admin_turn(&self, event_seq: i64) -> Result<Option<Value>, sqlx::Error> {
         let row: Option<TurnDetailRow> = sqlx::query_as(
             "SELECT t.outcome,t.input_tokens,t.output_tokens,e.received_ms,
-                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),''), e.payload ->> '$.conversation_title'
+                    coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),''), e.payload ->> '$.conversation_title',
+                    EXISTS(SELECT 1 FROM turn_continuations WHERE turn_id=t.event_seq)
              FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
              WHERE t.event_seq=?",
         )
         .bind(event_seq)
         .fetch_optional(&self.0)
         .await?;
-        let Some((outcome, input, output, received_ms, platform, account, conversation, title)) =
-            row
+        let Some((
+            outcome,
+            input,
+            output,
+            received_ms,
+            platform,
+            account,
+            conversation,
+            title,
+            continuing,
+        )) = row
         else {
             return Ok(None);
         };
@@ -177,48 +212,54 @@ impl Inbox {
         .bind(event_seq)
         .fetch_all(&self.0)
         .await?;
-        let actions: Vec<i64> = sqlx::query_scalar(
-            "SELECT action_id FROM actions WHERE event_seq=? ORDER BY step_no,ordinal",
+        let rows: Vec<ActionRow> = sqlx::query_as(
+            "SELECT action_id, event_seq, step_no, ordinal, status, completed_ms, payload ->> '$.tool'
+             FROM actions WHERE event_seq=? ORDER BY step_no,ordinal",
         )
         .bind(event_seq)
         .fetch_all(&self.0)
         .await?;
+        let (action_ids, actions): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .map(|row| (row.0, action_detail(row)))
+            .unzip();
         let tools: Vec<(i64, i64, String, String)> = sqlx::query_as(
             "SELECT step_no,ordinal,name,status FROM tool_calls WHERE event_seq=? ORDER BY step_no,ordinal",
         ).bind(event_seq).fetch_all(&self.0).await?;
         let tools: Vec<_> = tools.into_iter().map(|(step, ordinal, name, status)| {
             json!({"step":step,"ordinal":ordinal,"name":name,"status":status})
         }).collect();
-        let attempts: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-            "SELECT attempt,step_no,ended_ms,result FROM turn_attempts WHERE turn_id=? ORDER BY attempt",
+        let attempts = sqlx::query(
+            "SELECT attempt,step_no,started_ms,ended_ms,result,read_reason,delivery FROM turn_attempts WHERE turn_id=? ORDER BY attempt",
         ).bind(event_seq).fetch_all(&self.0).await?;
-        let attempts: Vec<_> = attempts.into_iter().map(|(attempt, step, ended_ms, result)| {
-            json!({"attempt":attempt,"step":step,"ended_ms":ended_ms,"result":result})
+        let attempts: Vec<_> = attempts.into_iter().map(|r| {
+            json!({"attempt":r.get::<i64,_>("attempt"),"step":r.get::<i64,_>("step_no"),
+                "started_ms":r.get::<Option<i64>,_>("started_ms"),"ended_ms":r.get::<i64,_>("ended_ms"),
+                "result":r.get::<String,_>("result"),"read_reason":r.get::<Option<String>,_>("read_reason"),
+                "delivery":r.get::<Option<String>,_>("delivery")})
         }).collect();
         Ok(Some(json!({
             "id": event_seq, "trigger_received_ms": received_ms, "outcome": outcome,
             "input_tokens": input, "output_tokens": output, "event_seqs": events,
             "platform":platform,"account":account,"conversation":conversation,"title":title,
-            "action_ids": actions, "tools": tools, "model_attempts": attempts,
+            "action_ids": action_ids, "actions": actions, "tools": tools, "model_attempts": attempts,
+            "continuing": continuing,
+            "read_reason": attempts.first().and_then(|a| a.get("read_reason")),
+            "delivery": attempts.first().and_then(|a| a.get("delivery")),
         })))
     }
 
     pub async fn admin_action(&self, id: i64) -> Result<Option<Value>, sqlx::Error> {
         let row: Option<ActionRow> = sqlx::query_as(
-            "SELECT event_seq,step_no,ordinal,status,completed_ms,
+            "SELECT action_id,event_seq,step_no,ordinal,status,completed_ms,
                     json_extract(payload,'$.tool') FROM actions WHERE action_id=?",
         )
         .bind(id)
         .fetch_optional(&self.0)
         .await?;
-        Ok(row.map(|(turn_id, step, ordinal, status, completed_ms, tool)| json!({
-            "id": id, "turn_id": turn_id, "step": step, "ordinal": ordinal, "status": status,
-            "completed_ms": completed_ms, "tool": tool.as_deref().unwrap_or("message.send"),
-        })))
+        Ok(row.map(action_detail))
     }
-}
 
-impl Inbox {
     pub async fn admin_changes(
         &self,
         after: i64,

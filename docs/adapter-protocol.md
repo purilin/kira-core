@@ -39,6 +39,27 @@
 
 私聊入站请标记 `conversation_kind: "direct"`。模型直接写给对方的完整最终正文，会走与显式 `message_send` 相同的队列和回执。普通闲聊、提问和工具查询后的回答都能投递，模型也可以选择留空。群聊和未标记类型的会话沿用显式发送。
 
+### 选择阅读方式
+
+会话类型、何时关注、是否等待分别由三个字段控制。适配器可以在同一条连接上逐次选择，也可以把同一会话的点击和文字分开投递。
+
+| 场景 | conversation_kind | hint | delivery | Core 的处理 |
+| --- | --- | --- | --- | --- |
+| 聊天私信 | direct | interactive | conversational | 立刻进入候选，默认等停顿 1.5 秒后合读 |
+| 普通群消息 | group | background | conversational | 等关注、聚焦、显式互动带入或后台巡检 |
+| 群内叫到 Kira | group | wake | conversational | 唤醒并等待群聊停顿，默认 3 秒 |
+| 桌宠按钮等独立操作 | direct | wake | immediate | 逐次提交，跳过合批与模拟打字 |
+
+私聊的普通消息和互动就算带了 `background` 也会获得直接关注。群消息只改 `delivery` 仍可能等待关注。即时操作应同时设置 `hint` 和 `delivery`，并用唯一的 `external_event_id` 标识每次操作。重试同一次操作要复用原 ID。模型、额度和同会话排队仍会影响响应时间，模型也能决定不发消息。需要触碰反馈的客户端可以在本地立即播放动画。
+
+独立操作使用通用的 `interaction`，由平台描述具体语义。
+
+```json
+{"type":"event","account":"app","conversation":"main","conversation_kind":"direct","actor":"me","external_event_id":"op-23","kind":"interaction","hint":"wake","delivery":"immediate","content":{"type":"tap","summary":"用户轻轻碰了你一下"}}
+```
+
+Python 参考客户端可调用 `immediate_interaction("app", "main", "op-23", "me", "tap", "用户轻轻碰了你一下")`。普通文字仍可用 `chat_message(..., direct=True)`。文字任务在工具执行期间可以补读同一发言人的普通补充，例如保存附件时指定文件名。独立的即时互动不会这样补读。
+
 ### 平台场景说明
 
 适配器可在 `hello` 中声明 `conversation_guidance`，例如说明平台的轻触、表情反应或引用习惯。每个字段为可选字符串，上限为 512 UTF-8 字节。Core 对超长字段返回 `invalid_conversation_guidance`，其中 `field` 指明对应的字段。
@@ -192,6 +213,19 @@ Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数�
 `[attention].wake_keywords` 是群聊唤醒词列表，默认留空。Core 对标记为 `group` 的消息匹配正文及前 32 个消息段中的文本段，按大小写不敏感的子串匹配。命中时提升为 `wake`，可以打断群聊休眠。默认保留合批节奏，适配器显式声明的投递模式继续生效。
 
 管理员可在网页的「配置 → 回复与注意力」按平台、账号和会话勾选黑名单。勾选即时停止该会话的新回合并清理待办。Core 继续保存事件和返回收件回执。取消勾选后由新事件恢复处理。已经送达适配器的操作仍以平台回执为准。
+
+## 回合结果通知
+
+需要结束动画或区分合读和沉默时，在 `hello` 里加 `"turn_status":true`，检查 `hello_ack.turn_status`。也可向 Python 客户端的 `run` 传入异步回调 `on_turn_status`。未声明的适配器不接收此帧。
+
+```json
+{"type":"turn.status","account":"app","conversation":"main","turn_id":23,"event_seqs":[23],"delivery":"immediate","read_reason":"wake","outcome":"silent","reply_count":0}
+```
+
+- `receipt.seq` 表示收件成功。用 `event_seqs` 对应同轮所有收件编号，`turn_id` 是触发这一轮的事件编号。
+- `delivery` 为这一轮实际的处理节奏。`read_reason` 是触发原因，取值有 `wake`、`interactive`、`private`（私聊自动提升）、`watched`、`focused`、`observation`。旧记录可能缺失。
+- `outcome` 是回合结果，如 `silent`、`waiting`、`action_recorded`、`provider_failed`、`incomplete`。`reply_count` 只计算本轮生成的标准消息发送动作。平台收到 `action` 后仍要逐个返回 `result`。工具动作也可能产生 `action_recorded`，最终送达以动作回执为准。
+- 通知限于来源适配器和账号，在回合结束时尽力发送。它与动作帧之间没有固定先后顺序，不需要确认，断线或拥塞时可能丢失。仅入库、黑名单或仍在排队的事件可能没有回合。客户端应允许超时清除本地等待状态，不要为等待结果而重复投递。
 
 ## 私聊处理状态
 

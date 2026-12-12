@@ -1,4 +1,5 @@
 use super::{Inbox, PendingEvent};
+use crate::turn::AttemptTiming;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
@@ -12,6 +13,49 @@ type PreviousMessage = (
 );
 
 impl Inbox {
+    /// A best-effort terminal notification, scoped to the submitting adapter.
+    /// Enqueued sends still require normal action acknowledgements.
+    pub async fn turn_status(
+        &self,
+        scope: &crate::catalog::Scope,
+        id: i64,
+    ) -> Result<Option<Value>, sqlx::Error> {
+        Ok(self.turn_statuses(scope, &[id]).await?.pop())
+    }
+
+    /// Resolve a history page in a single indexed query, including non-trigger
+    /// members of a batch. Keep this metadata out of the model's history.
+    pub async fn turn_statuses(
+        &self,
+        scope: &crate::catalog::Scope,
+        event_seqs: &[i64],
+    ) -> Result<Vec<Value>, sqlx::Error> {
+        if event_seqs.is_empty() {
+            return Ok(vec![]);
+        }
+        let frames: Vec<String> = sqlx::query_scalar(
+            "SELECT json_object('type','turn.status','turn_id',t.event_seq,
+                'account',e.account,'conversation',e.payload ->> '$.conversation',
+                'event_seqs',(SELECT json_group_array(event_seq) FROM turn_events WHERE turn_id=t.event_seq),
+                'read_reason',first.read_reason,'delivery',first.delivery,'outcome',t.outcome,
+                'reply_count',(SELECT count(*) FROM actions WHERE event_seq=t.event_seq AND payload ->> '$.tool' IS NULL))
+             FROM turns t JOIN events e ON e.seq=t.event_seq
+             LEFT JOIN turn_attempts first ON first.turn_id=t.event_seq AND first.attempt=1
+             WHERE t.event_seq IN (SELECT member.turn_id FROM json_each(?) ids
+                    CROSS JOIN turn_events member ON member.event_seq=ids.value)
+               AND e.client_id=? AND e.account=? AND e.payload ->> '$.conversation'=?
+               AND NOT EXISTS (SELECT 1 FROM turn_continuations WHERE turn_id=t.event_seq)")
+            .bind(json!(event_seqs).to_string())
+            .bind(&scope.client_id)
+            .bind(&scope.account)
+            .bind(&scope.conversation)
+            .fetch_all(&self.0).await?;
+        frames
+            .into_iter()
+            .map(|s| serde_json::from_str(&s).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+            .collect()
+    }
+
     pub(super) async fn record_model_attempt(
         conn: &mut SqliteConnection,
         turn: i64,
@@ -19,17 +63,21 @@ impl Inbox {
         step: i64,
         ended: i64,
         result: &str,
+        timing: AttemptTiming,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO turn_attempts(turn_id,attempt,step_no,ended_ms,result) VALUES (?,?,?,?,?)
+            "INSERT INTO turn_attempts(turn_id,attempt,step_no,ended_ms,result,started_ms,read_reason,delivery) VALUES (?,?,?,?,?,?,?,?)
              ON CONFLICT(turn_id,attempt) DO UPDATE SET
-                step_no=excluded.step_no,ended_ms=excluded.ended_ms,result=excluded.result",
+                step_no=excluded.step_no,ended_ms=excluded.ended_ms,result=excluded.result,started_ms=excluded.started_ms",
         )
         .bind(turn)
         .bind(attempt as i64)
         .bind(step)
         .bind(ended)
         .bind(result)
+        .bind(timing.started_ms)
+        .bind(timing.route.map(|r|r.reason))
+        .bind(timing.route.map(|r|r.delivery))
         .execute(conn)
         .await?;
         Ok(())
@@ -41,6 +89,7 @@ impl Inbox {
         attempt: usize,
         step: i64,
         reason: &str,
+        timing: AttemptTiming,
     ) -> Result<(), sqlx::Error> {
         let mut conn = self.0.acquire().await?;
         Self::record_model_attempt(
@@ -50,6 +99,7 @@ impl Inbox {
             step,
             jiff::Timestamp::now().as_millisecond(),
             reason,
+            timing,
         )
         .await
     }
@@ -117,6 +167,86 @@ mod tests {
         model::{ModelDriver, ModelRequest, ModelStep},
         turn::{ActionStatus, run_configured},
     };
+
+    struct Quiet;
+
+    impl ModelDriver for Quiet {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            Ok(ModelStep::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_operations_stay_separate_from_private_batches_and_report_scoped_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("state.sqlite")).await.unwrap();
+        let mut scope = crate::catalog::Scope {
+            client_id: "app".into(),
+            account: "bot".into(),
+            conversation: "room".into(),
+        };
+        let attention = Attention {
+            direct_quiet_ms: 0,
+            ..Attention::default()
+        };
+        let mut ids = vec![];
+        for (key, kind, delivery, hint) in [
+            ("click", "interaction", "immediate", "wake"),
+            ("key", "message", "immediate", "wake"),
+            ("first", "message", "conversational", "background"),
+            ("second", "message", "conversational", "interactive"),
+        ] {
+            let event = serde_json::from_value::<Event>(json!({
+                "account":"bot","conversation":"room","actor":"me","external_event_id":key,
+                "kind":kind,"hint":hint,"conversation_kind":"direct","delivery":delivery,
+                "content":{"text":"private body","summary":"tap"}
+            }))
+            .unwrap();
+            ids.push(inbox.publish("app", &event).await.unwrap().seq);
+        }
+        for (index, reason, delivery) in [
+            (0, "wake", "immediate"),
+            (1, "wake", "immediate"),
+            (2, "private", "conversational"),
+        ] {
+            run_configured(
+                &inbox,
+                &Quiet,
+                &Budget::default(),
+                (&Turn::default(), &attention),
+                "test",
+                false,
+                |_| std::future::ready(ActionStatus::Succeeded),
+            )
+            .await
+            .unwrap();
+            let id = ids[index];
+            let status = inbox.turn_status(&scope, id).await.unwrap().unwrap();
+            assert_eq!(status["delivery"], delivery);
+            assert_eq!(status["read_reason"], reason);
+            assert_eq!(
+                status["event_seqs"],
+                json!(&ids[index..if index == 2 { 4 } else { index + 1 }])
+            );
+            assert_eq!(status["reply_count"], 0);
+            assert_eq!(status["outcome"], "silent");
+            assert!(!status.to_string().contains("private body"));
+            let detail = inbox.admin_turn(id).await.unwrap().unwrap();
+            assert_eq!(detail["model_attempts"][0]["delivery"], delivery);
+            assert!(detail["model_attempts"][0]["started_ms"].is_i64());
+        }
+        let list = inbox.admin_turns(None, 10).await.unwrap();
+        assert_eq!(list["items"][0]["read_reason"], "private");
+        assert_eq!(list["items"][1]["delivery"], "immediate");
+        let page = inbox.turn_statuses(&scope, &ids).await.unwrap();
+        assert_eq!(page.len(), 3);
+        assert_eq!(
+            inbox.turn_statuses(&scope, &ids[3..]).await.unwrap()[0]["turn_id"],
+            ids[2]
+        );
+        scope.client_id = "elsewhere".into();
+        assert!(inbox.turn_status(&scope, ids[0]).await.unwrap().is_none());
+    }
 
     struct Broken;
 
