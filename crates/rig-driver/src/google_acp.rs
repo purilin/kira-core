@@ -303,7 +303,7 @@ fn encode(request: &CompletionRequest, plain_reply: bool) -> Result<EncodedReque
     }
     if !request.tools.is_empty() {
         instructions.push_str(if plain_reply {
-            r#"只输出一个 JSON 对象。普通私聊单条回复用 {"text":"回复内容","calls":[]}。调用工具时用 {"text":"","calls":[{"name":"工具名","arguments":{}}]}，多条消息逐条调用 message_send。需要结果时等待真实结果。沉默用 {"text":"","calls":[]}。"#
+            r#"只输出一个 JSON 对象。普通私聊单条纯文字回复用 {"text":"回复内容","calls":[]}。调用工具时用 {"text":"","calls":[{"name":"工具名","arguments":{}}]}，多条消息逐条调用 message_send。需要结果时等待真实结果。沉默用 {"text":"","calls":[]}。"#
         } else { TOOL_INSTRUCTION });
         let tools: Vec<_> = request.tools.iter().map(|tool| tool.as_ref()).collect();
         let catalog = json!({"available_kira_tools": tools});
@@ -396,7 +396,7 @@ mod tests {
             r#"{"outcome":"succeeded"}"#,
         ));
         let direct = encode(&request, true).unwrap();
-        assert!(direct.instructions.contains("普通私聊单条回复"));
+        assert!(direct.instructions.contains("普通私聊单条纯文字回复"));
         assert!(!direct.instructions.contains(TOOL_INSTRUCTION));
         let reply = backend.complete(request.clone(), false).await.unwrap();
         assert!(!reply.incomplete);

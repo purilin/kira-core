@@ -42,7 +42,31 @@ impl Default for Tts {
     }
 }
 
+/// The subset of delivery cues Kira offers for a single voice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechMarkup {
+    FishS1,
+    FishS2,
+    FishS3,
+}
+
 impl Tts {
+    pub fn fish_model(&self) -> &str {
+        self.model.as_deref().unwrap_or("s2-pro")
+    }
+
+    pub fn speech_markup(&self) -> Option<SpeechMarkup> {
+        if self.provider != SpeechProvider::FishAudio {
+            return None;
+        }
+        match self.fish_model() {
+            "s1" => Some(SpeechMarkup::FishS1),
+            "s2-pro" | "s2.1-pro" => Some(SpeechMarkup::FishS2),
+            "s3-pro" | "drama-3" => Some(SpeechMarkup::FishS3),
+            _ => None,
+        }
+    }
+
     pub fn endpoint(&self) -> &str {
         match self.provider {
             SpeechProvider::FishAudio => "https://api.fish.audio/v1",

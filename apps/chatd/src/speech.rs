@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
-pub(crate) const MAX_CHARS: usize = 500;
+use chat_core::turn::MAX_VOICE_CHARS;
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 pub(crate) struct Speech {
     database: PathBuf,
@@ -98,7 +98,7 @@ impl Speech {
             .timeout(Duration::from_secs(c.timeout_secs))
             .json(&body);
         if c.provider == SpeechProvider::FishAudio {
-            req = req.header("model", c.model.as_deref().unwrap_or("s2-pro"));
+            req = req.header("model", c.fish_model());
         }
         req.build().map_err(|_| "tts_bad_request")
     }
@@ -112,7 +112,7 @@ impl Speech {
             return Err("tts_disabled");
         }
         let text = text.trim();
-        if text.is_empty() || text.chars().count() > MAX_CHARS {
+        if text.is_empty() || text.chars().count() > MAX_VOICE_CHARS {
             return Err("tts_invalid_text");
         }
         let _slot = self.slots.try_acquire().map_err(|_| "tts_busy")?;
@@ -234,6 +234,16 @@ mod tests {
             body(&req),
             json!({"text":"早安","reference_id":"voice-id","format":"mp3","prosody":{"speed":1.0}})
         );
+        let action: chat_core::turn::Action = serde_json::from_value(json!({
+            "action_id":1,"client_id":"c","account":"bot","conversation":"one",
+            "voice":true,"text":"早安","voice_script":"[chuckling]早安"
+        }))
+        .unwrap();
+        let spoken = service.request(&c, action.speech_text(&c)).unwrap();
+        assert_eq!(body(&spoken)["text"], "[chuckling]早安");
+        c.model = Some("s1".into());
+        assert_eq!(action.speech_text(&c), "早安");
+        c.model = None;
         c.voice = None;
         assert!(
             body(&service.request(&c, "hi").unwrap())
@@ -241,6 +251,7 @@ mod tests {
                 .is_none()
         );
         c.provider = SpeechProvider::Openai;
+        assert_eq!(action.speech_text(&c), "早安");
         c.base_url = Some("http://127.0.0.1:8081/v1/".into());
         assert_eq!(service.source(&c), "missing");
         service.save(&c, Some("compatible-key")).await.unwrap();

@@ -28,6 +28,7 @@ image_read_mode = "on_demand"
 # 合成内容为回复正文。只有声明 message_send.voice 的适配器可接收语音。
 enabled = false
 provider = "fish_audio" # fish_audio、openai、elevenlabs
+# Fish Audio 默认 s2-pro。能发语音时自动按模型加载语气、停顿等朗读提示。
 # model = "s2-pro"
 # voice = "..." # Fish reference_id、OpenAI 音色名或 ElevenLabs voice_id
 # base_url = "https://api.openai.com/v1" # 仅 OpenAI 兼容服务

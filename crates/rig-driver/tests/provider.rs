@@ -238,6 +238,7 @@ async fn sends_ordered_native_images_before_replayed_tool_results() {
                 history: &[],
                 timezone: "UTC",
             },
+            speech_markup: None,
             media_input: Some(&[
                 InputPart::Image {
                     mime: ImageMime::Png,

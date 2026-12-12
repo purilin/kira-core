@@ -118,6 +118,7 @@ fn contact_send<'a>(
                 reply_to: None,
                 sticker_id: None,
                 voice: false,
+                voice_script: None,
             },
         ));
     }

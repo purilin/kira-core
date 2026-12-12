@@ -2,6 +2,7 @@
 use super::OutgoingMessage;
 use crate::{
     catalog::{OfferedTool, Scope},
+    config::SpeechMarkup,
     context::HistoryItem,
     inbox::Inbox,
 };
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 pub struct ReplyCapabilities {
     pub stickers: bool,
     pub voice: bool,
+    pub speech_markup: Option<SpeechMarkup>,
     pub prefer_voice: bool,
     pub voice_block: Option<&'static str>,
 }
@@ -18,6 +20,7 @@ pub struct ReplyCapabilities {
 pub struct ReplyOptions {
     choices: Vec<Value>,
     voice: bool,
+    pub(super) speech_markup: Option<SpeechMarkup>,
     prefer_voice: bool,
 }
 impl ReplyOptions {
@@ -40,6 +43,7 @@ impl ReplyOptions {
         Self {
             choices,
             voice: caps.voice,
+            speech_markup: caps.speech_markup.filter(|_| caps.voice),
             prefer_voice: caps.prefer_voice && caps.voice,
         }
     }
@@ -64,8 +68,16 @@ impl ReplyOptions {
         }
         if self.voice {
             send.schema["properties"]["voice"] = json!({"type":"boolean","description":"true 时将本条 text 合成为语音。不要与表情、引用或提及混用。"});
-            send.description
-                .push_str(" 想发语音时设 voice=true，text 只写适合朗读的短句。");
+            if self.speech_markup.is_some() {
+                send.schema["properties"]["voice_script"] = json!({"type":"string","description":"可选，仅 voice=true 时使用。逐字复制 text 并插入朗读标记，含标记最多 500 字。text 始终保留无标记原文。"});
+            }
+            if self.prefer_voice {
+                send.description
+                    .push_str(" 本轮偏好语音，回复时优先调用 message_send 并设 voice=true。");
+            } else {
+                send.description
+                    .push_str(" 想发语音时设 voice=true，text 只写适合朗读的短句。");
+            }
         }
     }
     pub(crate) fn check(&self, message: &mut OutgoingMessage) -> bool {
@@ -76,12 +88,30 @@ impl ReplyOptions {
         {
             message.sticker_id = None;
         }
+        // Recover a script accidentally put in text only for explicit voice calls.
+        if self.voice
+            && message.voice
+            && message.parts.is_empty()
+            && let Some(plain) = self
+                .speech_markup
+                .and_then(|syntax| syntax.transcript(&message.text))
+        {
+            message.voice_script = Some(std::mem::replace(&mut message.text, plain));
+        }
+        let explicit_voice = message.voice;
         message.voice = self.voice
             && (message.voice || self.prefer_voice)
             && message.sticker_id.is_none()
             && message.parts.is_empty()
             && message.reply_to.is_none()
-            && message.text.chars().count() <= 500;
+            && message.text.chars().count() <= super::MAX_VOICE_CHARS;
+        message.voice_script = message.voice_script.take().filter(|script| {
+            message.voice
+                && explicit_voice
+                && self
+                    .speech_markup
+                    .is_some_and(|syntax| syntax.matches_script(&message.text, script))
+        });
         !message.text.trim().is_empty() || message.sticker_id.is_some()
     }
 }
@@ -113,6 +143,51 @@ mod tests {
     }
 
     #[test]
+    fn fish_script_is_optional_and_cannot_change_the_spoken_words() {
+        let options = ReplyOptions {
+            voice: true,
+            speech_markup: Some(SpeechMarkup::FishS2),
+            ..Default::default()
+        };
+        let mut tools = offer_tools(&[], 1, false);
+        options.decorate(&mut tools);
+        assert_eq!(
+            tools[0].schema["properties"]["voice_script"]["type"],
+            "string"
+        );
+        for (script, valid) in [
+            (json!("[happy]早[break]安"), true),
+            (json!("(happy)早安"), false),
+            (json!("[happy]早安呀"), false),
+            (json!("[say something else]早安"), false),
+            (json!(format!("{}早安", "[break]".repeat(72))), false),
+            (json!(true), false),
+        ] {
+            let mut reply = OutgoingMessage::from_call(
+                &json!({"text":"早安","voice":true,"voice_script":script}),
+            )
+            .unwrap();
+            assert!(options.check(&mut reply));
+            assert_eq!(reply.text, "早安");
+            assert!(reply.voice);
+            assert_eq!(reply.voice_script.is_some(), valid);
+        }
+        for voice in [true, false] {
+            let mut reply =
+                OutgoingMessage::from_call(&json!({"text":"[happy]早安","voice":voice})).unwrap();
+            assert!(options.check(&mut reply));
+            assert_eq!(reply.text, if voice { "早安" } else { "[happy]早安" });
+            assert_eq!(reply.voice_script.is_some(), voice);
+        }
+        let mut blocked = OutgoingMessage::from_call(
+            &json!({"text":"早安","voice":true,"voice_script":"[happy]早安"}),
+        )
+        .unwrap();
+        assert!(ReplyOptions::default().check(&mut blocked));
+        assert!(!blocked.voice && blocked.voice_script.is_none());
+    }
+
+    #[test]
     fn media_are_independent_and_only_current_choices_are_sendable() {
         let stickers = ReplyOptions {
             choices: vec![json!({"id":3,"description":"困猫"})],
@@ -134,6 +209,7 @@ mod tests {
         };
         let mut tools = offer_tools(&[], 1, false);
         speech.decorate(&mut tools);
+        assert!(tools[0].schema["properties"].get("voice_script").is_none());
         assert!(tools[0].schema["properties"].get("sticker_id").is_none());
         for (args, wanted) in [
             (json!({"text":"hi"}), true),

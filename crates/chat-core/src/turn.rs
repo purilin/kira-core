@@ -1,6 +1,8 @@
 mod reply;
 mod tools;
+mod voice;
 pub use reply::{ReplyCapabilities, ReplyOptions};
+pub use voice::MAX_VOICE_CHARS;
 
 use crate::{
     attention::{Decision, DefaultAttention},
@@ -133,6 +135,8 @@ pub(crate) struct OutgoingMessage {
     pub(crate) sticker_id: Option<i64>,
     #[serde(default)]
     pub(crate) voice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_script: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parts: Vec<MessagePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +196,9 @@ impl OutgoingMessage {
         if !fields.get("voice").is_some_and(Value::is_boolean) {
             fields.remove("voice");
         }
+        if !fields.get("voice_script").is_some_and(Value::is_string) {
+            fields.remove("voice_script");
+        }
         let mut message: Self = serde_json::from_value(args).ok()?;
         if message.parts.len() > 32
             || message
@@ -240,6 +247,8 @@ pub struct Action {
     pub sticker_id: Option<i64>,
     #[serde(default)]
     pub voice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_script: Option<String>,
     #[serde(default)]
     pub parts: Vec<MessagePart>,
     #[serde(default)]
@@ -1117,6 +1126,7 @@ where
         }
         let request = ModelRequest {
             context: &context,
+            speech_markup: replies.speech_markup,
             media_input: media.as_ref().map(|input| input.parts.as_slice()),
             tools: &offered,
             exchanges: &exchanges,

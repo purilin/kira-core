@@ -70,6 +70,7 @@ pub struct ToolExchange {
 pub struct ModelRequest<'a> {
     pub context: &'a TurnContext<'a>,
     pub media_input: Option<&'a [InputPart]>,
+    pub speech_markup: Option<crate::config::SpeechMarkup>,
     pub tools: &'a [OfferedTool],
     pub exchanges: &'a [ToolExchange],
     pub platforms: &'a [String],

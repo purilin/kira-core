@@ -1248,6 +1248,7 @@ mod tests {
             authority: None,
             sticker_id: None,
             voice: false,
+            voice_script: None,
             operation_ref: None,
             parts: vec![],
             reply_to: None,

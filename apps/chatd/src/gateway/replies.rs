@@ -90,7 +90,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Inbox::open(&dir.path().join("reply.db")).await.unwrap();
         let action:Action=serde_json::from_value(json!({
-            "action_id":8,"client_id":"c","account":"bot","conversation":"one","text":"早安","voice":true
+            "action_id":8,"client_id":"c","account":"bot","conversation":"one","text":"早安","voice":true,"voice_script":"[happy]早安"
         })).unwrap();
         let voice = || Some(Transfer::Voice(Bytes::from_static(b"bytes")));
         let old = prepare(&db, &action, &Default::default(), voice())
@@ -104,6 +104,8 @@ mod tests {
         };
         let mut new = prepare(&db, &action, &caps, voice()).await.unwrap();
         assert_eq!(new.arguments["voice"]["size_bytes"], 5);
+        assert_eq!(new.arguments["text"], "早安");
+        assert!(new.arguments.get("voice_script").is_none());
         new.arguments["voice"]["download_path"] = json!("/v1/files/ticket");
         assert!(!new.receipt.to_string().contains("ticket"));
         let ActionStatus::SucceededWith(sent) = receipt(

@@ -44,6 +44,9 @@ impl ToolRuntime {
         };
         caps.voice = caps.voice_block.is_none();
         caps.prefer_voice = caps.voice && explicit;
+        if caps.voice {
+            caps.speech_markup = config.speech_markup();
+        }
         caps
     }
     pub(super) async fn prepare_media(&self, action: &mut Action) -> Option<Transfer> {
@@ -84,7 +87,7 @@ impl ToolRuntime {
         match self
             .credentials
             .speech
-            .synthesize(&self.inbox, &tts, &action.text)
+            .synthesize(&self.inbox, &tts, action.speech_text(&tts))
             .await
         {
             Ok(bytes) if self.settings.borrow().tts == tts => Some(Transfer::Voice(bytes.into())),

@@ -162,6 +162,7 @@ impl ModelDriver for RigDriver {
     async fn step_with_context(&self, context: &TurnContext<'_>) -> Result<ModelStep, String> {
         self.complete(&ModelRequest {
             context,
+            speech_markup: None,
             media_input: None,
             tools: &offer_tools(&[], 2, false),
             exchanges: &[],

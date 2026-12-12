@@ -340,8 +340,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 reply_media: chat_core::turn::ReplyCapabilities {
                     stickers: message_send.stickers,
                     voice: message_send.voice,
-                    prefer_voice: false,
-                    voice_block: None,
+                    ..Default::default()
                 },
                 id: session,
                 replaced: sender,
