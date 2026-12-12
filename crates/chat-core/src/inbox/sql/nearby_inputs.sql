@@ -5,6 +5,7 @@ WITH eligible AS NOT MATERIALIZED (
     SELECT seq FROM pending_inputs
     WHERE client_id=?1 AND account=?2 AND room=?3
       AND delivery IS NOT 'immediate'
+      AND (?6 OR conversation_kind IS NOT 'group' OR hint<>'background')
       AND (hint='background' OR delivery='conversational'
            OR (delivery IS NULL AND ?5 AND kind IN ('message','interaction')))
 ), earlier AS (

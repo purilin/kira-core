@@ -52,6 +52,8 @@
 
 私聊的普通消息和互动就算带了 `background` 也会获得直接关注。群消息只改 `delivery` 仍可能等待关注。即时操作应同时设置 `hint` 和 `delivery`，并用唯一的 `external_event_id` 标识每次操作。重试同一次操作要复用原 ID。模型、额度和同会话排队仍会影响响应时间，模型也能决定不发消息。需要触碰反馈的客户端可以在本地立即播放动画。
 
+关闭群聊巡检（`attention.group_observation_calls_per_day = 0`）后，适配器仍应正常转发普通群消息。Core 会在收到 `wake` 或 `interactive` 时，将唤醒前 5 分钟内的近期背景消息补入历史。它们与普通历史共用 `turn.history_items` 和 `turn.history_bytes` 上限。回合的 `event_seqs` 只列出处理的输入，单条唤醒的 `batch_size=1` 仍可能带有群聊上下文。
+
 独立操作使用通用的 `interaction`，由平台描述具体语义。
 
 ```json

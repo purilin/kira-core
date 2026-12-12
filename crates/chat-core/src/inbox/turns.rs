@@ -39,7 +39,7 @@ impl Inbox {
             attempts,
             can_refresh,
             refreshed,
-            group_sleep_minutes,
+            attention,
             snapshot_seq,
             proactive,
             keep_focus,
@@ -50,6 +50,7 @@ impl Inbox {
             contact_person,
             presented_thought,
         } = commit;
+        let group_sleep_minutes = attention.group_sleep_minutes;
         let provider_failed = provider_failure.is_some();
         let seq = pending.seq;
         let last = batch.last().map_or(seq, |event| event.seq);
@@ -72,9 +73,17 @@ impl Inbox {
             && !refreshed
             && !continue_turn
             && !provider_failed
-            && !Self::new_chat(&mut txn, pending, batch, step_no > 0, snapshot_seq, 1)
-                .await?
-                .is_empty();
+            && !Self::new_chat(
+                &mut txn,
+                pending,
+                batch,
+                step_no > 0,
+                snapshot_seq,
+                1,
+                attention,
+            )
+            .await?
+            .is_empty();
         let decisions = if stale { &[] } else { decisions };
         let has_actions = decisions
             .iter()
@@ -394,6 +403,7 @@ impl Inbox {
     pub(crate) async fn continuation(
         &self,
         turn_id: Option<i64>,
+        attention: &crate::config::Attention,
     ) -> Result<Option<Continuation>, sqlx::Error> {
         let row: Option<(i64, i64, i64, bool, bool, bool, bool)> = sqlx::query_as(
             "SELECT turn_id, next_step, attempts, proactive,
@@ -444,6 +454,7 @@ impl Inbox {
                 next_step > 0,
                 batch.last().map_or(id, |e| e.seq),
                 usize::MAX,
+                attention,
             )
             .await?
         } else {

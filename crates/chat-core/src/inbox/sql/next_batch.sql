@@ -27,8 +27,9 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
     FROM available_rooms r CROSS JOIN pending_inputs p USING(client_id,account,room)
     CROSS JOIN events e ON e.seq=p.seq
     LEFT JOIN conversation_attention a ON a.client_id=p.client_id AND a.account=p.account AND a.conversation=p.room
-    WHERE p.kind NOT IN ('message','interaction') OR p.delivery='immediate'
-       OR NOT EXISTS (SELECT 1 FROM busy_rooms b WHERE b.client_id=p.client_id AND b.account=p.account AND b.room=p.room)
+    WHERE (?7 OR p.conversation_kind IS NOT 'group' OR p.hint<>'background')
+      AND (p.kind NOT IN ('message','interaction') OR p.delivery='immediate'
+       OR NOT EXISTS (SELECT 1 FROM busy_rooms b WHERE b.client_id=p.client_id AND b.account=p.account AND b.room=p.room))
 ), room_windows AS MATERIALIZED (
     -- One summary per room, only for chat that can wait. Use the latest
     -- sequence for the quiet-time policy even when timestamps are out of order.
@@ -47,7 +48,7 @@ WITH eligible_rooms(client_id, account, room) AS MATERIALIZED (
     LEFT JOIN pending_inputs last ON last.seq=s.latest
 )
 SELECT seq,focused,watched,batchable FROM candidates
-WHERE (?7 OR conversation_kind IS NOT 'group' OR hint<>'background') AND (?2 OR focused OR watched OR hint IN ('wake','interactive'))
+WHERE (?2 OR focused OR watched OR hint IN ('wake','interactive'))
   AND (NOT batchable OR batch_size>=32 OR received_ms=0
       OR min(last_ms+quiet_time,received_ms+?5)<=CAST(unixepoch('subsec')*1000 AS INTEGER))
 ORDER BY CASE WHEN NOT batchable AND hint IN ('wake','interactive') THEN 0

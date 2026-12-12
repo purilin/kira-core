@@ -25,6 +25,7 @@ impl Inbox {
         has_exchanges: bool,
         snapshot_seq: i64,
         limit: usize,
+        attention: &Attention,
     ) -> Result<Vec<PendingEvent>, sqlx::Error> {
         // An immediate UI interaction is self-contained. A chat message
         // running a tool can still accept conversational clarifications
@@ -45,8 +46,10 @@ impl Inbox {
             "SELECT e.seq, e.client_id, e.projected_payload, e.received_ms
              FROM pending_inputs p CROSS JOIN events_model_projection e ON e.seq=p.seq
              WHERE p.client_id=?1 AND p.account=?2 AND p.room=?3
+               AND (?7 OR p.conversation_kind IS NOT 'group' OR p.hint<>'background')
                AND p.seq > ?4 AND p.delivery IS NOT 'immediate' AND p.kind IN ('message','interaction')
                AND EXISTS (SELECT 1 FROM pending_inputs n WHERE n.client_id=?1 AND n.account=?2 AND n.room=?3
+                     AND (?7 OR n.conversation_kind IS NOT 'group' OR n.hint<>'background')
                      AND n.seq > ?6 AND n.delivery IS NOT 'immediate' AND n.kind IN ('message','interaction'))
              ORDER BY p.seq LIMIT ?5",
         )
@@ -56,6 +59,7 @@ impl Inbox {
         .bind(last)
         .bind(limit.min(MAX_BATCH - batch.len()) as i64)
         .bind(snapshot_seq)
+        .bind(attention.group_observation_calls_per_day > 0)
         .fetch_all(conn)
         .await?;
         let mut additions = Vec::new();
@@ -84,6 +88,7 @@ impl Inbox {
         &self,
         trigger: &PendingEvent,
         batch: &[PendingEvent],
+        attention: &Attention,
     ) -> Result<bool, sqlx::Error> {
         let mut conn = self.0.acquire().await?;
         Ok(!Self::new_chat(
@@ -93,6 +98,7 @@ impl Inbox {
             true,
             batch.last().map_or(trigger.seq, |e| e.seq),
             1,
+            attention,
         )
         .await?
         .is_empty())
@@ -109,6 +115,8 @@ impl Inbox {
         }
         // Ordinary polls only need a WAL read snapshot, even with group sleep enabled.
         let cap = options.group_observation_calls_per_day;
+        // Discard only scheduling work. Explicit wakes reconstruct a short
+        // history from events, even if this bounded cleanup is still catching up.
         if cap == 0 {
             const DROP_SQL: &str = "FROM pending_inputs WHERE conversation_kind='group' AND hint='background' AND kind IN ('message','interaction') LIMIT 512";
             static CHECK: std::sync::LazyLock<String> =
@@ -157,6 +165,7 @@ impl Inbox {
                     .bind(&trigger.event.conversation)
                     .bind(seq)
                     .bind(options.legacy_message_delivery == LegacyDelivery::Conversational)
+                    .bind(cap > 0)
                     .fetch_all(&mut *txn)
                     .await?;
             rows.into_iter()
@@ -267,7 +276,8 @@ mod tests {
                 &chosen.entries,
                 false,
                 chosen.snapshot_seq,
-                32
+                32,
+                &options
             )
             .await
             .unwrap()
@@ -303,7 +313,7 @@ mod tests {
             .unwrap();
         assert!(
             !inbox
-                .has_new_chat(&selected.trigger, &selected.entries)
+                .has_new_chat(&selected.trigger, &selected.entries, &Attention::default())
                 .await
                 .unwrap()
         );
@@ -314,7 +324,8 @@ mod tests {
                 &selected.entries,
                 true,
                 selected.snapshot_seq,
-                31
+                31,
+                &Attention::default()
             )
             .await
             .unwrap()

@@ -307,3 +307,86 @@ async fn wake_only_group_skips_background_and_keeps_explicit_wakes() {
         0
     );
 }
+
+#[tokio::test]
+async fn wake_only_group_reads_chatter_as_history_without_authority_or_extra_calls() {
+    fn group(id: &str, hint: &str, role: &str) -> Event {
+        serde_json::from_value(json!({
+            "account":"bot","conversation":"room","conversation_kind":"group",
+            "kind":"message","actor":role,"actor_name":format!("speaker-{role}"),
+            "external_event_id":id,"hint":hint,"delivery":"conversational",
+            "authz":{"revision":"r1","role":role},"content":{"text":id}
+        }))
+        .unwrap()
+    }
+    struct Reader(Inbox, Mutex<Vec<String>>);
+    impl ModelDriver for Reader {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn step_with_context(
+            &self,
+            ctx: &chat_core::context::TurnContext<'_>,
+        ) -> Result<ModelStep, String> {
+            let id = ctx.trigger.external_event_id.as_str();
+            self.1.lock().unwrap().push(id.to_owned());
+            assert_eq!(ctx.unread.len(), 1);
+            assert_eq!(ctx.unread[0].actor, "admin");
+            let texts: Vec<_> = ctx
+                .history
+                .iter()
+                .filter(|e| e.role == "participant")
+                .map(|e| e.content["content"]["text"].as_str().unwrap())
+                .collect();
+            match id {
+                "wake" => {
+                    assert_eq!(texts, ["about pottery", "blue glaze"]);
+                    assert_eq!(ctx.history[0].content["actor_name"], "speaker-guest");
+                    // This arrives during inference. It may inform a later wake,
+                    // but must not invalidate the answer currently being written.
+                    self.0
+                        .publish("ws", &group("later chatter", "background", "admin"))
+                        .await
+                        .unwrap();
+                }
+                "interactive" => assert_eq!(
+                    texts,
+                    ["about pottery", "blue glaze", "wake", "later chatter"]
+                ),
+                _ => panic!("background input must not initiate inference"),
+            }
+            Ok(send("a reply"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("state.db")).await.unwrap();
+    let cfg = chat_core::config::Config::parse("[attention]\ngroup_observation_calls_per_day=0\ngroup_quiet_ms=0\npace_replies=false\n[budget]\nproactive_cloud_calls_per_day=5").unwrap();
+    let reader = Reader(db.clone(), Mutex::default());
+    let run = || {
+        run_with_catalog(
+            &db,
+            &reader,
+            &cfg.budget,
+            (&cfg.turn, &cfg.attention),
+            ("test", true),
+            &Available,
+            |_| async { ActionStatus::Succeeded },
+        )
+    };
+    db.publish("ws", &group("about pottery", "background", "guest"))
+        .await
+        .unwrap();
+    assert_eq!(run().await.unwrap(), TurnOutcome::Idle);
+    assert!(db.pending(1).await.unwrap().is_empty());
+    db.publish("ws", &group("blue glaze", "background", "guest"))
+        .await
+        .unwrap();
+    for hint in ["wake", "interactive"] {
+        db.publish("ws", &group(hint, hint, "admin")).await.unwrap();
+        assert_eq!(run().await.unwrap(), TurnOutcome::ActionRecorded);
+    }
+    assert_eq!(*reader.1.lock().unwrap(), ["wake", "interactive"]);
+    let usage = db.runtime_status("test", &cfg).await.unwrap();
+    assert_eq!(usage["group_observation"]["used"], 0);
+    assert_eq!(usage["proactive"]["used"], 0);
+}

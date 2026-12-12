@@ -37,7 +37,7 @@ pub(crate) struct StepCommit<'a> {
     pub attempts: usize,
     pub can_refresh: bool,
     pub refreshed: bool,
-    pub group_sleep_minutes: u32,
+    pub attention: &'a Attention,
     pub snapshot_seq: i64,
     pub proactive: bool,
     pub keep_focus: bool,
@@ -507,42 +507,45 @@ where
     }
     let selection_guard = inbox.select_room().await;
     let mut route = None;
-    let mut turn =
-        if let Some(active) = inbox.continuation(None).await.map_err(|e| e.to_string())? {
-            active
-        } else {
-            let proactive_due = proactive_due && budget.proactive_cloud_calls_per_day > 0;
-            let Some(selected) = inbox
-                .next_for_turn(proactive_due, settings.1)
-                .await
-                .map_err(|e| e.to_string())?
-            else {
-                return Ok(TurnOutcome::Idle);
-            };
-            let decision = DefaultAttention::decide(selected.candidate, proactive_due);
-            if decision == Decision::Wait {
-                return Ok(TurnOutcome::Idle);
-            }
-            route = Some(ReadRoute {
-                reason: selected.candidate.reason(selected.trigger.event.hint),
-                delivery: if selected.batchable {
-                    "conversational"
-                } else {
-                    "immediate"
-                },
-            });
-            Continuation {
-                trigger: selected.trigger,
-                batch: selected.entries,
-                proactive: decision == Decision::Proactive,
-                exchanges: Vec::new(),
-                attempts: 0,
-                has_actions: false,
-                committed_inputs: 0,
-                refreshed: false,
-                snapshot_seq: selected.snapshot_seq,
-            }
+    let mut turn = if let Some(active) = inbox
+        .continuation(None, settings.1)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        active
+    } else {
+        let proactive_due = proactive_due && budget.proactive_cloud_calls_per_day > 0;
+        let Some(selected) = inbox
+            .next_for_turn(proactive_due, settings.1)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(TurnOutcome::Idle);
         };
+        let decision = DefaultAttention::decide(selected.candidate, proactive_due);
+        if decision == Decision::Wait {
+            return Ok(TurnOutcome::Idle);
+        }
+        route = Some(ReadRoute {
+            reason: selected.candidate.reason(selected.trigger.event.hint),
+            delivery: if selected.batchable {
+                "conversational"
+            } else {
+                "immediate"
+            },
+        });
+        Continuation {
+            trigger: selected.trigger,
+            batch: selected.entries,
+            proactive: decision == Decision::Proactive,
+            exchanges: Vec::new(),
+            attempts: 0,
+            has_actions: false,
+            committed_inputs: 0,
+            refreshed: false,
+            snapshot_seq: selected.snapshot_seq,
+        }
+    };
     let scope = Scope {
         client_id: turn.trigger.client_id.clone(),
         account: turn.trigger.event.account.clone(),
@@ -581,7 +584,7 @@ where
         // Rebuild every input derived from the unread batch, including the tool
         // catalog, result authorization, memory dependencies and media metadata.
         turn = inbox
-            .continuation(Some(id))
+            .continuation(Some(id), settings.1)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "refreshed turn unavailable".to_owned())?;
@@ -628,7 +631,13 @@ where
     }
     let timezone = catalog_for.timezone();
     let mut recent = inbox
-        .recent_context(&pending, &timezone, config.turn, !proactive)
+        .recent_context(
+            &pending,
+            &timezone,
+            config.turn,
+            !proactive,
+            config.attention,
+        )
         .await
         .map_err(|e| e.to_string())?;
     if crate::context::repeating_opening(&recent) {
@@ -1147,7 +1156,7 @@ where
                                 attempts,
                                 can_refresh: false,
                                 refreshed,
-                                group_sleep_minutes: config.attention.group_sleep_minutes,
+                                attention: config.attention,
                                 snapshot_seq,
                                 proactive,
                                 keep_focus: false,
@@ -1362,7 +1371,7 @@ where
                             Some(crate::event::Delivery::Immediate)
                         ),
                     refreshed,
-                    group_sleep_minutes: config.attention.group_sleep_minutes,
+                    attention: config.attention,
                     snapshot_seq,
                     proactive,
                     keep_focus: !proactive
@@ -1403,7 +1412,7 @@ where
         }
         if !refreshed
             && inbox
-                .has_new_chat(&pending, &batch)
+                .has_new_chat(&pending, &batch, config.attention)
                 .await
                 .map_err(|e| e.to_string())?
         {

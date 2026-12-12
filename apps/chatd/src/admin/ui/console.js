@@ -124,7 +124,7 @@ const descriptions = {
   "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
   "attention.wake_keywords": ["群聊唤醒词", "每行一个关键词。群聊正文包含关键词时会唤醒，英文匹配忽略大小写。留空关闭。"],
-  "attention.group_observation_calls_per_day": ["每日群聊巡检上限", "计入主动额度。建议为私聊留出余量。0 只响应明确唤醒或互动，忽略群内自动聚焦。", 0],
+  "attention.group_observation_calls_per_day": ["每日群聊巡检上限", "计入主动额度。建议为私聊留出余量。0 不主动巡检，明确唤醒或互动时仍会参考同群前 5 分钟的近期消息。", 0],
   "attention.group_sleep_minutes": ["活跃群休眠时长", "分钟。她连续略过活跃群时暂时休眠。设为 0 可关闭。", 0],
   "attention.max_batch_wait_ms": ["最长合批等待", "毫秒。不能小于任一静默窗口。", 1],
   "attention.background_check_interval_secs": ["后台检查间隔", "秒。后台主动检查的最小间隔。", 1],
@@ -403,7 +403,7 @@ function timeSpan(ms) {
 function deliveryHint(room, mode, get = path => state.config.effective[path]) {
   if (mode === "immediate") return "逐次处理，跳过合批和模拟打字。";
   if (mode === "background") {
-    if (!get("attention.group_observation_calls_per_day")) return "群聊后台处理已关闭，可用 @Kira 唤醒。";
+    if (!get("attention.group_observation_calls_per_day")) return "不主动巡检。@Kira 时会参考同群前 5 分钟的近期消息。";
     if (!get("budget.proactive_cloud_calls_per_day")) return "主动额度为 0，巡检关闭。关注、聚焦或 @ 仍可触发。";
     const interval = get("attention.background_check_interval_secs");
     return "可由关注或聚焦触发，巡检间隔至少 "+(interval%60 ? interval+" 秒" : interval/60+" 分钟")+"。";

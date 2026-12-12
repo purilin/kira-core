@@ -585,7 +585,13 @@ mod pacing_tests {
             "kind":"message","hint":"interactive","content":{}
         })).unwrap();
         inbox.publish("client", &event).await.unwrap();
-        assert!(inbox.continuation(None).await.unwrap().is_none());
+        assert!(
+            inbox
+                .continuation(None, &Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let write_lock = inbox.0.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let writer = inbox.clone();
@@ -607,7 +613,11 @@ mod pacing_tests {
         assert_eq!(inbox.expire_action_claims().await.unwrap(), 1);
         reply.await.unwrap();
 
-        let resumed = inbox.continuation(Some(turn)).await.unwrap().unwrap();
+        let resumed = inbox
+            .continuation(Some(turn), &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(resumed.exchanges[0].results[0]["data"]["value"], 42);
         assert_eq!(resumed.batch[1].event.external_event_id, "followup");
         let (abandoned_turn, abandoned_action) = ids[1];
@@ -616,12 +626,18 @@ mod pacing_tests {
             .await
             .unwrap();
         let resumed = inbox
-            .continuation(Some(abandoned_turn))
+            .continuation(Some(abandoned_turn), &Default::default())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(resumed.exchanges[0].results[0]["status"], "unknown");
-        assert!(inbox.continuation(Some(ids[2].0)).await.unwrap().is_none());
+        assert!(
+            inbox
+                .continuation(Some(ids[2].0), &Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

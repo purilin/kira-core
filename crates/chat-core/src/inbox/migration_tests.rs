@@ -126,7 +126,7 @@ async fn room_index_backfills_processing_order_and_survives_new_turns() {
         ..Default::default()
     };
     let recent = inbox
-        .recent_context(&current, "UTC", &opts, false)
+        .recent_context(&current, "UTC", &opts, false, &Default::default())
         .await
         .unwrap();
     assert_eq!(

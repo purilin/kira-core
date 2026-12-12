@@ -9,8 +9,9 @@ impl Inbox {
         timezone: &str,
         settings: &crate::config::Turn,
         recover: bool,
+        attention: &crate::config::Attention,
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
+        let mut rows: Vec<(i64, i64, String)> = sqlx::query_as(
             // Only project the last N participant entries and intervening actions.
             // Synthetic contact events contribute outgoing messages but cannot
             // count towards the N-entry cutoff. Position is processing order.
@@ -29,7 +30,7 @@ impl Inbox {
                     ORDER BY t.rowid DESC LIMIT 1 OFFSET (?5-1)
                   ),0)
              ), timeline AS (
-                 SELECT position, 0 AS outgoing, 0 AS step_no, 0 AS ordinal,
+                 SELECT position, seq AS anchor, 0 AS outgoing, 0 AS step_no, 0 AS ordinal,
                     CASE WHEN ?6 AND received_ms>=?7 AND seq<?4
                         AND payload ->> '$.conversation_kind'='direct' AND payload ->> '$.actor'=?8
                         AND payload ->> '$.kind' IN ('message','message.edit')
@@ -45,19 +46,19 @@ impl Inbox {
                  FROM scoped_events
                  WHERE NOT EXISTS (SELECT 1 FROM contact_claims c WHERE c.event_seq=scoped_events.turn_id)
                  UNION ALL
-                 SELECT s.position, 1, a.step_no, a.ordinal, json_set(a.payload, '$.completed_ms', a.completed_ms, '$.status', a.status, '$.sent', json(a.result_data))
-                 FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s
+                 SELECT s.position, s.anchor, 1, a.step_no, a.ordinal, json_set(a.payload, '$.completed_ms', a.completed_ms, '$.status', a.status, '$.sent', json(a.result_data))
+                 FROM (SELECT max(position) AS position, max(seq) AS anchor, turn_id FROM scoped_events GROUP BY turn_id) s
                  CROSS JOIN actions a ON a.event_seq = s.turn_id
                  WHERE a.status IN ('succeeded','pending','in_flight','rejected','unknown') AND json_extract(a.payload, '$.tool') IS NULL
                  UNION ALL
-                 SELECT s.position, 2, a.step_no, a.ordinal,
+                 SELECT s.position, s.anchor, 2, a.step_no, a.ordinal,
                      json_object('capability',json_extract(a.payload, '$.tool'),'status',a.status,
                          'account',json_extract(a.payload, '$.account'),
                          'conversation',json_extract(a.payload, '$.conversation'),
                          'data', CASE WHEN length(a.result_data) <= 2048 AND (
                             json_extract(a.payload, '$.client_id') LIKE 'plugin:%'
                             OR g.tool IS NOT NULL OR local.tool IS NOT NULL) THEN json(a.result_data) END)
-                 FROM (SELECT max(position) AS position, turn_id FROM scoped_events GROUP BY turn_id) s
+                 FROM (SELECT max(position) AS position, max(seq) AS anchor, turn_id FROM scoped_events GROUP BY turn_id) s
                  CROSS JOIN actions a ON a.event_seq = s.turn_id
                  LEFT JOIN tool_grants g ON g.from_client = ?1 AND g.from_account = ?2 AND g.from_conversation = ?3
                     AND g.to_client = json_extract(a.payload, '$.client_id')
@@ -72,7 +73,7 @@ impl Inbox {
                     AND a.status NOT IN ('pending','in_flight')
                     AND (json_extract(a.payload, '$.client_id') LIKE 'plugin:%' OR g.tool IS NOT NULL OR local.tool IS NOT NULL)
              )
-             SELECT outgoing, payload FROM timeline ORDER BY position DESC, step_no DESC, ordinal DESC, outgoing DESC LIMIT ?5",
+             SELECT anchor, outgoing, payload FROM timeline ORDER BY position DESC, step_no DESC, ordinal DESC, outgoing DESC LIMIT ?5",
         ).bind(&current.client_id).bind(&current.event.account).bind(&current.event.conversation).bind(current.seq).bind(settings.history_items)
             .bind(recover && current.event.conversation_options.conversation_kind == Some(crate::event::ConversationKind::Direct)
                 && !matches!(current.event.conversation_options.delivery, Some(crate::event::Delivery::Immediate))
@@ -80,9 +81,42 @@ impl Inbox {
             .bind(jiff::Timestamp::now().as_millisecond() - 120_000)
             .bind(&current.event.actor)
             .fetch_all(&self.0).await?;
+        // Background entries are history only. Never make their senders
+        // principals for this turn, or mark them as handled/model_seen.
+        if attention.group_observation_calls_per_day == 0
+            && current.event.conversation_options.conversation_kind
+                == Some(crate::event::ConversationKind::Group)
+            && current.event.is_conversational_event()
+            && matches!(
+                current.event.hint,
+                crate::event::Hint::Wake | crate::event::Hint::Interactive
+            )
+            && let Some(received) = current.event.conversation_options.received_ms
+        {
+            let background: Vec<(i64, String)> =
+                sqlx::query_as(include_str!("sql/group_wake_context.sql"))
+                    .bind(&current.client_id)
+                    .bind(&current.event.account)
+                    .bind(&current.event.conversation)
+                    .bind(current.seq)
+                    .bind(settings.history_items)
+                    .bind(received)
+                    .fetch_all(&self.0)
+                    .await?;
+            // Preserve the processing order of actual turns, including replies
+            // and tool results. Insert only the missing participant entries.
+            for (seq, payload) in background {
+                let index = rows
+                    .iter()
+                    .position(|(anchor, _, _)| *anchor < seq)
+                    .unwrap_or(rows.len());
+                rows.insert(index, (seq, 0, payload));
+            }
+            rows.truncate(settings.history_items as usize);
+        }
         let mut remaining = settings.history_bytes;
         let mut history = Vec::new();
-        for (outgoing, payload) in rows {
+        for (_, outgoing, payload) in rows {
             let content = if payload.len() <= remaining {
                 remaining -= payload.len();
                 serde_json::from_str::<Value>(&payload)
@@ -335,5 +369,122 @@ impl Inbox {
                     AND json_extract(r.payload,'$.conversation')=?3
                     AND r.payload ->> '$.kind'='message.retract' AND r.payload ->> '$.relates_to'=?4)
         )").bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(id).fetch_one(&self.0).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        catalog::Scope,
+        config::{Attention, Turn},
+        event::Event,
+    };
+    use serde_json::json;
+
+    fn chat(id: &str) -> Event {
+        serde_json::from_value(json!({
+            "kind":"message","conversation_kind":"group","conversation":"room","account":"bot",
+            "external_event_id":id,"actor":id,"content":{"text":id}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn group_background_is_bounded_scoped_and_respects_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("room.db")).await.unwrap();
+        let scope = Scope {
+            client_id: "app".into(),
+            account: "bot".into(),
+            conversation: "room".into(),
+        };
+        db.publish("app", &chat("before block")).await.unwrap();
+        db.set_conversation_blocked(&scope, true).await.unwrap();
+        db.publish("app", &chat("while blocked")).await.unwrap();
+        db.set_conversation_blocked(&scope, false).await.unwrap();
+
+        let old = db.publish("app", &chat("expired")).await.unwrap();
+        db.publish("app", &chat("first")).await.unwrap();
+        db.publish("app", &chat("withdrawn")).await.unwrap();
+        let mut retract = chat("retraction");
+        retract.kind = "message.retract".into();
+        retract.conversation_options.relates_to = Some("withdrawn".into());
+        db.publish("app", &retract).await.unwrap();
+        let hidden = db.publish("app", &chat("forgotten")).await.unwrap();
+        sqlx::query("INSERT INTO memory_suppressions(client_id,account,conversation,actor,topic_key,through_seq)
+            VALUES ('app','bot','room','forgotten','*',?)")
+            .bind(hidden.seq).execute(&db.0).await.unwrap();
+        db.publish("other", &chat("other platform")).await.unwrap();
+        let mut other = chat("other account");
+        other.account = "other".into();
+        db.publish("app", &other).await.unwrap();
+        let mut other = chat("other room");
+        other.conversation = "other".into();
+        db.publish("app", &other).await.unwrap();
+        let mut last = chat("last");
+        last.kind = "interaction".into();
+        db.publish("app", &last).await.unwrap();
+        let mut wake = chat("wake");
+        wake.hint = crate::event::Hint::Wake;
+        let seq = db.publish("app", &wake).await.unwrap().seq;
+        db.publish("app", &chat("after wake")).await.unwrap();
+        let mut current = db
+            .pending(32)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.seq == seq)
+            .unwrap();
+        let received = current.event.conversation_options.received_ms.unwrap();
+        sqlx::query("UPDATE events SET received_ms=? WHERE seq=?")
+            .bind(received - 300001)
+            .bind(old.seq)
+            .execute(&db.0)
+            .await
+            .unwrap();
+        let attention = Attention {
+            group_observation_calls_per_day: 0,
+            ..Default::default()
+        };
+        let mut settings = Turn {
+            history_items: 32,
+            ..Default::default()
+        };
+        let recent = db
+            .recent_context(&current, "UTC", &settings, true, &attention)
+            .await
+            .unwrap();
+        let ids: Vec<_> = recent
+            .iter()
+            .map(|h| h.content["external_event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["first", "last"]);
+        assert!(
+            recent
+                .iter()
+                .all(|h| h.role == "participant" && h.content["background_context"] == true)
+        );
+        assert!(
+            db.recent_context(&current, "UTC", &settings, true, &Attention::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        settings.history_items = 1;
+        let recent = db
+            .recent_context(&current, "UTC", &settings, true, &attention)
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].content["external_event_id"], "last");
+        current.event.conversation_options.conversation_kind =
+            Some(crate::event::ConversationKind::Direct);
+        assert!(
+            db.recent_context(&current, "UTC", &settings, true, &attention)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -82,7 +82,7 @@ pace_replies = true
 group_quiet_ms = 3000
 # 活跃群被连续三次略过后休眠多久。0 关闭自动休眠。
 group_sleep_minutes = 15
-# 群聊巡检占用主动额度的上限。0 仅响应显式唤醒和互动。
+# 群聊巡检占用主动额度的上限。0 不主动巡检，显式唤醒或互动时仍会参考同群前 5 分钟的近期消息。
 group_observation_calls_per_day = 20
 # 群聊唤醒词，英文匹配忽略大小写。留空关闭。
 wake_keywords = []
