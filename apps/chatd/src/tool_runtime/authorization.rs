@@ -254,12 +254,11 @@ impl ToolRuntime {
         };
         let actual_target = if transfer.is_some() { &origin } else { &target };
         let platform_operation = transfer.map_or(tool, |(operation, _)| operation);
-        let (Ok(origin_managed), Ok(target_managed)) = (
-            self.inbox.adapter_roles_required(&origin.client_id).await,
-            self.inbox
-                .adapter_roles_required(&actual_target.client_id)
-                .await,
-        ) else {
+        let Ok((origin_managed, target_managed)) = self
+            .inbox
+            .route_roles_required(&origin.client_id, &actual_target.client_id)
+            .await
+        else {
             return false;
         };
         // A queued reply may outlive its original platform connection.

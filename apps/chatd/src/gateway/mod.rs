@@ -355,7 +355,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     // Apply the durable declaration in the same order as session replacement.
     let registration = gateway.registrations.lock().await;
     // A token can be rotated after the HTTP upgrade but before hello.
-    if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(id)) if id == client)
+    if !gateway.inbox.authenticates_client(&client, &digest).await
         || (roles && gateway.inbox.require_adapter_roles(&client).await.is_err())
     {
         return;
@@ -464,7 +464,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 }
                 _ = timer.tick() => {
                     if last_rx.elapsed() >= Duration::from_secs(60)
-                        || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
+                        || !gateway.inbox.authenticates_client(&client, &digest).await
                         || !write_frame(&mut socket,Message::Ping(Default::default())).await {
                         break;
                     }
@@ -474,7 +474,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 }
                 Some(query) = config_rx.recv(), if config_ack.is_some() => {
                     if query.response.is_closed() {continue;}
-                    if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(id)) if id == client)
+                    if !gateway.inbox.authenticates_client(&client, &digest).await
                         || gateway.platforms.current(&client,session).await.is_none() {break;}
                     if query.response.is_closed() {continue;}
                     if !send(&mut socket,query.frame).await {break;}
@@ -493,7 +493,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     let Some(Dispatch { action, completion, upload, deadline }) = outbound else { break };
                     if completion.is_closed() { continue; }
                     if !accounts.contains(&action.account)
-                        || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
+                        || !gateway.inbox.authenticates_client(&client, &digest).await
                         || gateway.platforms.current(&client, session).await.is_none() {
                         let _ = completion.send(ActionStatus::Rejected);
                         continue;
@@ -581,7 +581,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     }
                     if uploads.len() >= MAX_IMAGES_PER_TURN
                         || !accounts.contains(&dispatch.request.scope.account)
-                        || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
+                        || !gateway.inbox.authenticates_client(&client, &digest).await
                         || gateway.platforms.current(&client, session).await.is_none_or(|current| {
                             dispatch.authority.as_ref().is_some_and(|auth| !current.accepts_media_authority(&dispatch.request.scope, auth))
                         })
@@ -654,10 +654,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             Ok(Frame::MediaEnd { request_id }) if media.enabled() => {
                                 if let Some(upload) = uploads.remove(&request_id) {
                                     let active = gateway.platforms.current(&client, session).await;
-                                    if active.is_some() && matches!(
-                                        gateway.inbox.authenticate(&digest).await,
-                                        Ok(Some(_))
-                                    ) {
+                                    if active.is_some() && gateway.inbox.authenticates_client(&client, &digest).await {
                                         upload.end();
                                     } else {
                                         upload.fail(ImageStatus::Unavailable);
@@ -805,9 +802,7 @@ async fn handle_event(
     let Some(_active_session) = gateway.platforms.current(client, session).await else {
         return event_error("forbidden", Some(&event.external_event_id));
     };
-    if !matches!(gateway.inbox.authenticate(digest).await, Ok(Some(_)))
-        || !accounts.contains(&event.account)
-    {
+    if !accounts.contains(&event.account) {
         return event_error("forbidden", Some(&event.external_event_id));
     }
     if client == WEB_CLIENT && !matches!(event.conversation.as_str(), "direct" | "group") {
@@ -836,7 +831,13 @@ async fn handle_event(
         event.matches_wake_keyword(&gateway.settings.borrow().attention.wake_keywords);
     let hint = if keyword_wake {
         Some(Hint::Wake)
+    } else if gateway.plugins.iter().next().is_none() {
+        None
     } else {
+        // Only installed plugins see events before the atomic inbox check.
+        if !gateway.inbox.authenticates_client(client, digest).await {
+            return event_error("forbidden", Some(&event.external_event_id));
+        }
         gateway.plugins.attention_hint(event)
     };
     let event = if let Some(hint) = hint {
@@ -850,8 +851,13 @@ async fn handle_event(
     } else {
         event
     };
-    match gateway.inbox.publish(client, event).await {
-        Ok(receipt) => {
+    match gateway
+        .inbox
+        .publish_authenticated(client, digest, event)
+        .await
+    {
+        Ok(None) => event_error("forbidden", Some(&event.external_event_id)),
+        Ok(Some(receipt)) => {
             json!({"type":"receipt","seq":receipt.seq,"external_event_id":event.external_event_id})
         }
         Err(error) => {

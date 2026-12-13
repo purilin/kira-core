@@ -296,12 +296,17 @@ impl Inbox {
         after: i64,
     ) -> Result<(Option<i64>, Vec<Value>), sqlx::Error> {
         let mut txn = self.0.begin().await?;
-        let (oldest, latest): (Option<i64>, Option<i64>) =
-            sqlx::query_as("SELECT min(id),max(id) FROM admin_events")
-                .fetch_one(&mut *txn)
-                .await?;
-        if oldest.is_some_and(|id| after != 0 && after < id - 1) || after > latest.unwrap_or(0) {
-            return Ok((Some(latest.unwrap_or(0)), Vec::new()));
+        // SQLite can seek to either end of the rowid tree for one aggregate
+        // per SELECT. Combining both in one SELECT scans the entire window.
+        let (oldest, latest): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT min(id) FROM admin_events), (SELECT max(id) FROM admin_events)",
+        )
+        .fetch_one(&mut *txn)
+        .await?;
+        let latest = latest.unwrap_or(0);
+        if after >= latest || oldest.is_some_and(|id| after != 0 && after < id - 1) {
+            txn.commit().await?;
+            return Ok(((after != latest).then_some(latest), Vec::new()));
         }
         type ChangeRow = (i64, String, Option<i64>, String, i64);
         let rows: Vec<ChangeRow> = sqlx::query_as(

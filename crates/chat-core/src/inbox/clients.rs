@@ -84,6 +84,10 @@ impl Inbox {
             .await
     }
 
+    pub async fn authenticates_client(&self, client: &str, digest: &str) -> bool {
+        matches!(self.authenticate(digest).await, Ok(Some(id)) if id == client)
+    }
+
     pub async fn client_label(&self, id: &str) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_scalar("SELECT label FROM clients WHERE id = ?")
             .bind(id)
@@ -227,6 +231,26 @@ impl Inbox {
             .execute(&self.0)
             .await?;
         Ok(())
+    }
+
+    /// Read both ends of a queued action from the same SQLite snapshot.
+    pub async fn route_roles_required(
+        &self,
+        origin: &str,
+        target: &str,
+    ) -> Result<(bool, bool), sqlx::Error> {
+        if origin == target {
+            let required = self.adapter_roles_required(origin).await?;
+            return Ok((required, required));
+        }
+        sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM role_adapters WHERE client_id=?),
+                    EXISTS(SELECT 1 FROM role_adapters WHERE client_id=?)",
+        )
+        .bind(origin)
+        .bind(target)
+        .fetch_one(&self.0)
+        .await
     }
 
     pub async fn adapter_roles_required(&self, client_id: &str) -> Result<bool, sqlx::Error> {

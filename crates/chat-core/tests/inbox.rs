@@ -573,3 +573,44 @@ async fn concurrent_first_use_of_search_index_keeps_all_receipts() {
     }
     assert_eq!(db.pending(100).await.unwrap().len(), 96);
 }
+
+#[tokio::test]
+async fn adapter_replay_and_new_events_require_current_client_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.sqlite3");
+    let inbox = Inbox::open(&file).await.unwrap();
+    let cli = Inbox::open(&file).await.unwrap();
+    cli.issue("a", "adapter", "old").await.unwrap();
+    let e = event("account");
+    let send = |digest| inbox.publish_authenticated("a", digest, &e);
+    let first = send("old").await.unwrap().unwrap();
+    cli.change_client_token("a", Some("new")).await.unwrap();
+    cli.issue("b", "other", "old").await.unwrap();
+    assert_eq!(send("old").await.unwrap(), None);
+    assert_eq!(send("new").await.unwrap(), Some(first));
+    assert!(cli.revoke("adapter").await.unwrap());
+    assert_eq!(send("new").await.unwrap(), None);
+    assert_eq!(
+        inbox
+            .publish_authenticated("a", "new", &event("second"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(inbox.pending(10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn route_role_requirements_follow_each_adapter_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = Inbox::open(&dir.path().join("roles.db")).await.unwrap();
+    inbox.issue("a", "first", "one").await.unwrap();
+    inbox.issue("b", "second", "two").await.unwrap();
+    inbox.require_adapter_roles("a").await.unwrap();
+    let roles = |from, to| inbox.route_roles_required(from, to);
+    assert_eq!(roles("a", "a").await.unwrap(), (true, true));
+    assert_eq!(roles("a", "b").await.unwrap(), (true, false));
+    assert_eq!(roles("b", "a").await.unwrap(), (false, true));
+    assert!(inbox.revoke("first").await.unwrap());
+    assert_eq!(roles("a", "b").await.unwrap(), (false, false));
+}

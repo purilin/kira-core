@@ -2,6 +2,26 @@ use super::{Inbox, SqliteConnectOptions, SqlitePool};
 use serde_json::{Value, json};
 use std::path::Path;
 
+// Unit tests use isolated files, but only need to build the empty schema
+// once per test process. Existing files and integration tests use normal open.
+pub(super) async fn seed_new_test_database(path: &Path) -> Result<(), sqlx::Error> {
+    use sqlx::Connection;
+    use std::io::Write;
+    static EMPTY: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
+    if path.exists() || path == Path::new(":memory:") {
+        return Ok(());
+    }
+    let bytes = EMPTY
+        .get_or_try_init(|| async {
+            let mut db = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
+            super::schema::migrate(&mut db).await?;
+            Ok::<_, sqlx::Error>(db.serialize(None).await?.to_vec())
+        })
+        .await?;
+    std::fs::File::create_new(path)?.write_all(bytes)?;
+    Ok(())
+}
+
 pub(super) async fn legacy_pool(path: &Path, version: usize) -> SqlitePool {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
@@ -10,18 +30,8 @@ pub(super) async fn legacy_pool(path: &Path, version: usize) -> SqlitePool {
     )
     .await
     .unwrap();
-    let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut files: Vec<_> = std::fs::read_dir(migrations)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
-        .collect();
-    files.sort();
-    for file in &files[..version] {
-        sqlx::raw_sql(&std::fs::read_to_string(file).unwrap())
-            .execute(&pool)
-            .await
-            .unwrap();
+    for sql in &super::schema::MIGRATIONS[..version] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }
     sqlx::query(&format!("PRAGMA user_version={version}"))
         .execute(&pool)
@@ -354,4 +364,62 @@ async fn message_time_index_seeks_existing_receipts_and_keeps_room_filters() {
         .unwrap();
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
     assert_eq!(page["items"][0]["id"], 1);
+}
+
+#[tokio::test]
+async fn v49_admin_cursor_survives_upgrade_retention_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v49.db");
+    let old = legacy_pool(&path, 49).await;
+    sqlx::query(
+        "INSERT INTO admin_events(id,kind,state) VALUES (99,'turn','started'),(100,'turn','done')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let inbox = Inbox::open(&path).await.unwrap();
+    let (reset, rows) = inbox.admin_changes(99).await.unwrap();
+    assert_eq!(reset, None);
+    assert_eq!(rows[0]["id"], 100);
+    assert_eq!(rows[0]["state"], "done");
+    // End on a retention boundary. Only IDs 129 through 4224 remain.
+    sqlx::query(
+        "WITH RECURSIVE n(x) AS (VALUES(101) UNION ALL SELECT x+1 FROM n WHERE x<4224)
+        INSERT INTO admin_events(kind,state) SELECT 'config','changed' FROM n",
+    )
+    .execute(&inbox.0)
+    .await
+    .unwrap();
+    assert_eq!(
+        inbox.admin_changes(100).await.unwrap(),
+        (Some(4224), vec![])
+    );
+    assert_eq!(inbox.admin_changes(128).await.unwrap().1[0]["id"], 129);
+    inbox.close().await;
+
+    let inbox = Inbox::open(&path).await.unwrap();
+    assert_eq!(inbox.admin_changes(4224).await.unwrap(), (None, vec![]));
+    inbox
+        .admin_record_mutation("config", None, true)
+        .await
+        .unwrap();
+    assert_eq!(inbox.admin_changes(4224).await.unwrap().1[0]["id"], 4225);
+}
+
+#[tokio::test]
+async fn future_database_version_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newer.db");
+    let db = legacy_pool(&path, 0).await;
+    sqlx::query("PRAGMA user_version=99999")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    assert!(matches!(
+        Inbox::open(&path).await,
+        Err(sqlx::Error::Protocol(_))
+    ));
 }
