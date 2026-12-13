@@ -233,13 +233,12 @@ impl Inbox {
         .await?;
         // One short-lived topic can stand in for several quotes. Only enabled labels
         // and already observed, shareable evidence participate. No derived record survives.
-        let labels: Vec<(String, String)> = if rows.len() >= 2 {
-            sqlx::query_as("SELECT l.name,a.alias FROM memory_label_aliases a JOIN memory_labels l ON l.id=a.label_id
-                WHERE l.enabled AND length(a.alias)>=2 AND length(l.name)<=48 ORDER BY a.alias LIMIT 512")
-                .fetch_all(&self.0).await?
+        let labels = if rows.len() >= 2 || (query.is_some() && !rows.is_empty()) {
+            self.association_labels().await?
         } else {
             Vec::new()
         };
+        let cue = query.map(|q| super::association::Cue::new(q, &labels));
         const THREAD_MS: i64 = 45 * 60_000;
         let mut candidates = std::collections::BTreeMap::<&str, Vec<(i64, i64)>>::new();
         let mut excerpts = Vec::new();
@@ -298,7 +297,12 @@ impl Inbox {
             .into_iter()
             .filter(|(topic, v)| {
                 v.len() >= 2
-                    && query.is_none_or(|q| q.to_lowercase().contains(&topic.to_lowercase()))
+                    && query.is_none_or(|q| {
+                        q.to_lowercase().contains(&topic.to_lowercase())
+                            || labels.iter().any(|(name, alias)| {
+                                name == topic && q.to_lowercase().contains(alias)
+                            })
+                    })
             })
             .max_by_key(|(_, v)| {
                 v.iter()
@@ -315,12 +319,10 @@ impl Inbox {
                 .extend(sources.iter().map(|(seq, _)| seq));
         }
         for (seq, item) in excerpts {
-            if query.is_some_and(|q| {
-                !super::lookup::experience::related(
-                    q,
-                    item.content["excerpt"].as_str().unwrap_or_default(),
-                )
-            }) {
+            if cue
+                .as_ref()
+                .is_some_and(|c| c.score(item.content["excerpt"].as_str().unwrap_or_default()) == 0)
+            {
                 continue;
             }
             if !dependencies.observations.contains(&seq) {

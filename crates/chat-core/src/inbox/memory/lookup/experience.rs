@@ -10,33 +10,7 @@ use sqlx::{Error, SqliteConnection};
 fn excerpt(text: &str) -> String {
     text.trim().chars().take(96).collect()
 }
-fn keywords(text: &str) -> std::collections::HashSet<String> {
-    let chars: Vec<_> = text.to_lowercase().chars().take(320).collect();
-    chars
-        .windows(4)
-        .filter(|w| w.iter().all(|c| c.is_alphanumeric()))
-        .map(|w| w.iter().collect::<String>())
-        .filter(|s| {
-            !matches!(
-                s.as_str(),
-                "你觉得呢"
-                    | "我不知道"
-                    | "我觉得我"
-                    | "你怎么看"
-                    | "可以吗我"
-                    | "怎么回事"
-                    | "我想问一"
-                    | "想问一下"
-                    | "我想知道"
-                    | "你知道吗"
-            )
-        })
-        .collect()
-}
-pub(crate) fn related(text: &str, other: &str) -> bool {
-    let tokens = keywords(text);
-    !tokens.is_empty() && !tokens.is_disjoint(&keywords(other))
-}
+use super::super::association::Cue;
 const LINKED:&str = "WITH peers AS (
  SELECT linked.* FROM memory_identities here JOIN memory_identities linked USING(person_id)
  WHERE (here.client_id,here.account,here.conversation,here.actor)=(?1,?2,?3,?4)
@@ -53,8 +27,9 @@ const LINKED:&str = "WITH peers AS (
        AND r.seq<?5 ORDER BY r.seq DESC LIMIT 32)
  ORDER BY e.seq DESC LIMIT 24
 )
-SELECT e.seq,e.received_ms,e.payload -> '$.content',
+SELECT e.seq,e.turn_id,e.received_ms,e.payload -> '$.content',
  (SELECT substr(a.payload ->> '$.text',1,96) FROM actions a WHERE a.event_seq=e.turn_id AND a.status='succeeded'
+ AND EXISTS(SELECT 1 FROM searchable_memory_events anchor WHERE anchor.seq=e.turn_id)
  AND a.payload ->> '$.tool' IS NULL AND a.payload ->> '$.client_id'=e.client_id
  AND a.payload ->> '$.account'=e.payload ->> '$.account'
  AND a.payload ->> '$.conversation'=e.payload ->> '$.conversation' ORDER BY a.action_id DESC LIMIT 1),
@@ -63,6 +38,7 @@ SELECT e.seq,e.received_ms,e.payload -> '$.content',
  FROM candidates e ORDER BY e.seq DESC";
 
 type LinkedRow = (
+    i64,
     i64,
     i64,
     String,
@@ -100,7 +76,22 @@ impl Inbox {
         ]) && cue(&[
             "干", "做", "忙", "看", "聊", "发", "去哪", "画", "查", "what",
         ]);
-        if own {
+        if own
+            && !cue(&[
+                "打算",
+                "准备做",
+                "计划",
+                "接下来",
+                "明天",
+                "换号",
+                "小号",
+                "接着",
+                "上次",
+                "说到哪",
+                "聊到哪",
+                "另一个号",
+            ])
+        {
             let mut since = now - 3600000;
             let mut until = now;
             if cue(&["今天", "昨天", "today", "yesterday"]) {
@@ -164,7 +155,9 @@ impl Inbox {
             "刚才聊",
             "刚刚说",
             "刚刚聊",
-            "上次",
+            "上次聊到",
+            "那件事",
+            "那个约定",
             "换号",
             "另一个号",
             "小号",
@@ -182,7 +175,7 @@ impl Inbox {
             "last time",
             "other account",
         ]);
-        if !resume && msg.trim().chars().count() < 4 {
+        if !resume && msg.trim().chars().count() < 3 {
             return Ok(None);
         }
         let rows: Vec<LinkedRow> = sqlx::query_as(LINKED)
@@ -194,30 +187,53 @@ impl Inbox {
             .bind(now)
             .fetch_all(&self.0)
             .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let labels = self.association_labels().await?;
+        let query = Cue::new(&msg, &labels);
         let mut best = None;
-        for (seq, at, raw, reply, thought, follow) in rows {
+        let mut best_score = 0;
+        for (seq, turn, at, raw, reply, thought, follow) in rows {
             let content: Value = serde_json::from_str(&raw).unwrap_or_default();
             let Some(input) = super::super::evidence_text(&content) else {
                 continue;
             };
-            let matches = related(&msg, &input)
-                || [reply.as_ref(), thought.as_ref(), follow.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|v| related(&msg, v));
-            if !matches
-                && (!resume || (now - at > 7200000 && !cue(&["上次", "之前聊", "last time"])))
-            {
+            let relevance = [
+                Some(&input),
+                reply.as_ref(),
+                thought.as_ref(),
+                follow.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|v| query.score(v))
+            .max()
+            .unwrap_or(0);
+            let pending = cue(&["那件事", "那个约定"]) && (thought.is_some() || follow.is_some());
+            let continuation = resume
+                && !query.specific()
+                && (now - at <= 7200000 || cue(&["上次聊到", "之前聊", "last time"]));
+            let score = if relevance > 0 {
+                4 + relevance
+            } else if pending {
+                2
+            } else if continuation {
+                1
+            } else {
+                0
+            };
+            // Newest wins ties, but an older, more specific match wins over a generic continuation.
+            if score <= best_score {
                 continue;
             }
-            if !matches && best.is_some() {
-                continue;
-            }
-            let reason = if matches {
+            best_score = score;
+            let reason = if relevance > 0 {
                 "linked_topic"
             } else {
                 "linked_resume"
             };
+            let anchor = reply.is_some() && turn != seq;
             let thought_id = thought.as_ref().map(|_| seq);
             let item = HistoryItem {
                 role: "experience_recall",
@@ -227,17 +243,16 @@ impl Inbox {
             };
             best = Some((
                 seq,
+                anchor.then_some(turn),
                 reason,
                 Recall {
                     item,
                     thought: thought_id,
                 },
             ));
-            if matches {
-                break;
-            }
         }
-        Ok(best.map(|(seq, reason, result)| {
+        Ok(best.map(|(seq, anchor, reason, result)| {
+            deps.global_events.extend(anchor);
             deps.global_events.push(seq);
             deps.recall_reason = Some(reason);
             result
@@ -326,6 +341,42 @@ mod tests {
             client_id: client.into(),
         }
     }
+    #[tokio::test]
+    async fn associative_recall_prefers_specific_evidence_over_newer_chatter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&tmp.path().join("db")).await.unwrap();
+        let a = publish(&db, "a", "晚安，我先去躺了").await;
+        let c = publish(&db, "c", "有空一起去观星吧").await;
+        let b = publish(&db, "b", "换号了").await;
+        sqlx::query("INSERT INTO memory_identities VALUES ('a','bot','dm','person','same'),('b','bot','dm','person','same'),('c','bot','dm','person','same')").execute(&db.0).await.unwrap();
+        let now = jiff::Timestamp::now().as_millisecond();
+        for (question, expected) in [
+            ("换号了，昨晚我几点睡的？", Some(a.seq)),
+            ("还记得上次提过的流星吗", Some(c.seq)),
+            ("今晚想看看星空", None),
+            ("明天去睡觉", None),
+            ("你还记得上次考试吗", None),
+        ] {
+            let mut deps = MemoryDependencies::default();
+            let result = db
+                .recall_experience(&b, question, now, "UTC", &mut deps)
+                .await
+                .unwrap();
+            assert_eq!(result.is_some(), expected.is_some(), "{question}");
+            assert_eq!(deps.global_events.first().copied(), expected, "{question}");
+        }
+        sqlx::query("UPDATE memory_labels SET enabled=0 WHERE id='astronomy'")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        assert!(
+            db.recall_experience(&b, "上次提过的流星", now, "UTC", &mut Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn linked_only_relevant_and_invalidated() {
         let tmp = tempfile::tempdir().unwrap();

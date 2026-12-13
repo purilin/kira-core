@@ -5,6 +5,7 @@ pub use admin_library::{
     AdminLibraryKind, AdminMemoryChange, AdminMemoryError, AdminMemoryFilter,
     AdminRelationshipChange, AdminRelationshipCreate,
 };
+mod association;
 mod dynamic;
 pub use dynamic::{DialogueGuidance, GuidanceError, GuidanceUpdate};
 mod episodes;
