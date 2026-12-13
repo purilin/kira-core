@@ -274,10 +274,7 @@ function renderLibrary(root) {
     const card = el("section", "card library-persona");
     const heading = el("div", "panel-heading");
     heading.append(el("h2", "", "当前生效的核心人格"), button("查看设置", "secondary small", () => {
-      state.group = "model";
-      $("settings-search").value = "persona.system_prompt";
-      $("modified-only").checked = false;
-      location.hash = "settings";
+      openSettings("model","核心人格","persona.system_prompt");
     }));
     const value = state.config.effective?.["persona.system_prompt"];
     card.append(heading, el(value ? "pre" : "p", value ? "editor-body memory-text" : "timeline-empty",

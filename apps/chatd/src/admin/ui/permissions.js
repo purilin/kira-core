@@ -19,7 +19,7 @@ const localTools = new Map([
 ]);
 function permissionKeywords(path) {
   if (path === toolRoles) return [...localTools].flat();
-  if (path === ceilings) return Object.keys(draftValue(path) || {});
+  if (path === ceilings) return ["适配器","平台角色","身份上限"];
   if (path === "image_generation.min_role") return ["image_generate","白名单"];
   return [];
 }
@@ -34,7 +34,11 @@ function setPermission(path, key, value) {
   if (value) next[key] = value;
   else delete next[key];
   updateDraft(path, next);
+  const expanded = [...document.querySelectorAll(".tool-family[open]")].map(node=>node.dataset.family);
   renderSettings();
+  for (const group of document.querySelectorAll(".tool-family")) {
+    if (expanded.includes(group.dataset.family)) group.open=true;
+  }
 }
 
 function permissionHints(info, path, readOnly) {
@@ -58,6 +62,29 @@ function permissionHints(info, path, readOnly) {
       + "修改此项并保存会清理旧规则。");
   }
   if (!strict) return;
+  const required={
+    "tools.web_search_enabled":["web_search"],
+    "tools.transcription_enabled":["audio_transcribe","workspace.read"],
+    "tools.mcp_tools":["mcp_list","mcp_call"],
+    "tools.workspace_commands":["workspace.exec"],
+    "tools.workspace_organize":["workspace.organize"],
+    "tools.background_tasks":["intent_read","intent_manage"],
+    "image_generation.min_role":["workspace.read","workspace.upload"]
+  };
+  const missing=required[path]?.filter(id=>!policy[id]);
+  if (missing?.length) {
+    const warning=el("p","permission-warn", (path==="image_generation.min_role" ? "图片发回聊天还缺权限" : "工具白名单还未放行")+" · "+missing.map(id=>localTools.get(id).split(" · ")[0]).join("、"));
+    warning.append(button("去授权 →","guide-link",()=>{
+      openSettings("access","工具白名单");
+      const target=[...$("settings-content").querySelectorAll("select[data-key]")].find(row=>row.dataset.key===missing[0]);
+      if (target) {
+        target.closest("details").open=true;
+        target.scrollIntoView({block:"center"});
+        target.focus({preventScroll:true});
+      }
+    }));
+    info.append(warning);
+  }
   if (path === "tools.web_fetch_min_role") {
     const row = el("label","permission-grant");
     const enabled = el("input");
@@ -69,13 +96,17 @@ function permissionHints(info, path, readOnly) {
     info.append(row);
     if (!enabled.checked) hint("未授权，开启阅读开关后仍不可用。");
   }
-  if (path === "tools.web_search_enabled" && !policy.web_search) hint("工具白名单尚未授权网页搜索。");
-  if (path === "image_generation.min_role" && (!policy["workspace.upload"] || !policy["workspace.read"])) {
-    hint("工作区读取或上传未授权。生成后可能无法发回聊天。");
-  }
   if (["image_generation.min_role","tts.min_role","tools.web_fetch_min_role"].includes(path)) {
     info.append(el("p","","平台信任上限未设置时，所有人按访客处理。"));
   }
+}
+
+function toolFamily(id) {
+  if (id.startsWith("workspace.")) return "工作区与文件";
+  if (/^(schedule_|activity_|intent_)/.test(id)) return "日程与后台任务";
+  if (/^(contact_|attention_|history_|memory_)/.test(id)) return "对话、记忆与联系";
+  if (localTools.has(id)) return "联网、媒体与服务";
+  return "自定义工具";
 }
 
 function permissionMap(path, title, detail, readOnly) {
@@ -96,8 +127,11 @@ function permissionMap(path, title, detail, readOnly) {
   panel.append(head,el("p","",detail));
   if (platforms) panel.append(el("p","", "未设置上限的适配器最多按访客处理。账号级 ID 可跨群识别同一个人，权限由适配器单独上报和复核。"));
   if (!platforms && !strict) return panel;
-  const grid = el("div","permission-grid");
+  const grids = new Map();
   for (const [id, name] of entries) {
+    const family=platforms ? "平台" : toolFamily(id);
+    if (!grids.has(family)) grids.set(family,el("div","permission-grid"));
+    const grid=grids.get(family);
     const row = el("label","permission-item");
     const text = el("span");
     text.append(el("strong","",name));
@@ -122,7 +156,29 @@ function permissionMap(path, title, detail, readOnly) {
     row.append(text,control);
     grid.append(row);
   }
-  if (entries.size) panel.append(grid);
+  for (const [family,grid] of grids) {
+    if (platforms) {
+      panel.append(grid);
+      continue;
+    }
+    const box=el("details","tool-family");
+    box.dataset.family=family;
+    const query=$("settings-search").value.trim().toLowerCase();
+    let count=0;
+    for (const row of grid.children) {
+      const id=row.querySelector("select").dataset.key;
+      if (values[id]) count++;
+      const changed=values[id]!==state.config.configured?.[path]?.[id];
+      if ((query && query!=="权限" && settingMatches(query,id+" "+localTools.get(id))) || (state.review && changed)) {
+        box.open=true;
+        row.classList.add("matching-tool");
+      }
+    }
+    const title=el("summary","",family);
+    title.append(el("span","",count+" / "+grid.childElementCount+" 已授权"));
+    box.append(title,grid);
+    panel.append(box);
+  }
   if (strict && !readOnly) {
     const add = el("form","permission-add");
     const id = el("input","field-input");

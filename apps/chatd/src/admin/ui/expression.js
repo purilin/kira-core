@@ -69,6 +69,7 @@ function speechControls(settings) {
 
   function reflect() {
     const dirty = settings && [...state.draft.keys()].some(k=>k.startsWith("tts."));
+    key.disabled = busy || dirty || !active;
     save.disabled = busy || dirty || !active || !key.value.trim();
     clear.hidden = active?.source !== "stored_key";
     clear.disabled = busy || dirty;

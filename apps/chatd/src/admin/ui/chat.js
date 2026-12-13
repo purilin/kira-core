@@ -512,12 +512,7 @@ const chatPanel = (() => {
     adapter.close();
     connection("closed");
   };
-  $("chat-model").onclick = () => {
-    state.group = "model";
-    state.section = "模型";
-    $("settings-search").value = "";
-    $("modified-only").checked = false;
-  };
+  $("chat-model").onclick = () => openSettings("model","模型");
   $("chat-voice").onchange = () => { room().voice = $("chat-voice").checked; };
   $("chat-preview").ontoggle = () => {
     if ($("chat-preview").open) $("chat-speech").replaceChildren(speechControls(false));

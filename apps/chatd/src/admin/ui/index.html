@@ -8,6 +8,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/admin/console.css">
   <script src="/admin/console.js" defer></script>
+  <script src="/admin/settings-guide.js" defer></script>
   <script src="/admin/settings.js" defer></script>
   <link rel="stylesheet" href="/admin/adapter-config.css">
   <script src="/admin/adapter-config.js" defer></script>
@@ -150,16 +151,17 @@
             <kbd>/</kbd>
           </div>
           <button type="button" class="button secondary" id="permission-view" aria-pressed="false">全部权限</button>
-          <label class="filter"><input type="checkbox" id="modified-only">仅看已设置</label>
+          <label class="filter"><input type="checkbox" id="modified-only">只看非默认值</label>
         </div>
-        <nav id="groups" class="groups" aria-label="配置分类"></nav>
-        <nav id="subgroups" aria-label="具体设置"></nav>
+        <div id="settings-status"></div>
         <div class="settings-layout">
+          <nav id="groups" class="groups" aria-label="配置分类"><div id="subgroups"></div></nav>
+          <select id="settings-picker" class="field-input" aria-label="跳转到设置"></select>
           <div id="settings-content"></div>
-          <aside id="settings-status" class="settings-status"></aside>
         </div>
         <div id="save-bar" class="save-bar">
-          <span id="save-summary">没有待保存的更改</span>
+          <button type="button" id="save-summary" aria-live="polite"></button>
+          <span id="save-issue" role="status"></span>
           <div>
             <button type="button" id="discard" class="button secondary" disabled>撤销修改</button>
             <button type="button" id="save" class="button primary" disabled><svg class="icon"><use href="#i-save"/></svg>保存配置</button>

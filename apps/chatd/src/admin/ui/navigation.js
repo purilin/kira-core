@@ -43,7 +43,7 @@
       const row = button("", "", () => {
         dialog.close();
         if (item.group) {
-          openSettings(item.group, item.section, item.path);
+          openSettings(item.group, item.section, item.path, !item.path);
           return;
         }
         location.hash = item.id;

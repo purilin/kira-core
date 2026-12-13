@@ -93,9 +93,6 @@ body[data-view=overview] #try-chat { display:inline-flex; grid-column:1; justify
 .stat:nth-child(4) svg { color:var(--good); background:var(--good-bg) }
 .stat strong { letter-spacing:-.025em }
 .stat small { display:block; color:var(--subtle); margin-top:5px; overflow-wrap:anywhere }
-.groups { border:none; gap:4px; display:flex; padding:5px; background:var(--surface); border:1px solid var(--border); border-radius:14px }
-.groups button { padding:10px 12px; border:0; border-radius:10px; flex:auto; justify-content:center }
-.groups button[aria-pressed=true] { border:0 }
 @media (max-width:1090px) {
   .stats { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
   .stat { padding:13px 16px }
@@ -133,8 +130,6 @@ body[data-view=overview] #try-chat { display:inline-flex; grid-column:1; justify
   .stat strong { font-size:22px }
   .stat { padding:12px }
   .stat small { font-size:10px }
-  .groups { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) }
-  .groups button { font-size:12px; padding:9px 1px }
 }
 @media (max-width:370px) {
   #access-badge { display:none }

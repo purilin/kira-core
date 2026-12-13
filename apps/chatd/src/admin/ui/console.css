@@ -123,12 +123,6 @@ main { margin: 0 auto; max-width: 1420px; padding: 34px 36px 28px; }
 .search-wrap kbd { border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-size: 11px; background: var(--rail); }
 .filter { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; color: var(--muted); font-size: 13px; cursor: pointer; }
 .filter input { accent-color: var(--accent); }
-.groups { display: flex; gap: 6px; align-items: center; overflow: auto; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-.groups button { display: flex; align-items: center; gap: 7px; padding: 10px 13px; border: 0; border-radius: 9px 9px 0 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); white-space: nowrap; }
-.groups button[aria-pressed="true"] { background: var(--accent-tint); border-bottom-color: var(--accent); color: var(--accent); font-weight: 650; }
-.groups button .icon { width: 15px; height: 15px; }
-.groups button:hover { color: var(--accent); background: var(--accent-tint); }
-.settings-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(216px, 26%); gap: 19px; align-items: start; }
 #settings-content { display: grid; gap: 17px; min-width: 0; }
 .panel-heading { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 16px 19px; border-bottom: 1px solid var(--border); }
 .panel-heading .icon { color: var(--accent); }
@@ -165,7 +159,6 @@ textarea.field-input { min-height: 100px; resize: vertical; }
 .switch input:checked + span::after { transform: translateX(15px); }
 .switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
 .switch:has(input:disabled) { opacity: .55; cursor: default; }
-.settings-status { display: grid; gap: 14px; }
 .status-content { padding: 12px 16px 16px; }
 .status-content dl { display: grid; margin: 0; }
 .status-content dl > div { display: flex; justify-content: space-between; align-items: center; gap: 9px; padding: 11px 0; border-bottom: 1px solid var(--border); }
@@ -206,8 +199,6 @@ dialog label { display: block; margin: 15px 0 6px; font-weight: 620; }
   .sidebar { padding-left: 12px; padding-right: 12px; }
 }
 @media (max-width: 830px) {
-  .settings-layout { grid-template-columns: minmax(0, 1fr); }
-  .settings-status { grid-row: auto; }
   .status-content dl { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   .status-content dl > div { align-items: start; flex-direction: column; border: 0; padding: 3px 0; }
 }
@@ -221,8 +212,6 @@ dialog label { display: block; margin: 15px 0 6px; font-weight: 620; }
   .topbar { height: 49px; padding: 0 14px; }
   main { padding: 19px 14px; }
   .settings-header { gap: 9px; }
-  .groups { gap: 2px; display:grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
-  .groups button { font-size: 12px; padding:10px 3px; justify-content:center; border-radius:7px; gap:4px; }
   .field { grid-template-columns: minmax(125px, 1fr) minmax(125px, .9fr); padding: 12px; gap: 8px; }
   .field.wide { grid-template-columns: 1fr; }
   .panel-heading { padding: 13px; }
@@ -345,7 +334,7 @@ dialog label { display: block; margin: 15px 0 6px; font-weight: 620; }
 .log-row .badge { justify-self: start; }
 .setting-details, .technical-details { color: var(--muted); font-size: 12px; margin-top: 6px; }
 .technical-details { padding: 8px 14px; }
-.setting-details summary, .technical-details summary { cursor: pointer; }
+.technical-details summary { cursor: pointer; }
 dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weight: 400; }
 @media (max-width: 650px) {
   .operation-panel { padding: 12px; }
@@ -390,7 +379,7 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
 
 /* Live capability status stays separate from the draft controls below. */
 .tool-status { container-type: inline-size; }
-.tool-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 1px; background: var(--border); }
+.tool-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 1px; background: var(--border); }
 .tool-state { background: var(--surface); display: grid; gap: 8px; padding: 17px 19px; }
 .tool-state .icon { color: var(--accent); width: 21px; height: 21px; }
 .tool-state strong { font-size: 13px; font-weight: 630; }
@@ -402,18 +391,11 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
 .terminal-mode:not(:first-child) { margin-top: 6px; }
 .tool-details code { padding: 3px 6px; background: var(--rail); border-radius: 5px; color: var(--ink); font-size: 11px; }
 .tool-details p { flex-basis: 100%; margin: 2px 0 0; line-height: 1.65; }
-.access-guide { border-radius: 13px; padding: 17px; color: var(--accent); background: var(--accent-tint); }
-.access-guide h2 { display: flex; gap: 8px; align-items: center; font-size: 14px; }
-.access-guide p { margin: 9px 0 0; color: var(--ink); font-size: 12px; line-height: 1.75; }
 .save-bar:has(#discard:enabled) { position: sticky; border-color: var(--accent); color: var(--accent); box-shadow: 0 -3px 18px #0d463211; }
 @container (max-width: 485px) {
-  .tool-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .tool-state { grid-template-columns: 20px 1fr; align-items: center; padding: 12px 13px; gap: 5px; }
   .tool-state .icon { width: 16px; height: 16px; }
   .tool-indicator { grid-column: 2; }
-}
-@media (min-width: 831px) {
-  .settings-status { position: sticky; top: 81px; }
 }
 @media (max-width: 450px) {
   .field { grid-template-columns: minmax(0, 1fr); }
@@ -422,7 +404,6 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
   .field:has(.switch) .field-control { align-items: end; }
   .field .reset { align-self: end; }
   .field-input { min-height: 40px; }
-  .groups button .icon { display: none; }
   .settings-header .search-wrap { min-width: 0; flex: 1; }
   .save-bar { flex-wrap: wrap; }
   .save-bar > div { margin-left: auto; }

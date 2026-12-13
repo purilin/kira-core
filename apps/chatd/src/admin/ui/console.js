@@ -37,7 +37,7 @@ const views = {
   library:["工作区","Kira 的共享文件、Markdown 笔记与收藏。请勿在此保存密钥或私密聊天。"],
   life: ["生活与日程", "所有会话共享一份虚拟作息。日程不会代替真实任务或发送提醒。"],
   clients: ["平台接入", "为每个外部适配器单独签发令牌，查看连接状态和账号数量。"],
-  settings: ["配置", "管理对话、工具权限和运行方式。"],
+  settings: ["配置", "按用途查找设置，跨页修改可以一起保存。"],
 };
 
 const descriptions = {
@@ -87,44 +87,44 @@ const descriptions = {
   "model.acp_reuse_process": ["复用 AGY 进程（实验）","仅相同指令复用，每次新建会话。空闲 60 秒后释放，旧版 CLI 不兼容时请关闭。"],
   "model.acp_thinking_level": ["思考强度", "按当前模型查询可用档位，保存后从下一轮生效。"],
   "model.input_modalities": ["输入类型", "启用图片前，确认端点支持图文与工具调用。"],
-  "model.image_read_mode": ["读图方式", "可以按需打开，也可以随当前回合发送图片。"],
-  "model.max_output_tokens": ["最大输出 token", "单次模型请求的输出上限。", 1, 65536],
-  "model.temperature": ["Temperature", "留空时采用供应商默认值。", 0, 2],
-  "model.top_p": ["Top P", "留空时采用供应商默认值。", 0, 1],
-  "model.presence_penalty": ["Presence penalty", "调整模型引入新话题的倾向。", -2, 2],
-  "model.frequency_penalty": ["Frequency penalty", "调整模型重复已有措辞的倾向。", -2, 2],
-  "persona.system_prompt": ["核心人格", "查看和编辑人格原文。保存后从后续回合生效。"],
+  "model.image_read_mode": ["读图方式", "按需打开由模型自行选图，节省输入。随回合传入适合经常看图的会话。"],
+  "model.max_output_tokens": ["单次输出上限（token）", "限制一次生成的长度。回复或工具调用经常被截断时可适当调高。", 1, 65536],
+  "model.temperature": ["随机性（Temperature）", "调低更稳定，调高更容易出现新表达，也可能偏离话题。", 0, 2],
+  "model.top_p": ["词汇选择范围（Top P）", "越低越偏向常见用词。一般与随机性二选一调整。", 0, 1],
+  "model.presence_penalty": ["新话题倾向", "正值鼓励使用没出现过的词，负值更容易沿用已有表达。", -2, 2],
+  "model.frequency_penalty": ["减少重复用词", "正值越高，越少重复高频用词。过高可能影响人名或固定说法。", -2, 2],
+  "persona.system_prompt": ["核心人格", "写她的性格、称呼和说话习惯。保存后从下一轮生效，其他场景规则见下方。"],
   "attention.legacy_message_delivery": ["旧适配器的消息处理", "仅影响没有指定 delivery 的聊天。新适配器可逐次指定自然对话或即时交互。"],
-  "attention.pace_replies": ["启用回复节奏", "对合批会话按回复长度安排发送间隔。"],
-  "attention.direct_quiet_ms": ["私聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
-  "attention.group_quiet_ms": ["群聊静默窗口", "毫秒。末条消息后再等多久开始处理。", 0],
+  "attention.pace_replies": ["模拟打字间隔", "按回复长度安排发送延迟。关闭后仍会等你说完再处理。"],
+  "attention.direct_quiet_ms": ["私聊等多久再处理", "从最后一条消息开始计时，连发时重新计时。填 0 不等待。", 0],
+  "attention.group_quiet_ms": ["群聊等多久再处理", "群聊被唤醒后给后续消息留出的时间。1000 毫秒等于 1 秒。", 0],
   "attention.wake_keywords": ["群聊唤醒词", "每行一个关键词。群聊正文包含关键词时会唤醒，英文匹配忽略大小写。留空关闭。"],
   "attention.group_observation_calls_per_day": ["每日群聊巡检上限", "计入主动额度。建议为私聊留出余量。0 不主动巡检，明确唤醒或互动时仍会参考同群前 5 分钟的近期消息。", 0],
-  "attention.group_sleep_minutes": ["活跃群休眠时长", "分钟。她连续略过活跃群时暂时休眠。设为 0 可关闭。", 0],
-  "attention.max_batch_wait_ms": ["最长合批等待", "毫秒。不能小于任一静默窗口。", 1],
-  "attention.background_check_interval_secs": ["后台检查间隔", "秒。后台主动检查的最小间隔。", 1],
-  "social_contact.relationship_mode": ["主动联系对象", "自动选择沿用配置文件中的旧名单。未设置名单时按熟人关系判断。"],
+  "attention.group_sleep_minutes": ["活跃群休眠时长", "多次决定不插话后，暂时跳过这个群。填 0 关闭休眠。", 0],
+  "attention.max_batch_wait_ms": ["连续来消息时最多等多久", "从第一条开始计算，避免一直等下去。不能短于上面两项中的任一项。", 1],
+  "attention.background_check_interval_secs": ["后台检查间隔", "影响群聊巡检和主动联系的检查节奏。300 秒即 5 分钟，不代表每 5 分钟就发消息。", 1],
+  "social_contact.relationship_mode": ["主动联系对象", "选「自动」时优先沿用配置文件的联系人名单，没有名单则按熟人关系判断。"],
   "social_contact.pace":["问候节奏","自适应会在空闲 45–120 分钟后考虑联系，有挂念或常聊天时更早。安静沿用旧节奏，频繁最快 45 分钟。对方没回应时不会追发。"],
-  "social_contact.quiet_start_hour": ["安静时段开始", "按生效时区填写 0 到 23 点。", 0, 23],
-  "social_contact.quiet_end_hour": ["安静时段结束", "开始和结束相同时不限制时段。", 0, 23],
+  "social_contact.quiet_start_hour": ["停止主动问候", "按系统运行页的时区填写，例如 22 代表晚上十点。", 0, 23],
+  "social_contact.quiet_end_hour": ["恢复主动问候", "可跨午夜，例如 22 点到次日 9 点。两项相同则全天不限时。", 0, 23],
   "turn.max_model_calls": ["每轮模型调用上限", "包含首次生成和工具续步。最后一次只用于作答或沉默，设为 1 时无法查询工具。", 1],
   "turn.max_tool_calls": ["每轮工具调用上限", "包含发送动作。查询时预留最后一个位置给回复。", 1],
   "turn.max_visible_tools": ["模型可见工具上限", "每次模型请求最多附带的工具数。", 1],
   "memory.cross_conversation_search": ["跨会话记忆查询", "开启后，所有会话可查询跨平台聊天与记忆，私聊可回忆近期活动，并在话题相关时带入已绑定账号的私聊短摘录。只在所有接入会话都可信时开启。"],
-  "memory.semantic_calls_per_day": ["每日空闲整理额度", "计入总额度。设为 0 时关闭模型整理。", 0],
-  "turn.history_items": ["近期历史条数", "加入回合上下文的最大条数。", 1, 64],
-  "turn.history_bytes": ["近期历史字节数", "加入回合上下文的大小上限。", 1024, 65536],
-  "budget.total_cloud_calls_per_day": ["每日调用总额度", "按 UTC 日计数，包括前台、主动和后台调用。", 0],
-  "budget.proactive_cloud_calls_per_day": ["每日主动调用额度", "私聊主动联系和群聊巡检共用，计入总额度。0 关闭两者，仍可响应互动。", 0],
+  "memory.semantic_calls_per_day": ["每天用模型整理几次记忆", "空闲时从对话中提取记忆、更新画像和关系。填 0 停止模型整理，保留已有记录。", 0],
+  "turn.history_items": ["每轮最多带入几条历史", "调高可衔接更长的对话，也会增加模型输入成本。", 1, 64],
+  "turn.history_bytes": ["历史内容大小上限", "一个常见汉字约占 3 字节。长消息较多时可适当调高。", 1024, 65536],
+  "budget.total_cloud_calls_per_day": ["每日调用总额度", "普通聊天、主动联系和整理记忆共用。设为 0 会暂停模型调用，包含普通回复。", 0],
+  "budget.proactive_cloud_calls_per_day": ["每日主动调用额度", "私聊问候、群聊巡检与后台模型任务共用。填 0 暂停这些活动，不影响被动回复。", 0],
   "timezone": ["时区", "使用 IANA 时区名，例如 Asia/Shanghai。留空时沿用运行默认值。"],
-  "server.write_action_timeout_secs": ["平台写入超时", "秒。用于等待平台确认写动作。", 1, 120],
-  "logging.level": ["日志级别", "更详细的级别会记录更多运行元数据。"],
+  "server.write_action_timeout_secs": ["平台写入超时", "等待平台确认发送等操作。弱网或富媒体发送频繁超时，可尝试 10 至 15 秒。", 1, 120],
+  "logging.level": ["日志级别", "平时建议 Info。排查问题时临时改为 Debug 或 Trace，日志量会增加。"],
 };
 
 const roles = [["guest", "访客及以上"], ["user", "用户及以上"], ["admin", "仅管理员"]];
 const options = {
   "permissions.internal.mode": [["legacy","兼容模式"],["roles","逐项授权"]],
-  "attention.legacy_message_delivery": [["as_hint","按唤醒提示兼容旧行为"],["conversational","统一按自然对话合批"]],
+  "attention.legacy_message_delivery": [["as_hint","沿用旧行为，按唤醒提示判断"],["conversational","统一按自然对话合批"]],
   "tools.web_fetch_min_role": roles,
   "tools.workspace_min_role": roles,
   "tools.background_min_role": roles,
@@ -148,7 +148,7 @@ const openAiOnly = new Set([
 ]);
 
 const state = {
-  token: "", view: "overview", group: "model", schema: new Map(),
+  token: "", view: "overview", group: "home", schema: new Map(),
   config: null, etag: "", baseEtag: "", stale: false,
   draft: new Map(), invalid: new Set(), saving: false, refreshing: false,
   turns: [], nextTurn: null, selectedTurn: null, detailVersion: 0, listVersion: 0,
@@ -357,6 +357,7 @@ $("disconnect").addEventListener("click", () => {
   lifePanel.reset();
   libraryPanel.reset();
   resetSettingsNavigation();
+  state.group="home";
   clientPanel.reset();
   rememberToken("");
   state.token = "";
@@ -368,6 +369,7 @@ $("disconnect").addEventListener("click", () => {
   state.nextTurn = null;
   state.draft.clear();
   state.invalid.clear();
+  $("settings-picker").replaceChildren();
   state.selectedTurn = null;
   state.detailVersion++;
   state.listVersion++;
@@ -467,12 +469,21 @@ function defaultValue(path) {
 }
 
 function draftValue(path) {
+  if (state.invalid.has(path)) return state.draft.get(path);
   if (state.draft.has(path)) return state.draft.get(path) ?? defaultValue(path);
   if (state.config.configured && Object.hasOwn(state.config.configured, path)) return state.config.configured[path];
   return state.config.effective?.[path] ?? defaultValue(path);
 }
 
 function getDescription(path) {
+  if (path==="tts.voice" || path==="tts.model") {
+    const help={
+      fish_audio:["填声音模型的 reference_id，留空使用默认音色。","默认 s2-pro。自动匹配可用的语气和停顿标记。"],
+      openai:["默认 coral，也可以填写服务商支持的音色。","默认 gpt-4o-mini-tts。使用兼容服务时填写该服务提供的模型 ID。"],
+      elevenlabs:["必填。请从 ElevenLabs 的声音库复制 voice_id。","默认 eleven_multilingual_v2。"]
+    }[draftValue("tts.provider")];
+    if (help) return [descriptions[path][0],help[path==="tts.voice" ? 0 : 1]];
+  }
   if (usesGoogleAcp()) {
     if (path === "model.provider") {
       return ["模型供应商", "在 chatd 所在机器安装 agy。可在这里用 Google 账号授权，或保存 Gemini API Key。"];
@@ -516,7 +527,7 @@ function updateDraft(path, value, invalid = false) {
   const configured = state.config.configured ?? {};
   const active = Object.hasOwn(configured, path) ? configured[path] : defaultValue(path);
   const exists = (state.config.configured_paths || []).includes(path);
-  if (value === null ? !exists : valuesEqual(value, active)) state.draft.delete(path);
+  if (!invalid && (value === null ? !exists : valuesEqual(value, active))) state.draft.delete(path);
   else state.draft.set(path, value);
   if (invalid) state.invalid.add(path);
   else state.invalid.delete(path);
@@ -526,12 +537,41 @@ function updateDraft(path, value, invalid = false) {
 
 function updateSaveBar() {
   document.querySelector(".reading-guide")?.dispatchEvent(new Event("draftchange"));
-  const count = [...state.draft.keys()].filter(settingApplies).length;
-  $("save-summary").textContent = state.saving ? "正在保存…"
-    : state.stale ? count + " 项修改等待确认"
-      : count ? count + " 项待保存" : "没有待保存的更改";
+  refreshSettingGuide();
+  const changes = [...state.draft.keys()].filter(settingApplies);
+  const count = changes.length;
+  const conflicts = settingConflicts(draftValue);
+  const invalid = [...state.invalid].filter(settingApplies);
+  const blocked = invalid.length || conflicts.size;
+  const restart = changes.some(path=>state.schema.get(path)?.reload==="restart");
+  const bar=$("save-bar");
+  bar.hidden=!state.draft.size;
+  const summary=$("save-summary");
+  summary.disabled=state.saving;
+  summary.textContent=state.saving ? "正在保存…" : state.stale ? "磁盘已更新 · 核对修改"
+    : state.review ? "返回编辑" : count+" 项待保存 · 查看修改";
+  const issue=$("save-issue");
+  issue.replaceChildren();
+  if (blocked) {
+    const path=invalid[0] || conflicts.keys().next().value;
+    const jump=button(getDescription(path)[0]+" · "+(conflicts.get(path) || "请检查输入")+" →","guide-link",()=>openSettings(null,null,path));
+    issue.append(jump);
+  } else {
+    const skipped=state.draft.size-count;
+    issue.textContent=[restart && "工作区修改需重启",skipped && skipped+" 项不适用于当前服务商，保存时将忽略"].filter(Boolean).join(" · ");
+  }
+  for (const field of $("settings-content").querySelectorAll(".field[data-path]")) {
+    const path=field.dataset.path;
+    const error=field.querySelector(".constraint-error");
+    if (!error) continue;
+    error.textContent=conflicts.get(path) || "";
+    error.hidden=!error.textContent;
+    const problem=state.invalid.has(path) || conflicts.has(path);
+    field.classList.toggle("invalid",problem);
+    $(path)?.setAttribute("aria-invalid",String(problem));
+  }
   $("discard").disabled = !state.draft.size || state.saving;
-  $("save").disabled = !count || [...state.invalid].some(settingApplies) || state.stale || !state.config?.can_write
+  $("save").disabled = !count || Boolean(blocked) || state.stale || !state.config?.can_write
     || !state.config.configured || !state.etag || state.saving;
   updateConnection();
 }
@@ -586,6 +626,11 @@ function renderField(path) {
   const info = el("div");
   const label = el("label", "", title);
   label.htmlFor = path;
+  const unit = path.endsWith("_ms") ? "毫秒" : path.endsWith("_secs") ? "秒"
+    : path.endsWith("_minutes") ? "分钟" : path.endsWith("_hour") ? "点"
+    : path.endsWith("_per_day") || path.endsWith("_daily_limit") || path.endsWith(".daily_limit") ? "次 / 天"
+    : path==="turn.history_bytes" ? "字节" : path==="turn.history_items" ? "条" : "";
+  const range = min!==undefined && max!==undefined ? min+" – "+max : min!==undefined ? "≥ "+min : "";
   const note = el("p", "", detail);
   note.id = path + "-hint";
   info.append(label, note);
@@ -603,17 +648,18 @@ function renderField(path) {
       : Array.isArray(value) ? value.join("、") : (value === "" ? "未填写" : value ?? "默认"));
   const pending = state.config.configured && !valuesEqual(state.config.effective?.[path], state.config.configured[path]);
   const current = el("p", pending ? "effective-value" : "", "当前生效 · " + display(effective));
+  const technical = el("div", "setting-details");
+  technical.append(el("code", "", path));
   if (!schema.multiline) {
     info.append(current);
-    const technical = el("details", "setting-details");
-    technical.append(el("summary", "", "配置详情"), el("code", "", path), el("p", "", "默认值 · " + display(defaultValue(path))));
-    info.append(technical);
+    technical.append(el("p", "", "默认值 · " + display(defaultValue(path))+(range ? "　范围 "+range : "")));
   } else if (pending) {
     const applied = el("details", "applied-persona");
     applied.append(el("summary", "", "查看当前生效的人格原文"), el("pre", "memory-text", effective));
     info.append(applied);
   }
-  if (path === "model.provider" && effective === "openai") {
+  info.append(technical);
+  if (path === "model.provider" && effective === "openai" && !usesGoogleAcp()) {
     info.append(el("p", "", state.config.custom_endpoint_effective ? "当前使用自定义 API 地址" : "当前使用默认 API 地址"));
   }
   const control = el("div", "field-control");
@@ -651,8 +697,13 @@ function renderField(path) {
       if (schema.type === "integer") input.required = true;
     }
     input.value = keywords ? (value || []).join("\n") : value ?? "";
-    input.placeholder = path === "model.name" ? "例如 deepseek-chat" : "使用默认值";
-    control.append(input);
+    input.placeholder = path === "model.name" ? "例如 deepseek-chat" : range || "使用默认值";
+    if (unit) {
+      const amount=el("div","setting-amount");
+      amount.append(input,el("span","",unit));
+      input.setAttribute("aria-label",title+"（"+unit+"）");
+      control.append(amount);
+    } else control.append(input);
   }
   if (!readOnly && ["tools.mcp_url","tools.transcription_url"].includes(path)) {
     bindServiceKey(control, path, input, effective);
@@ -662,7 +713,10 @@ function renderField(path) {
   if (path === "model.provider" && usesGoogleAcp()) control.append(googleCredentials());
   input.id = path;
   input.disabled = readOnly;
-  input.setAttribute("aria-describedby", note.id + " " + error.id);
+  const constraint=el("p","field-error constraint-error");
+  constraint.id=path+"-constraint";
+  constraint.hidden=true;
+  input.setAttribute("aria-describedby", [note.id,error.id,constraint.id].join(" "));
 
   const reset = button("恢复默认", "reset", () => {
     if (path === "model.provider") {
@@ -679,16 +733,15 @@ function renderField(path) {
   function reflectField() {
     current.hidden = !pending && !state.draft.has(path) && !readOnly;
     field.classList.toggle("dirty", state.draft.has(path));
-    field.classList.toggle("invalid", state.invalid.has(path));
-    input.setAttribute("aria-invalid", String(state.invalid.has(path)));
     error.hidden = !state.invalid.has(path);
     error.textContent = state.invalid.has(path)
-      ? (path === "tools.mcp_tools" ? "最多 32 项，名称为 1–128 位英文字母、数字、点、下划线或短横线。" : keywords ? "最多 64 个关键词，每个最多 128 字节。" : schema.multiline ? "请输入人格内容，或选择恢复默认。" : "请输入允许范围内的值。") : "";
+      ? (path === "tools.mcp_tools" ? "最多 32 项，名称为 1–128 位英文字母、数字、点、下划线或短横线。" : keywords ? "最多 64 个关键词，每个最多 128 字节。" : schema.multiline ? "请输入人格内容，或选择恢复默认。" : googleName ? "模型 ID 只能包含英文、数字及 _ . : / -，最多 128 字符。" : "请输入"+(schema.type==="integer" ? "整数" : "数值")+"（"+range+"）。") : "";
     const declared = (state.config.configured_paths || []).includes(path);
     origin.textContent = !state.config.configured ? "显示运行值 · 磁盘配置无效"
       : state.draft.has(path) ? (state.draft.get(path) === null ? "恢复默认 · 待保存" : "修改待保存")
       : pending ? "磁盘值 · 待生效" : declared ? "来自配置文件" : "使用默认值";
-    reset.hidden = readOnly || (!declared && !state.draft.has(path)) || (declared && state.draft.has(path) && state.draft.get(path) === null);
+    origin.hidden = !pending && !state.draft.has(path) && Boolean(state.config.configured);
+    reset.hidden = readOnly || (!declared && !state.draft.has(path)) || (!state.invalid.has(path) && state.draft.get(path) === null);
   }
   input.addEventListener("input", () => {
     let value;
@@ -728,13 +781,16 @@ function renderField(path) {
       return;
     }
     if (googleName) $("model.acp_thinking_level")?.dispatchEvent(new Event("modelchange"));
-    // Keep a temporarily invalid field visible and block saving until it is corrected.
-    if (invalid && !state.draft.has(path)) state.draft.set(path, value);
-    updateSaveBar();
     reflectField();
   });
   reflectField();
-  control.append(origin, error, reset);
+  if (schema.multiline && defaultValue(path)) {
+    const original=el("details","applied-persona");
+    original.append(el("summary","","查看默认人格"),el("pre","memory-text",defaultValue(path)));
+    technical.append(original);
+  }
+  technical.append(reset);
+  control.append(origin, error, constraint);
   field.append(info, control);
   return field;
 }
@@ -774,17 +830,17 @@ function renderDrawingCredentials() {
 
 function renderSettingsStatus() {
   const config = state.config;
-  const status = el("section", "card");
-  const header = el("div", "panel-heading");
-  header.append(el("h2", "", "应用状态"), icon("info"));
+  const status = el("details", "settings-state");
+  const header = el("summary");
   const body = el("div", "status-content");
   const list = el("dl");
   let stateLabel = ["已生效", "good"];
   if (!config.configured) stateLabel = ["磁盘配置无效", "danger"];
   else if (config.pending_restart) stateLabel = ["等待重启", "warn"];
   else if (config.pending_reload) stateLabel = ["等待加载", "warn"];
+  header.append(el("span","badge "+stateLabel[1],stateLabel[0])," 生效详情");
+  status.open=Boolean(state.stale || !config.configured || config.pending_restart || !config.can_write);
   for (const [label, value, css] of [
-    ["运行状态", stateLabel[0], "badge " + stateLabel[1]],
     ["磁盘修订", config.revision.slice(0, 8), "mono"],
     ["生效修订", config.active_revision.slice(0, 8), "mono"],
     ["生效时区", config.timezone_effective || "—", ""],
@@ -809,14 +865,6 @@ function renderSettingsStatus() {
   status.append(header, body);
   const side = $("settings-status");
   side.replaceChildren(status);
-  if (state.group === "tools" && !state.stale && !$("settings-search").value) {
-    const tips = el("section", "access-guide");
-    const title = el("h2");
-    title.append(icon("key"), document.createTextNode("权限怎么选"));
-    tips.append(title, el("p", "", "多人共用时，建议把文件操作设为用户及以上，整理文件仅对管理员开放。"),
-      el("p", "", "旧版适配器按访客处理。需要更高权限时，请先让适配器接入角色验证。"));
-    side.append(tips);
-  }
 }
 
 const promptSections = [
@@ -983,6 +1031,11 @@ function renderToolStatus() {
   const heading = el("div", "panel-heading");
   heading.append(el("h2", "", "运行中的工具"), el("span", "badge neutral", status.permissions === "roles" ? "逐项授权" : "兼容模式"));
   const grid = el("div", "tool-grid");
+  const paths = {
+    "网页搜索":"tools.web_search_enabled", "阅读链接":"tools.web_fetch_enabled",
+    "后台任务":"tools.background_tasks","音频转写":"tools.transcription_enabled",
+    "MCP 服务":"tools.mcp_url","共享工作区":"workspace.enabled","虚拟终端":"tools.workspace_commands","语音回复":"tts.enabled","图像生成":"image_generation.enabled"
+  };
   const commands = status.commands || [];
   const files = status.workspace_enabled;
   const unlisted = key => status.permissions === "roles" && !active[toolRoles]?.[key] && "未授权";
@@ -992,10 +1045,13 @@ function renderToolStatus() {
     ["clock","后台任务",active["tools.background_tasks"],unlisted("intent_read") || unlisted("intent_manage")],
     ["sound","音频转写",active["tools.transcription_enabled"],!files ? "需工作区" : unlisted("workspace.read") || unlisted("audio_transcribe") || (!active["tools.transcription_daily_limit"] && "额度为零")],
     ...(state.config.can_write ? [["network","MCP 服务",Boolean(active["tools.mcp_url"]), !active["tools.mcp_tools"]?.length ? "未选工具" : unlisted("mcp_call") || unlisted("mcp_list")]] : []),
+    ["sound","语音回复",active["tts.enabled"],!active["tts.daily_limit"] && "额度为零"],
+    ["spark","图像生成",active["image_generation.enabled"],!files ? "需工作区" : !active["image_generation.daily_limit"] && "额度为零"],
     ["stack", "共享工作区", files],
     ["terminal", "虚拟终端", active["tools.workspace_commands"], !files ? "需工作区" : !commands.length && "命令不可用"],
   ]) {
-    const item = el("div", "tool-state");
+    const item = button("", "tool-state",()=>openSettings(null,null,paths[title]));
+    item.title="设置"+title;
     const badge = el("span", "tool-indicator " + (!enabled ? "" : missing ? "warn" : "good"));
     badge.append(el("span", "status-dot"), document.createTextNode(!enabled ? "已关闭" : missing || "已开启"));
     item.append(icon(symbol), el("strong", "", title), badge);
@@ -1015,7 +1071,7 @@ function renderToolStatus() {
     details.append(row);
     for (const command of names) details.append(el("code", "", command));
   }
-  const hint = status.permissions === "roles" ? "逐项授权会额外检查工具白名单和适配器的角色上限。" : "具体可用范围由角色和适配器能力决定。";
+  const hint = "点击工具可调整设置。开启后仍需核对凭据、额度与平台支持。" + (status.permissions === "roles" ? "逐项授权还要核对白名单和平台信任上限。" : "具体可用范围由角色和适配器能力决定。");
   details.append(el("p", "", hint));
   section.append(heading, grid, details);
   return section;
