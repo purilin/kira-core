@@ -254,6 +254,18 @@ async fn only_user_facing_private_text_becomes_a_reply() {
             "你刚才说的“算了”是什么意思？",
             Some("final text"),
         ),
+        (
+            "negated",
+            "direct",
+            "我不是说不用回，你怎么又不理我了？",
+            Some("final text"),
+        ),
+        (
+            "quoted-request",
+            "direct",
+            "‘不用回复’这个词是什么意思？",
+            Some("final text"),
+        ),
         ("opt-out", "direct", "收到，不用回复。", None),
         ("silence", "direct", "你好", None),
         ("truncated", "direct", "你好", None),
@@ -1136,4 +1148,91 @@ async fn parallel_turns_skip_busy_rooms_and_release_cancelled_work() {
     drop(first);
     assert!(inbox.start_contact(&target).await.is_some());
     assert_eq!(inbox.pending(10).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn final_step_is_reserved_and_latest_instruction_wins() {
+    use chat_core::{
+        config::{Attention, Turn},
+        inbox::Event,
+        model::ModelRequest,
+        turn::{ActionStatus, ModelDriver, ModelStep, RequestedCall, run_configured},
+    };
+    use serde_json::json;
+    struct Driver;
+    impl ModelDriver for Driver {
+        async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+            unreachable!()
+        }
+        async fn complete(&self, r: &ModelRequest<'_>) -> Result<ModelStep, String> {
+            assert_eq!(r.context.unread.len(), 2);
+            assert!(r.accepts_plain_reply());
+            if r.exchanges.is_empty() {
+                assert!(r.tools.iter().any(|t| t.name == "attention_focus"));
+                return Ok(ModelStep {
+                    calls: vec![RequestedCall {
+                        id: Some("lookup".into()),
+                        name: "attention_focus".into(),
+                        arguments: Some(json!({"seconds":10})),
+                    }],
+                    ..Default::default()
+                });
+            }
+            assert_eq!(
+                r.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+                ["message_send", "turn_silent"]
+            );
+            assert_eq!(r.exchanges.len(), 1);
+            if r.context.trigger.account == "quiet" {
+                return Ok(ModelStep {
+                    text: "private note".into(),
+                    calls: vec![RequestedCall {
+                        id: Some("skip".into()),
+                        name: "turn_silent".into(),
+                        arguments: Some(json!({})),
+                    }],
+                    ..Default::default()
+                });
+            }
+            Ok(ModelStep {
+                text: "收到啦".into(),
+                ..Default::default()
+            })
+        }
+    }
+    for (account, models, tools) in [("answer", 2, 8), ("quiet", 4, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("test")).await.unwrap();
+        for (id, text) in [("a", "不用回复"), ("b", "等等，还是说说你的想法吧")] {
+            let event=serde_json::from_value(json!({"account":account,"conversation":"chat","actor":"user","external_event_id":id,"kind":"message","conversation_kind":"direct","delivery":"conversational","hint":"wake","content":{"text":text}})).unwrap();
+            db.publish("app", &event).await.unwrap();
+        }
+        let turn = Turn {
+            max_model_calls: models,
+            max_tool_calls: tools,
+            ..Default::default()
+        };
+        let attention = Attention {
+            direct_quiet_ms: 0,
+            pace_replies: false,
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        run_configured(
+            &db,
+            &Driver,
+            &Budget::default(),
+            (&turn, &attention),
+            "day",
+            false,
+            |a| {
+                sent.push(a.text);
+                std::future::ready(ActionStatus::Succeeded)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.len(), usize::from(account != "quiet"));
+        assert!(db.pending(4).await.unwrap().is_empty());
+    }
 }

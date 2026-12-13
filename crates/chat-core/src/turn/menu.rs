@@ -1,0 +1,120 @@
+//! Visible tool selection is independent of dispatch and rechecked when evaluating calls.
+use super::*;
+use crate::{catalog::OfferedTool, event::Event, inbox::PendingEvent};
+pub(super) struct Menu<'a> {
+    pub catalog: &'a Catalog,
+    pub unread: &'a [Event],
+    pub recent: &'a [HistoryItem],
+    pub batch: &'a [PendingEvent],
+    pub replies: &'a ReplyOptions,
+    pub private: &'a [OfferedTool],
+    pub limit: usize,
+    pub allow_focus: bool,
+    pub allow_disengage: bool,
+    pub on_demand: bool,
+    pub allow_send: bool,
+    pub allow_wait: bool,
+    pub has_adapter: bool,
+    pub has_local: bool,
+}
+impl Menu<'_> {
+    pub fn offer(
+        &self,
+        selection: &[CatalogTool],
+        exchanges: &[ToolExchange],
+        final_step: bool,
+    ) -> (Vec<OfferedTool>, usize) {
+        let limit = self.limit;
+        let Self {
+            catalog,
+            unread,
+            recent,
+            batch,
+            replies,
+            private,
+            ..
+        } = *self;
+        if final_step {
+            let mut offered = offer_tools(&[], 1, false);
+            offered.retain(|t| self.allow_send && t.name == "message_send");
+            replies.decorate(&mut offered);
+            if offered.len() < limit {
+                offered.push(OfferedTool {
+                    name: "turn_silent".into(),
+                    description: "结束本轮并保持沉默。单独使用，不发送文字。".into(),
+                    schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+                });
+            }
+            return (offered, 0);
+        }
+        let offer_image = self.on_demand
+            && limit >= 3
+            && (batch.iter().any(|item| {
+                if item.event.conversation_options.relates_to.is_some() {
+                    return true;
+                }
+                item.event.content["parts"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"))
+            }) || recent.iter().any(|item| {
+                item.role == "participant"
+                    && item.content["content"]["parts"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"))
+            }) || exchanges.iter().any(|exchange| {
+                exchange
+                    .calls
+                    .iter()
+                    .any(|call| matches!(call.name.as_str(), "history_search" | "image_open"))
+            }));
+        let show_attention = limit.saturating_sub(usize::from(offer_image)) >= 4
+            && (self.allow_disengage || self.allow_focus);
+        let slots = limit - usize::from(offer_image) - usize::from(show_attention);
+        let legacy_platform_step = selection.iter().any(CatalogTool::is_adapter);
+        let offer_platform = self.has_adapter
+            && slots >= 3 + usize::from(!selection.is_empty())
+            && !legacy_platform_step;
+        let local_slots = slots - 2 * usize::from(offer_platform);
+        let discover = self.has_local || (!private.is_empty() && private.len() + 2 > local_slots);
+        // Hints must not displace discovery when the initial guess is wrong.
+        // Explicit search results still receive all available slots on the next step.
+        let candidates = if exchanges.is_empty() && discover && local_slots >= 3 {
+            &selection[..selection.len().min(local_slots - 2)]
+        } else {
+            selection
+        };
+        let mut offered = offer_tools(candidates, local_slots, discover);
+        replies.decorate(&mut offered);
+        tools::discovery_hints(catalog, &mut offered);
+        tools::access_hints(catalog, unread, &mut offered);
+        if offer_platform {
+            offered.extend(platform_api::offered_tools());
+        }
+        if offer_image {
+            offered.push(crate::catalog::OfferedTool {
+                name: "image_open".into(),
+                description: "Open an image by ID from the current conversation or history_search. Use this only when visual information is relevant.".into(),
+                schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
+            });
+        }
+        if !self.allow_send {
+            offered.retain(|tool| tool.name != "message_send");
+        }
+        if !self.allow_wait {
+            offered.retain(|tool| tool.name != "attention_watch");
+        }
+        if show_attention {
+            offered.push(crate::catalog::attention_tool(self.allow_disengage));
+        }
+        for tool in private {
+            if crate::inbox::life::is_tool(&tool.name) {
+                continue;
+            }
+            if offered.len() < limit && !offered.iter().any(|other| other.name == tool.name) {
+                offered.push(tool.clone());
+            }
+        }
+
+        (offered, local_slots)
+    }
+}

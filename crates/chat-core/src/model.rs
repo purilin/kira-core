@@ -91,7 +91,7 @@ impl ModelRequest<'_> {
         };
         direct_event(self.context.trigger)
             && self.context.unread.iter().all(direct_event)
-            && !self.context.unread.iter().any(requests_silence)
+            && !requests_silence(self.context.unread.last().unwrap_or(self.context.trigger))
             && !self.exchanges.iter().any(|step| {
                 step.calls.iter().enumerate().any(|(index, call)| {
                     call.name == "attention_watch"
@@ -136,28 +136,31 @@ fn requests_silence(event: &Event) -> bool {
         &parts
     };
     let text = text.to_ascii_lowercase();
-    let asks_for_no_reply = [
-        "不用回",
-        "无需回复",
-        "不必回复",
-        "别回复",
-        "先别发",
-        "don't reply",
-        "do not reply",
-        "no need to reply",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase));
-    // Short cancellations also occur in ordinary conversation, e.g. “算了”是什么意思？
-    asks_for_no_reply
-        || text
-            .split(['，', ',', '。', '.', '!', '！', '\n', '；', ';'])
-            .any(|clause| {
-                matches!(
-                    clause.trim(),
-                    "别回" | "不用了" | "算了" | "cancel" | "never mind"
-                )
-            })
+    // Only a standalone final instruction vetoes the plain-text fallback.
+    // Quoted phrases, corrections and indirect requests belong to the model.
+    let last = text
+        .trim_end_matches(|c: char| c.is_whitespace() || "，,。.!！；;～~".contains(c))
+        .rsplit(['，', ',', '。', '.', '!', '！', '\n', '；', ';'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    matches!(
+        last,
+        "不用回"
+            | "不用回复"
+            | "无需回复"
+            | "不必回复"
+            | "别回复"
+            | "别回"
+            | "先别发"
+            | "不用了"
+            | "算了"
+            | "cancel"
+            | "never mind"
+            | "don't reply"
+            | "do not reply"
+            | "no need to reply"
+    )
 }
 
 pub(crate) fn context_metadata(
