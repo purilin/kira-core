@@ -28,6 +28,10 @@ impl Inbox {
                 .execute(&mut *conn)
                 .await?;
         }
+        if let Some(seq) = dependencies.linked_source {
+            sqlx::query("INSERT OR IGNORE INTO turn_linked_identities SELECT ?,client_id,account,payload ->> '$.conversation',payload ->> '$.actor' FROM events WHERE seq=?")
+                .bind(turn_id).bind(seq).execute(&mut *conn).await?;
+        }
         if let Some(reason) = dependencies.recall_reason {
             sqlx::query("INSERT OR IGNORE INTO turn_experience(turn_id,reason) VALUES (?,?)")
                 .bind(turn_id)
@@ -70,7 +74,7 @@ impl Inbox {
         conn: &mut SqliteConnection,
         turn_id: i64,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_episodes WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_guidance WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_observations WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_global_memory WHERE turn_id=?1 UNION ALL SELECT 1 FROM invalid_turn_admin_memory WHERE turn_id=?1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_context WHERE turn_id=?1)")
             .bind(turn_id)
             .fetch_one(conn)
             .await

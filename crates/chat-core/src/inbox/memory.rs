@@ -92,6 +92,7 @@ pub(crate) struct MemoryDependencies {
     pub(crate) observations: Vec<i64>,
     pub(crate) self_activity: Vec<i64>,
     pub(crate) global_events: Vec<i64>,
+    pub(crate) linked_source: Option<i64>,
     pub(crate) recall_reason: Option<&'static str>,
     pub(crate) facts: Vec<i64>,
     pub(crate) summary: Option<(i64, i64)>,
@@ -524,15 +525,8 @@ mod tests {
             &mut txn,
             target,
             &MemoryDependencies {
-                admin_revision: 0,
-                guidance: None,
-                observations: Vec::new(),
-                self_activity: Vec::new(),
-                global_events: Vec::new(),
-                recall_reason: None,
                 facts: vec![cross[0].fact_id],
-                summary: None,
-                episodes: Vec::new(),
+                ..Default::default()
             },
         )
         .await

@@ -252,6 +252,7 @@ impl Inbox {
             ));
         }
         Ok(best.map(|(seq, anchor, reason, result)| {
+            deps.linked_source = Some(seq);
             deps.global_events.extend(anchor);
             deps.global_events.push(seq);
             deps.recall_reason = Some(reason);
@@ -410,6 +411,16 @@ mod tests {
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        assert!(!db.turn_memory_invalidated(b.seq).await.unwrap());
+        sqlx::query("UPDATE memory_identities SET person_id='other' WHERE client_id='a'")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        assert!(db.turn_memory_invalidated(b.seq).await.unwrap());
+        sqlx::query("UPDATE memory_identities SET person_id='same' WHERE client_id='a'")
+            .execute(&db.0)
+            .await
+            .unwrap();
         assert!(!db.turn_memory_invalidated(b.seq).await.unwrap());
         sqlx::query("INSERT INTO blocked_conversations VALUES ('a','bot','dm')")
             .execute(&db.0)

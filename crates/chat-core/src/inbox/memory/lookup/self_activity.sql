@@ -1,6 +1,6 @@
 WITH terms AS (SELECT value AS term FROM json_each(?10)),
 scoped AS (
-    SELECT a.*, coalesce(c.label,a.client_id) AS platform,
+    SELECT a.*, coalesce(source.payload ->> '$.actor',origin.payload ->> '$.actor') AS owner, coalesce(c.label,a.client_id) AS platform,
         CASE WHEN origin.client_id=a.client_id AND origin.account=a.account
              AND origin.payload ->> '$.conversation'=a.conversation
              THEN substr(origin.payload ->> '$.conversation_title',1,96) END AS title,
@@ -54,7 +54,7 @@ SELECT
         'reactions',count(*) FILTER (WHERE kind='reacted')
     ) FROM hits),
     (SELECT json_group_array(json_object(
-        'id',p.id,'origin',p.turn_id,'kind',p.kind,'at_ms',p.at_ms,'platform',p.platform,'account',p.account,
+        'id',p.id,'client',p.client_id,'owner',p.owner,'origin',p.turn_id,'kind',p.kind,'at_ms',p.at_ms,'platform',p.platform,'account',p.account,
         'conversation',p.conversation,'title',p.title,'actor',p.actor,'interaction',p.interaction,
         'matches',p.matches,
         'messages',CASE WHEN p.kind='viewed' THEN (

@@ -60,7 +60,7 @@ AND (NOT ?12 OR EXISTS (
        AND linked.conversation=h.room AND linked.actor=h.owner
 )))
 SELECT kind,source_id,platform,account,room,speaker,speaker_name,text,at,
-   time_source,matches,record_type,record_id
+   time_source,matches,record_type,record_id,client_id,owner
 FROM ranked
 WHERE (matches>0 OR NOT EXISTS (SELECT 1 FROM terms))
   AND (?15 IS NULL OR (matches,at,record_type,record_id)<(?15,?16,?17,?18))

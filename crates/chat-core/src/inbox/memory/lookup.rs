@@ -45,6 +45,7 @@ struct LookupSources {
     revision: i64,
     global: Vec<(String, i64)>,
     activities: Vec<i64>,
+    peers: BTreeSet<(String, String, String, String)>,
 }
 
 type LookupRow = (
@@ -61,6 +62,8 @@ type LookupRow = (
     i64,
     i64,
     i64,
+    String,
+    Option<String>,
 );
 
 #[derive(Clone, Copy)]
@@ -353,6 +356,8 @@ impl Inbox {
             matches,
             record_type,
             record_id,
+            client,
+            owner,
         ) in rows
         {
             if entries.len() == limit {
@@ -370,6 +375,14 @@ impl Inbox {
                 break;
             }
             remaining -= bytes;
+            if filters.linked_identity_only {
+                sources.peers.insert((
+                    client,
+                    account,
+                    room,
+                    owner.ok_or(sqlx::Error::RowNotFound)?,
+                ));
+            }
             sources.global.push((kind, id));
             entries.push(entry);
             cursor = Some(
@@ -403,6 +416,16 @@ impl Inbox {
           .bind(action).bind(turn).fetch_one(&mut *tx).await?;
         if !active {
             return Err(sqlx::Error::RowNotFound);
+        }
+        for (client, account, room, actor) in sources.peers {
+            sqlx::query("INSERT OR IGNORE INTO turn_linked_identities VALUES (?,?,?,?,?)")
+                .bind(turn)
+                .bind(client)
+                .bind(account)
+                .bind(room)
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
         }
         for (kind, id) in sources.global {
             sqlx::query("INSERT OR IGNORE INTO turn_global_memory_sources VALUES (?,?,?)")
@@ -507,6 +530,18 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|entry| entry["source_id"] == foreign));
         assert!(entries.iter().all(|entry| entry["source_id"] != unrelated));
+        sqlx::query("DELETE FROM memory_identities WHERE client_id='local'")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        assert!(db.turn_memory_invalidated(local).await.unwrap());
+        sqlx::query(
+            "INSERT INTO memory_identities VALUES ('local','account','room','member','person')",
+        )
+        .execute(&db.0)
+        .await
+        .unwrap();
+        assert!(!db.turn_memory_invalidated(local).await.unwrap());
         sqlx::query("UPDATE events SET received_ms=0 WHERE seq=?")
             .bind(foreign)
             .execute(&db.0)

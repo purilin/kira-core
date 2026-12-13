@@ -95,12 +95,7 @@ impl Inbox {
                          AND b.conversation=a.payload ->> '$.conversation')
                     OR ((a.payload ->> '$.voice' OR a.payload ->> '$.sticker_id' IS NOT NULL)
                         AND ({CANCELLED_INPUT}))
-                    OR EXISTS (SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq)))",
+                    OR EXISTS (SELECT 1 FROM invalid_turn_context invalid WHERE invalid.turn_id=a.event_seq)))",
         )
         });
         sqlx::query_scalar(&SUPERSEDED)
@@ -238,12 +233,7 @@ impl Inbox {
             WHERE a.status = 'pending'
               AND (json_extract(a.payload, '$.effect') IS NULL OR json_extract(a.payload, '$.effect') = 'write')
               AND ({CANCELLED_INPUT} OR EXISTS (
-                SELECT 1 FROM invalid_turn_memory invalid WHERE invalid.turn_id = a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_episodes invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_guidance invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_observations invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_global_memory invalid WHERE invalid.turn_id=a.event_seq
-                UNION ALL SELECT 1 FROM invalid_turn_admin_memory invalid WHERE invalid.turn_id=a.event_seq
+                SELECT 1 FROM invalid_turn_context invalid WHERE invalid.turn_id=a.event_seq
               ))",
         )
         });

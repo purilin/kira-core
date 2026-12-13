@@ -11,6 +11,8 @@ const RETENTION_MS: i64 = 30 * 86_400_000;
 
 #[derive(serde::Deserialize)]
 struct ActivityRow {
+    client: String,
+    owner: Option<String>,
     id: i64,
     origin: i64,
     kind: String,
@@ -211,6 +213,14 @@ impl Inbox {
         let mut entries = Vec::with_capacity(limit);
         let mut cursor = None;
         for row in rows.into_iter().take(limit) {
+            if filters.linked_identity_only {
+                sources.peers.insert((
+                    row.client,
+                    row.account.clone(),
+                    row.conversation.clone(),
+                    row.owner.ok_or(sqlx::Error::RowNotFound)?,
+                ));
+            }
             if row.id > 0 {
                 sources.activities.push(row.id)
             }
