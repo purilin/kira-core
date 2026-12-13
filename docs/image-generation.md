@@ -27,7 +27,9 @@ Core 的 `image_generate` 仍只要求 `prompt`。不带参考图时按原来的
 
 参考图会和文字一起发给配置的绘图供应商。支持 PNG、JPEG 和 WebP，最大 8 MiB、1600 万像素。不要传网址、绝对路径或其他会话的图片 ID。原图失效、参数冲突或校验失败时不会请求供应商或占用绘图次数。发送到供应商后撤回无法收回已发送的数据。
 
-AGY 使用隔离的临时目录，调用 `generate_image` 时通过 `image_paths` 传入单张参考图。若 ACP 未回报匹配路径，Core 会拒绝保存结果。OpenAI 兼容服务须支持 multipart 表单的 `image` 文件字段和 `b64_json` 返回值。编辑失败时 Core 不会自动重试文生图。
+AGY 使用隔离的临时目录，调用 `generate_image` 时用 AGY 原生参数 `Prompt`、`ImageName`、`AspectRatio` 和可选的 `ImagePaths`。Core 核对 ACP 回传的 `rawInput` 和 `args`，也兼容 `image_paths`、`imagePaths`。改图时必须确认唯一的参考图路径，参数冲突或缺少确认时不保存结果。
+
+OpenAI 兼容服务须支持 multipart 表单的 `image` 文件字段和 `b64_json` 返回值。编辑失败时 Core 不会自动重试文生图。
 
 ## 权限与额度
 

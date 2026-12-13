@@ -28,6 +28,63 @@ struct ImageTool {
     completed: bool,
 }
 
+impl ImageTool {
+    fn observe(&mut self, update: &Value) -> Result<(), String> {
+        let id = update["toolCallId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Antigravity image tool ID is missing")?;
+        if self.id.as_deref().is_some_and(|current| id != current) {
+            return Err("Antigravity attempted multiple tool calls for one image".into());
+        }
+        let name = update["name"].as_str().filter(|s| !s.is_empty());
+        if name.is_some_and(|n| n != "generate_image") {
+            return Err("Antigravity attempted a tool outside image generation".into());
+        }
+
+        // AGY 1.5.27 mirrors PascalCase fields into both objects. Check every
+        // reported alias, so one valid field cannot mask a conflicting path.
+        let mut named = false;
+        let mut confirmed = false;
+        for args in [&update["rawInput"], &update["args"]] {
+            for key in ["ImageName", "image_name", "imageName"] {
+                if args[key].is_null() {
+                    continue;
+                }
+                if args[key].as_str() != Some(&self.image_name) {
+                    return Err("Antigravity image tool requested unexpected arguments".into());
+                }
+                named = true;
+            }
+            for key in ["ImagePaths", "image_paths", "imagePaths"] {
+                if args[key].is_null() {
+                    continue;
+                }
+                if args[key] != json!(self.reference.as_slice()) {
+                    return Err("Antigravity image tool requested unexpected arguments".into());
+                }
+                confirmed = true;
+            }
+        }
+        if self.id.is_none() {
+            let title = update["title"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if name.is_none() && !named && !title.contains("image") {
+                return Err("Antigravity attempted a tool outside image generation".into());
+            }
+            self.id = Some(id.to_owned());
+        }
+        // A completion-only update need not repeat arguments from tool_call.
+        self.reference_seen |= confirmed;
+        if update["status"] == "completed" {
+            self.completed = true;
+        }
+        Ok(())
+    }
+}
+
 impl Client {
     pub(super) fn new(child: &mut Child) -> Result<Self, String> {
         Ok(Self {
@@ -294,46 +351,7 @@ impl Client {
                 let Some(tool) = &mut self.image_tool else {
                     return Err("Google ACP attempted to use an Antigravity tool".into());
                 };
-                let id = update["toolCallId"]
-                    .as_str()
-                    .ok_or("Antigravity image tool ID is missing")?;
-                let args = &update["rawInput"];
-                if ["image_name", "imageName"]
-                    .iter()
-                    .any(|key| !args[key].is_null() && args[key].as_str() != Some(&tool.image_name))
-                {
-                    return Err("Antigravity image tool requested unexpected arguments".into());
-                }
-                // ACP may send the arguments only once across several partial updates.
-                for key in ["image_paths", "imagePaths"] {
-                    if args[key].is_null() {
-                        continue;
-                    }
-                    let expected = tool.reference.as_slice();
-                    if args[key] != json!(expected) {
-                        return Err("Antigravity image tool requested unexpected arguments".into());
-                    }
-                    tool.reference_seen = true;
-                }
-                if let Some(current) = &tool.id {
-                    if id != current {
-                        return Err(
-                            "Antigravity attempted multiple tool calls for one image".into()
-                        );
-                    }
-                } else {
-                    let title = update["title"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if !(title.contains("image") || update["rawInput"]["image_name"].is_string()) {
-                        return Err("Antigravity attempted a tool outside image generation".into());
-                    }
-                    tool.id = Some(id.to_owned());
-                }
-                if update["status"] == "completed" {
-                    tool.completed = true;
-                }
+                tool.observe(update)?;
             }
             _ => {}
         }
@@ -401,4 +419,57 @@ pub(super) fn select_entries(option: &Value) -> impl Iterator<Item = &Value> {
                 .map(Vec::as_slice)
                 .unwrap_or_else(|| std::slice::from_ref(entry))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_reference_confirmation_checks_both_copies_and_partial_updates() {
+        let tool = || ImageTool {
+            image_name: "kira_test".into(),
+            reference: Some("/input/reference.png".into()),
+            reference_seen: false,
+            id: None,
+            completed: false,
+        };
+        // AGY 1.5.27 reports these arguments in both fields on session/update.
+        let args = json!({"AspectRatio":"1:1","ImageName":"kira_test",
+            "ImagePaths":["/input/reference.png"],"Prompt":"Change blue to green"});
+        let update = json!({"toolCallId":"draw","name":"generate_image","status":"in_progress",
+            "title":"Run generate_image","args":args,"rawInput":args});
+        for field in ["rawInput", "args"] {
+            let mut single = update.clone();
+            single.as_object_mut().unwrap().remove(field);
+            let mut observed = tool();
+            observed.observe(&single).unwrap();
+            observed
+                .observe(&json!({"toolCallId":"draw","status":"completed"}))
+                .unwrap();
+            assert!(observed.reference_seen && observed.completed);
+
+            for conflict in [
+                json!({"ImagePaths":["/wrong.png"]}),
+                json!({"ImageName":"wrong"}),
+                json!({"imagePaths":[]}),
+                json!({"image_paths":["/input/reference.png","/extra.png"]}),
+            ] {
+                let mut invalid = update.clone();
+                invalid[field] = conflict;
+                assert!(tool().observe(&invalid).is_err());
+            }
+        }
+        let mut observed = tool();
+        observed.observe(&update).unwrap();
+        assert!(observed.reference_seen);
+        assert!(
+            observed
+                .observe(&json!({"toolCallId":"other","status":"completed"}))
+                .is_err()
+        );
+        let mut other = update;
+        other["name"] = json!("different_tool");
+        assert!(tool().observe(&other).is_err());
+    }
 }
