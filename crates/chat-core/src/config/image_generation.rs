@@ -38,6 +38,14 @@ impl Default for ImageGeneration {
 }
 
 impl ImageGeneration {
+    pub const DEFAULT_API: &'static str = "https://api.openai.com/v1";
+    pub fn endpoint(&self) -> &str {
+        self.base_url
+            .as_deref()
+            .unwrap_or(Self::DEFAULT_API)
+            .trim_end_matches('/')
+    }
+
     pub fn available(&self) -> bool {
         self.enabled && self.daily_limit > 0
     }

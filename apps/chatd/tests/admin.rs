@@ -234,6 +234,16 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    let stale = client
+        .put(format!(
+            "{image_auth}?base_url=https%3A%2F%2Fwrong.example%2Fv1"
+        ))
+        .bearer_auth(WRITE)
+        .json(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
     let saved: Value = client
         .put(&image_auth)
         .bearer_auth(WRITE)

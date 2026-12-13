@@ -5,7 +5,7 @@
 | 供应商 | 认证 | 工作方式 |
 | --- | --- | --- |
 | Antigravity · AGY | 使用管理台保存的 Antigravity 登录或 Gemini API Key，也支持服务环境的 `KIRA_GOOGLE_ACP_HOME` 和 `GEMINI_API_KEY` | 新建独立 ACP 会话，调用 AGY 的内置 `generate_image`。留空会话模型时由 AGY 选择。账号或模型套餐需要包含画图能力。 |
-| OpenAI 兼容 | 在图像生成页保存单独的 API Key，或使用 `KIRA_IMAGE_API_KEY` | 文生图请求 `{base_url}/images/generations`，图生图请求 `{base_url}/images/edits`，读取 `data[0].b64_json`。默认模型为 `gpt-image-1`，默认 API 根地址为 `https://api.openai.com/v1`。 |
+| OpenAI 兼容 | 在图像生成页保存单独的 API Key，或使用 `KIRA_IMAGE_API_KEY` | 文生图请求 `{base_url}/images/generations`，图生图请求 `{base_url}/images/edits`，读取 `data[0].b64_json` 或 `data[0].url`。默认模型为 `gpt-image-1`，默认 API 根地址为 `https://api.openai.com/v1`。 |
 
     [image_generation]
     enabled = true
@@ -13,6 +13,12 @@
     daily_limit = 5
     min_role = "admin"
     timeout_secs = 120
+
+## 图像密钥和升级
+
+先保存 API 根地址，再保存该地址的图像密钥。密钥按完整地址分别保存，切回原地址可继续使用已保存的密钥。旧版 `.image-key` 文件缺少地址记录，升级后请核对地址并在网页重新保存一次。保存或移除密钥会清理旧文件。AGY 的账号和 Gemini 密钥保持原样。
+
+`KIRA_IMAGE_API_KEY` 默认只用于 `https://api.openai.com/v1`。使用自定义服务时，可直接在网页为该地址保存密钥，或同时设置 `KIRA_IMAGE_BASE_URL` 为实际 API 根地址。
 
 ## 用一张图和文字改图
 
@@ -29,7 +35,9 @@ Core 的 `image_generate` 仍只要求 `prompt`。不带参考图时按原来的
 
 AGY 使用隔离的临时目录，调用 `generate_image` 时用 AGY 原生参数 `Prompt`、`ImageName`、`AspectRatio` 和可选的 `ImagePaths`。Core 核对 ACP 回传的 `rawInput` 和 `args`，也兼容 `image_paths`、`imagePaths`。改图时必须确认唯一的参考图路径，参数冲突或缺少确认时不保存结果。
 
-OpenAI 兼容服务须支持 multipart 表单的 `image` 文件字段和 `b64_json` 返回值。编辑失败时 Core 不会自动重试文生图。
+参考图路径允许使用临时目录中的 `input/reference.png` 等等价写法。绘图会话只在工具名称、调用 ID、提示、比例、图名与参考图均能核对时选择一次性授权。其他权限仍拒绝。结果目录允许指向 AGY 专用 HOME 内的软链接，文件软链接会跳过。每个候选目录单独限制为 16384 项。
+
+OpenAI 兼容服务改图需支持 multipart 表单的 `image` 文件字段。DALL·E 2 和 3 优先请求 `b64_json`。只提供网址时，Core 仅从公网 HTTPS 域名的 443 端口下载，不跟随跳转，不发送 API Key，下载后仍校验图片大小、格式与像素。编辑失败时 Core 不会自动重试文生图。
 
 ## 权限与额度
 

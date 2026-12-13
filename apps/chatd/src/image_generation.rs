@@ -195,7 +195,7 @@ impl Drawing {
                 }
                 let key = self
                     .credentials
-                    .image_credentials()
+                    .image_credentials(config)
                     .0
                     .ok_or("image_provider_not_configured")?;
                 let mut key =
@@ -204,10 +204,7 @@ impl Drawing {
                         .filter(|key| key.len() > 7)
                         .ok_or("image_provider_not_configured")?;
                 key.set_sensitive(true);
-                let url = config
-                    .base_url
-                    .as_deref()
-                    .unwrap_or("https://api.openai.com/v1");
+                let url = config.endpoint();
                 let url = reqwest::Url::parse(&format!(
                     "{}/images/{}",
                     url.trim_end_matches('/'),
@@ -377,7 +374,11 @@ impl Drawing {
         ratio: &str,
         reference: Option<Reference>,
     ) -> Result<Vec<u8>, &'static str> {
+        let dalle = matches!(model, "dall-e-2" | "dall-e-3");
         let size = match ratio {
+            "3:2" if model == "dall-e-3" => "1792x1024",
+            "2:3" if model == "dall-e-3" => "1024x1792",
+            _ if dalle => "1024x1024",
             "3:2" => "1536x1024",
             "2:3" => "1024x1536",
             _ => "1024x1024",
@@ -395,16 +396,25 @@ impl Drawing {
                 .file_name(format!("reference.{}", extension(reference.mime)))
                 .mime_str(reference.mime.as_str())
                 .map_err(|_| "reference_invalid")?;
+            let form = Form::new();
+            let form = if dalle {
+                form.text("response_format", "b64_json")
+            } else {
+                form
+            };
             request.multipart(
-                Form::new()
-                    .text("model", model.to_owned())
+                form.text("model", model.to_owned())
                     .text("prompt", prompt.to_owned())
                     .text("size", size)
                     .text("n", "1")
                     .part("image", part),
             )
         } else {
-            request.json(&json!({"model":model,"prompt":prompt,"size":size,"n":1}))
+            let mut data = json!({"model":model,"prompt":prompt,"size":size,"n":1});
+            if dalle {
+                data["response_format"] = json!("b64_json");
+            }
+            request.json(&data)
         };
         let mut response = request.send().await.map_err(|_| "image_provider_failed")?;
         match response.status().as_u16() {
@@ -428,6 +438,11 @@ impl Drawing {
             body.extend_from_slice(&chunk);
         }
         let body: Value = serde_json::from_slice(&body).map_err(|_| "image_output_invalid")?;
+        if body["data"][0]["b64_json"].is_null()
+            && let Some(url) = body["data"][0]["url"].as_str()
+        {
+            return crate::web_fetch::generated_image(url, MAX_IMAGE_BYTES).await;
+        }
         let encoded = body["data"][0]["b64_json"]
             .as_str()
             .ok_or("image_output_invalid")?;
@@ -441,5 +456,41 @@ impl Drawing {
             return Err("image_output_too_large");
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn dalle_requests_base64_and_rejects_private_result_urls() {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["response_format"], "b64_json");
+                assert_eq!(body["size"], "1792x1024");
+                axum::Json(json!({"data":[{"url":"https://127.0.0.1/private"}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let drawing = Drawing::new(Arc::new(ModelCredentials::load(&dir.path().join("db"))));
+        let error = drawing
+            .openai(
+                url,
+                "Bearer test".parse().unwrap(),
+                "dall-e-3",
+                "sunrise",
+                "3:2",
+                None,
+            )
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(error, "image_url_denied");
     }
 }

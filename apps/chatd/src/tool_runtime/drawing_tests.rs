@@ -173,12 +173,15 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
     let database = dir.path().join("test.db");
     let inbox = Inbox::open(&database).await.unwrap();
     let credentials = Arc::new(crate::model_credentials::ModelCredentials::load(&database));
-    credentials
-        .save_image_key(Some("image-fixture-key".into()))
-        .await
-        .unwrap();
     let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
     let config = Config::parse(&format!("[image_generation]\nenabled=true\nprovider='openai'\ndaily_limit=3\nbase_url='http://{addr}/v1'")).unwrap();
+    credentials
+        .save_image_key(&config.image_generation, "image-fixture-key")
+        .await
+        .unwrap();
+    let mut other = config.image_generation.clone();
+    other.base_url = Some(format!("http://{addr}/other"));
+    assert_ne!(credentials.image_credentials(&other).1, "stored_key");
     let (update, settings) = tokio::sync::watch::channel(config.clone());
     let runtime = ToolRuntime::new(
         inbox.clone(),

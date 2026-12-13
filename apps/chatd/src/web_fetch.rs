@@ -198,7 +198,7 @@ fn extract(body: &str, html: bool, base: &Url, browse: bool) -> Result<Value, &'
     }
 }
 
-async fn request(url: &Url) -> Result<reqwest::Response, &'static str> {
+async fn request(url: &Url, accept: &str) -> Result<reqwest::Response, &'static str> {
     let host = url.domain().unwrap();
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
         .await
@@ -219,11 +219,56 @@ async fn request(url: &Url) -> Result<reqwest::Response, &'static str> {
         .map_err(|_| "client_failed")?;
     client
         .get(url.clone())
-        .header("Accept", "text/html,text/plain,text/markdown")
+        .header("Accept", accept)
         .header("Accept-Encoding", "identity")
         .send()
         .await
         .map_err(|_| "request_failed")
+}
+
+// Provider URLs may contain temporary signatures. Use the same public DNS
+// policy as web fetch, without credentials, redirects or logging the URL.
+pub(crate) async fn generated_image(input: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    if !input.starts_with("https://") {
+        return Err("image_url_denied");
+    }
+    let url = parse(input).map_err(|_| "image_url_denied")?;
+    let mut response = request(&url, "image/png,image/jpeg,image/webp")
+        .await
+        .map_err(|_| "image_download_failed")?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("image_download_failed");
+    }
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err("image_output_too_large");
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "image_download_failed")?
+    {
+        if chunk.len() > limit - data.len() {
+            return Err("image_output_too_large");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+#[tokio::test]
+async fn provider_urls_never_degrade_to_local_requests() {
+    for url in [
+        "https://127.0.0.1/image",
+        "http://host.test/example",
+        "https://host.local/file",
+        "https://a:b@host.test/file",
+    ] {
+        assert_eq!(
+            generated_image(url, 1024).await.unwrap_err(),
+            "image_url_denied"
+        );
+    }
 }
 
 async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
@@ -231,7 +276,7 @@ async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
 }
 pub(crate) async fn resource(input: &str, browse: bool, feed: bool) -> Result<Value, &'static str> {
     let mut url = parse(input)?;
-    let mut response = request(&url).await?;
+    let mut response = request(&url, "text/html,text/plain,text/markdown").await?;
     for _ in 0..3 {
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             break;
@@ -245,8 +290,17 @@ pub(crate) async fn resource(input: &str, browse: bool, feed: bool) -> Result<Va
             .and_then(|s| s.to_str().ok())
             .ok_or("invalid_redirect")?;
         url = link(&url, target)?;
-        response = request(&url).await?;
+        response = request(&url, "text/html,text/plain,text/markdown").await?;
     }
+    read_page(response, url, browse, feed).await
+}
+
+async fn read_page(
+    mut response: reqwest::Response,
+    url: Url,
+    browse: bool,
+    feed: bool,
+) -> Result<Value, &'static str> {
     if response.status().is_redirection() {
         return Err("redirect_limit");
     }
@@ -272,29 +326,38 @@ pub(crate) async fn resource(input: &str, browse: bool, feed: bool) -> Result<Va
     {
         return Err("unsupported_content");
     }
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_BYTES as u64)
-    {
-        return Err("too_large");
-    }
     let mut data = Vec::new();
+    let mut truncated = false;
     while let Some(chunk) = response.chunk().await.map_err(|_| "read_failed")? {
-        if chunk.len() > MAX_BYTES - data.len() {
-            return Err("too_large");
+        let take = chunk.len().min(MAX_BYTES - data.len());
+        data.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            if feed {
+                return Err("too_large");
+            }
+            truncated = true;
+            if let Err(error) = std::str::from_utf8(&data)
+                && error.error_len().is_none()
+            {
+                data.truncate(error.valid_up_to());
+            }
+            break;
         }
-        data.extend_from_slice(&chunk);
     }
     tokio::task::spawn_blocking(move || {
         if feed {
             return extract_feed(&String::from_utf8_lossy(&data), &url);
         }
-        extract(
+        let mut result = extract(
             &String::from_utf8_lossy(&data),
             mime == "text/html",
             &url,
             browse,
-        )
+        )?;
+        if truncated {
+            result["truncated"] = json!(true);
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| "parse_failed")?
@@ -358,6 +421,27 @@ pub(crate) async fn run(mut action: Action, browse: bool) -> ActionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn large_pages_return_a_bounded_utf8_prefix_but_feeds_stay_atomic() {
+        let url = Url::parse("https://example.org").unwrap();
+        let response = || {
+            axum::http::Response::builder()
+                .header("content-type", "text/plain")
+                .body(format!("abc{}猫尾", " ".repeat(MAX_BYTES - 4)))
+                .unwrap()
+                .into()
+        };
+        let result = read_page(response(), url.clone(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["untrusted_text"].as_str().unwrap().trim(), "abc");
+        assert_eq!(
+            read_page(response(), url, false, true).await.unwrap_err(),
+            "too_large"
+        );
+    }
+
     #[test]
     fn feed_title_extraction_is_bounded() {
         for xml in [

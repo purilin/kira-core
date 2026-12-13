@@ -23,7 +23,6 @@ pub(crate) struct ModelCredentials {
     account_home: PathBuf,
     account_marker: PathBuf,
     image_key_path: PathBuf,
-    image_key: watch::Sender<Option<Arc<str>>>,
     write_lock: Mutex<()>,
 }
 
@@ -58,10 +57,6 @@ impl ModelCredentials {
         let mut filename = database.as_os_str().to_os_string();
         filename.push(".image-key");
         let image_key_path = PathBuf::from(filename);
-        let image_key = read_private(&image_key_path)
-            .ok()
-            .filter(|key| valid_key(key))
-            .map(Arc::from);
         Self {
             database: database.to_owned(),
             search: watch::channel(Self::load_search(database)).0,
@@ -72,7 +67,6 @@ impl ModelCredentials {
             account_home,
             account_marker,
             image_key_path,
-            image_key: watch::channel(image_key).0,
             write_lock: Mutex::new(()),
         }
     }
@@ -157,28 +151,48 @@ impl ModelCredentials {
         self.auth.borrow().clone()
     }
 
-    pub(crate) fn image_credentials(&self) -> (Option<Arc<str>>, &'static str) {
-        if let Some(key) = self.image_key.borrow().clone() {
-            return (Some(key), "stored_key");
+    fn image_binding(config: &chat_core::config::ImageGeneration) -> String {
+        crate::digest(&format!("image|{}", config.endpoint()))
+    }
+
+    pub(crate) fn image_credentials(
+        &self,
+        config: &chat_core::config::ImageGeneration,
+    ) -> (Option<Arc<str>>, &'static str) {
+        match self.service_key(&Self::image_binding(config)) {
+            Ok(Some(key)) => return (Some(key.into()), "stored_key"),
+            Err(_) => return (None, "unreadable"),
+            Ok(None) => {}
         }
         if let Ok(key) = std::env::var("KIRA_IMAGE_API_KEY")
             && valid_key(key.trim())
         {
-            return (Some(Arc::from(key.trim())), "environment_key");
+            let endpoint = std::env::var("KIRA_IMAGE_BASE_URL")
+                .unwrap_or_else(|_| chat_core::config::ImageGeneration::DEFAULT_API.to_owned());
+            if endpoint.trim_end_matches('/') == config.endpoint() {
+                return (Some(Arc::from(key.trim())), "environment_key");
+            }
+            return (None, "endpoint_mismatch");
+        }
+        if self.image_key_path.exists() {
+            return (None, "unbound_key");
         }
         (None, "missing")
     }
 
-    pub(crate) async fn save_image_key(&self, key: Option<Arc<str>>) -> io::Result<()> {
+    pub(crate) async fn save_image_key(
+        &self,
+        config: &chat_core::config::ImageGeneration,
+        key: &str,
+    ) -> io::Result<()> {
         let _lock = self.write_lock.lock().await;
-        if let Some(value) = &key {
-            write_private(&self.image_key_path, value)?;
-        } else if let Err(error) = std::fs::remove_file(&self.image_key_path)
-            && error.kind() != io::ErrorKind::NotFound
+        self.write_service_key(&Self::image_binding(config), key)?;
+        // Old files have no trustworthy destination. Never auto-bind on a reload.
+        if let Err(e) = std::fs::remove_file(&self.image_key_path)
+            && e.kind() != io::ErrorKind::NotFound
         {
-            return Err(error);
+            tracing::warn!(event = "image.legacy_credential_cleanup_failed");
         }
-        self.image_key.send_replace(key);
         Ok(())
     }
 
