@@ -10,6 +10,7 @@ mod life;
 mod memory_library;
 mod model_auth;
 mod observability;
+mod services;
 mod ui;
 
 use crate::{model_credentials::ModelCredentials, platforms::PlatformSessions};
@@ -126,6 +127,10 @@ pub(crate) fn router(
             get(life::behavior)
                 .post(life::manage)
                 .patch(life::preference),
+        )
+        .route(
+            "/admin/v1/services/{kind}",
+            get(services::status).put(services::save),
         )
         .route("/admin/v1/library", get(library::browse).put(library::edit))
         .route("/admin/v1/status", get(status))

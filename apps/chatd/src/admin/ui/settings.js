@@ -11,6 +11,8 @@ const groups = [
     ["工具状态", []],
     ["身份与授权", ["permissions.internal.mode", "permissions.internal.trusted_role_ceiling"]],
     ["后台任务", ["tools.background_tasks","tools.background_min_role"]],
+    ["音频转写", ["tools.transcription_enabled","tools.transcription_url","tools.transcription_model","tools.transcription_daily_limit"]],
+    ["MCP 服务", ["tools.mcp_url","tools.mcp_tools"]],
     ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_browse", "tools.web_fetch_min_role"]],
     ["共享工作区", ["workspace.enabled", "tools.workspace_min_role", "tools.workspace_overwrite"]],
     ["虚拟终端", ["tools.workspace_commands", "tools.command_min_role", "tools.workspace_organize", "tools.organize_min_role"]],

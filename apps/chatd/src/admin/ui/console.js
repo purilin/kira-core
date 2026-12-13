@@ -45,6 +45,12 @@ const descriptions = {
   "permissions.internal.mode": ["授权模式", "兼容模式只检查各功能自身的权限。逐项授权还会限制平台可上报的最高角色，未授权的内部工具默认关闭。"],
   "permissions.internal.trusted_role_ceiling": ["平台信任上限", "限制每个适配器可授予的最高角色。实际身份由平台按机器人账号和用户 ID 核实。"],
   "permissions.internal.min_role": ["内部工具白名单", "选择最低角色即授权，留空表示禁用。绘图和语音各有独立权限，无需在这里重复授权。"],
+  "tools.transcription_enabled":["音频转写","管理员私聊可按需发送工作区音频至转写服务。需工作区读取权限，最大 8 MiB。"],
+  "tools.transcription_url":["转写地址与密钥","OpenAI 兼容的完整转写地址，支持 HTTPS 或本机回环 HTTP。更换地址后需单独保存密钥。"],
+  "tools.transcription_model":["转写模型","例如 whisper-1。支持 MP3、WAV、OGG、FLAC、M4A。"],
+  "tools.transcription_daily_limit":["每日转写次数","按 UTC 日重置，请求发出前扣次。设为 0 停止转写。",0,10000],
+  "tools.mcp_url":["MCP 服务地址与密钥","留空关闭。仅连接可信的 Streamable HTTP 服务，支持 JSON 响应。请填写完整 HTTPS 地址或本机回环 HTTP 地址。"],
+  "tools.mcp_tools":["允许的只读工具","每行一个服务端工具名，最多 32 项。需服务端标记为只读，仅管理员私聊可用。留空关闭。"],
   "tools.background_tasks":["后台任务与订阅","在生活与日程里管理。等待空闲后执行，模型步骤使用主动额度并保留最后一次。网址任务还需开启网页访问和自主浏览。关闭会暂停执行。"],
   "tools.background_min_role":["可管理任务的最低角色","仅限同一人的私聊。严格权限模式还需允许 intent_read 和 intent_manage，网页任务另需对应联网权限。"],
   "tools.web_browse": ["自主浏览", "关闭时只读本轮提供的网址或搜索结果。开启后可自主选择公开网站和跟进链接，最多跟随 3 次安全跳转。请求会向所选网站暴露访问 IP 和网址参数。"],
@@ -530,13 +536,49 @@ function updateSaveBar() {
   updateConnection();
 }
 
+function bindServiceKey(control,path,endpoint,effective) {
+  const route="/services/"+(path==="tools.mcp_url"?"mcp":"transcription");
+  const key=el("input","field-input");
+  key.type="password";
+  key.placeholder="可选的 Bearer 密钥";
+  key.autocomplete="new-password";
+  key.setAttribute("aria-label",getDescription(path)[0]+" · 密钥");
+  const status=el("p","setting-origin");
+  const save=button("保存密钥","secondary small",()=>store(false));
+  const clear=button("移除密钥","reset",()=>store(true));
+  let active, busy=false, error="";
+  function reflect(){
+    const dirty=!effective || endpoint.value!==effective || (active && active.endpoint!==effective);
+    key.disabled=busy || dirty || !active;
+    save.disabled=key.disabled || !key.value.trim();
+    clear.disabled=key.disabled;
+    clear.hidden=!active?.saved;
+    status.textContent=dirty ? "请先保存服务地址，生效后再设置密钥。" : error || (busy ? "正在保存…" : !active ? "读取中…" :
+      (active.saved ? "密钥已保存" : "未配置密钥") + (active.limit!=null ? " · 今日已用 "+active.used+" / "+active.limit : ""));
+  }
+  async function store(remove){
+    if (!active || endpoint.value!==effective || busy || (remove && !confirm("移除当前地址的密钥？"))) return;
+    busy=true;error="";reflect();
+    try {
+      active=(await request(route,{method:"PUT",body:{binding:active.binding,api_key:remove?"":key.value.trim()}})).data;
+      key.value="";
+    } catch {error="未能保存，请检查地址和密钥后刷新。"}
+    finally{busy=false;reflect();}
+  }
+  endpoint.addEventListener("input",()=>{key.value="";reflect();});
+  key.addEventListener("input",reflect);
+  control.append(key,save,clear,status);
+  reflect();
+  if(effective)request(route).then(({data})=>{active=data;reflect();}).catch(()=>{error="密钥状态不可用";reflect();});
+}
+
 function renderField(path) {
   const schema = state.schema.get(path);
   const [title, detail, min, max] = getDescription(path);
   const googleName = path === "model.name" && usesGoogleAcp();
   const thinkingLevel = path === "model.acp_thinking_level";
   const choices = thinkingLevel ? [[null, "沿用模型默认值"]] : options[path];
-  const keywords = path === "attention.wake_keywords";
+  const keywords = path === "attention.wake_keywords" || path === "tools.mcp_tools";
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
   if (schema.type === "object") return permissionMap(path, title, detail, readOnly);
   const field = el("div", "field" + (schema.multiline || keywords ? " wide" : ""));
@@ -612,6 +654,9 @@ function renderField(path) {
     input.placeholder = path === "model.name" ? "例如 deepseek-chat" : "使用默认值";
     control.append(input);
   }
+  if (!readOnly && ["tools.mcp_url","tools.transcription_url"].includes(path)) {
+    bindServiceKey(control, path, input, effective);
+  }
   if (googleName) bindGooglePicker(control, input, readOnly);
   if (thinkingLevel) bindThinkingLevels(control, input);
   if (path === "model.provider" && usesGoogleAcp()) control.append(googleCredentials());
@@ -638,7 +683,7 @@ function renderField(path) {
     input.setAttribute("aria-invalid", String(state.invalid.has(path)));
     error.hidden = !state.invalid.has(path);
     error.textContent = state.invalid.has(path)
-      ? (keywords ? "最多 64 个关键词，每个最多 128 字节。" : schema.multiline ? "请输入人格内容，或选择恢复默认。" : "请输入允许范围内的值。") : "";
+      ? (path === "tools.mcp_tools" ? "最多 32 项，名称为 1–128 位英文字母、数字、点、下划线或短横线。" : keywords ? "最多 64 个关键词，每个最多 128 字节。" : schema.multiline ? "请输入人格内容，或选择恢复默认。" : "请输入允许范围内的值。") : "";
     const declared = (state.config.configured_paths || []).includes(path);
     origin.textContent = !state.config.configured ? "显示运行值 · 磁盘配置无效"
       : state.draft.has(path) ? (state.draft.get(path) === null ? "恢复默认 · 待保存" : "修改待保存")
@@ -656,7 +701,7 @@ function renderField(path) {
       if (!Number.isFinite(value) && value !== null) invalid = true;
     } else if (keywords) {
       value = [...new Set(input.value.split(/\r?\n/).map(word => word.trim()).filter(Boolean))];
-      invalid = value.length > 64 || value.some(word => new TextEncoder().encode(word).length > 128);
+      invalid = path==="tools.mcp_tools" ? value.length>32 || value.some(n=>!/^[a-zA-Z0-9_.-]{1,128}$/.test(n)) : value.length > 64 || value.some(word => new TextEncoder().encode(word).length > 128);
     } else {
       const optional = ["tts.model","tts.voice","tts.base_url","timezone", "image_generation.agy_model", "image_generation.model", "image_generation.base_url"].includes(path);
       value = optional ? input.value.trim() || null : input.value;
@@ -944,6 +989,9 @@ function renderToolStatus() {
   for (const [symbol, title, enabled, missing] of [
     ["search", "网页搜索", active["tools.web_search_enabled"], unlisted("web_search") || (!status.search_key_configured && "缺少密钥")],
     ["network", "阅读链接", active["tools.web_fetch_enabled"], unlisted("web_fetch")],
+    ["clock","后台任务",active["tools.background_tasks"],unlisted("intent_read") || unlisted("intent_manage")],
+    ["sound","音频转写",active["tools.transcription_enabled"],!files ? "需工作区" : unlisted("workspace.read") || unlisted("audio_transcribe") || (!active["tools.transcription_daily_limit"] && "额度为零")],
+    ...(state.config.can_write ? [["network","MCP 服务",Boolean(active["tools.mcp_url"]), !active["tools.mcp_tools"]?.length ? "未选工具" : unlisted("mcp_call") || unlisted("mcp_list")]] : []),
     ["stack", "共享工作区", files],
     ["terminal", "虚拟终端", active["tools.workspace_commands"], !files ? "需工作区" : !commands.length && "命令不可用"],
   ]) {

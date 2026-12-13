@@ -48,6 +48,19 @@ fn local_allowed(
         "intent_manage" | "intent_read" => {
             direct && options.background_tasks && role >= options.background_min_role
         }
+        "audio_transcribe" => {
+            direct
+                && role == Role::Admin
+                && options.transcription_enabled
+                && config.workspace.enabled
+                && allows("workspace.read")
+        }
+        "mcp_list" | "mcp_call" => {
+            direct
+                && role == Role::Admin
+                && !options.mcp_url.is_empty()
+                && !options.mcp_tools.is_empty()
+        }
         "runtime_status" => direct && role == Role::Admin,
         "web_search" => options.web_search_enabled,
         crate::web_fetch::TOOL => options.web_fetch_enabled && role >= options.web_fetch_min_role,
@@ -256,6 +269,7 @@ impl ToolRuntime {
                 target.client_id.as_str(),
                 Workspace::TARGET
                     | chat_core::inbox::behavior::TARGET
+                    | super::integrations::TARGET
                     | crate::web_fetch::TARGET
                     | "host:search"
                     | "host:status"
@@ -323,8 +337,21 @@ impl ToolRuntime {
                 .arguments
                 .as_ref()
                 .is_some_and(|v| v["create_only"] == false);
+        if target.client_id == super::integrations::TARGET
+            && !super::integrations::same_service(&self.settings.borrow().tools, action)
+        {
+            return false;
+        }
         let direct = !(overwrite
-            || matches!(tool, "intent_read" | "intent_manage" | "runtime_status")
+            || matches!(
+                tool,
+                "intent_read"
+                    | "intent_manage"
+                    | "runtime_status"
+                    | "audio_transcribe"
+                    | "mcp_list"
+                    | "mcp_call"
+            )
             || matches!(
                 tool,
                 Workspace::COMMAND | Workspace::EXEC | Workspace::ORGANIZE
@@ -337,7 +364,8 @@ impl ToolRuntime {
             && ((tool == "intent_manage"
                 && action.arguments.as_ref().is_some_and(|args| {
                     if args["url"].is_string() {
-                        !self.settings.borrow().tools.web_browse
+                        let browse = self.settings.borrow().tools.web_browse;
+                        !browse
                             || !self.local_allowed(
                                 &origin.client_id,
                                 origin_role,
@@ -413,6 +441,33 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::{mpsc, oneshot, watch};
+
+    #[test]
+    fn external_services_require_private_admin_and_explicit_configuration() {
+        let mut c = Config::default();
+        let tools = ["audio_transcribe", "mcp_list", "mcp_call"];
+        for t in tools {
+            assert!(!local_allowed(&c, "a", Role::Admin, t, true));
+        }
+        c.workspace.enabled = true;
+        c.tools.transcription_enabled = true;
+        c.tools.mcp_url = "https://example.org/mcp".into();
+        c.tools.mcp_tools = vec!["forecast".into()];
+        for t in tools {
+            assert!(local_allowed(&c, "a", Role::Admin, t, true));
+            assert!(!local_allowed(&c, "a", Role::Admin, t, false));
+            assert!(!local_allowed(&c, "a", Role::User, t, true));
+        }
+        for url in [
+            "http://example.org",
+            "https://token@example.org",
+            "https://example.org/mcp?token=x",
+            "file:///tmp/test",
+        ] {
+            assert!(Config::parse(&format!("[tools]\nmcp_url={url:?}")).is_err());
+        }
+        assert!(Config::parse("[tools]\nmcp_url='http://127.0.0.1:8091/mcp'").is_ok());
+    }
 
     #[test]
     fn local_tools_enforce_switches_roles_and_dependencies() {

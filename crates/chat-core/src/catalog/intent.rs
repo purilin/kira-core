@@ -168,6 +168,22 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
             },
         ),
         (
+            "audio_transcribe",
+            if has(&["转写", "听录音", "语音转文字", "transcribe"]) {
+                10
+            } else {
+                0
+            },
+        ),
+        (
+            "mcp_list",
+            if has(&["mcp", "外接工具", "扩展服务"]) {
+                10
+            } else {
+                0
+            },
+        ),
+        (
             "workspace_document",
             if has(&[".pdf", ".docx", ".xlsx", "读文档", "读表格", "读取文档"]) {
                 10

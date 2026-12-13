@@ -34,6 +34,36 @@ const ROLE_MAP: &str = "permissions.internal.min_role";
 const CEILINGS: &str = "permissions.internal.trusted_role_ceiling";
 const FIELDS: &[Field] = &[
     Field {
+        path: "tools.transcription_enabled",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.transcription_enabled),
+    },
+    Field {
+        path: "tools.transcription_url",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.transcription_url),
+    },
+    Field {
+        path: "tools.transcription_model",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.transcription_model),
+    },
+    Field {
+        path: "tools.transcription_daily_limit",
+        kind: ValueType::Integer,
+        get: |c| json!(c.tools.transcription_daily_limit),
+    },
+    Field {
+        path: "tools.mcp_url",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.mcp_url),
+    },
+    Field {
+        path: "tools.mcp_tools",
+        kind: ValueType::StringList,
+        get: |c| json!(c.tools.mcp_tools),
+    },
+    Field {
         path: "permissions.internal.mode",
         kind: ValueType::Text,
         get: |c| json!(c.permissions.internal.mode),
@@ -421,7 +451,18 @@ const FIELDS: &[Field] = &[
 fn values(config: &Config, can_write: bool) -> Map<String, Value> {
     FIELDS
         .iter()
-        .filter(|f| can_write || !matches!(f.path, PERSONA | IMAGE_ENDPOINT | TTS_ENDPOINT))
+        .filter(|f| {
+            can_write
+                || !matches!(
+                    f.path,
+                    PERSONA
+                        | IMAGE_ENDPOINT
+                        | TTS_ENDPOINT
+                        | "tools.transcription_url"
+                        | "tools.mcp_url"
+                        | "tools.mcp_tools"
+                )
+        })
         .map(|field| (field.path.to_owned(), (field.get)(config)))
         .collect()
 }
@@ -473,7 +514,14 @@ pub(super) async fn view(
     let (active, active_revision) = &*state.active.borrow();
     let mut redacted = vec!["model.base_url", "environment_credentials"];
     if !access.can_write {
-        redacted.extend([PERSONA, IMAGE_ENDPOINT, TTS_ENDPOINT]);
+        redacted.extend([
+            PERSONA,
+            IMAGE_ENDPOINT,
+            TTS_ENDPOINT,
+            "tools.transcription_url",
+            "tools.mcp_url",
+            "tools.mcp_tools",
+        ]);
     }
     Ok(view_response(
         json!({
@@ -509,7 +557,7 @@ pub(super) async fn view(
 pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResponse {
     let defaults = Config::default();
     let items: Vec<_> = FIELDS.iter().map(|field| {
-        let secret = matches!(field.path, PERSONA | IMAGE_ENDPOINT | TTS_ENDPOINT) && !access.can_write;
+        let secret = matches!(field.path, PERSONA | IMAGE_ENDPOINT | TTS_ENDPOINT | "tools.transcription_url" | "tools.mcp_url" | "tools.mcp_tools") && !access.can_write;
         json!({
             "path":field.path,
             "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array", ValueType::RoleMap=>"object",ValueType::Text=>"string" },

@@ -13,6 +13,7 @@ const ACCOUNT_MARKER: &str = "agy-account\n";
 
 pub(crate) struct ModelCredentials {
     pub(crate) speech: crate::speech::Speech,
+    database: PathBuf,
     path: PathBuf,
     auth: watch::Sender<GoogleAuth>,
     account_home: PathBuf,
@@ -58,6 +59,7 @@ impl ModelCredentials {
             .filter(|key| valid_key(key))
             .map(Arc::from);
         Self {
+            database: database.to_owned(),
             speech: crate::speech::Speech::new(database),
             path,
             auth: watch::channel(value).0,
@@ -66,6 +68,36 @@ impl ModelCredentials {
             image_key_path,
             image_key: watch::channel(image_key).0,
             write_lock: Mutex::new(()),
+        }
+    }
+
+    fn service_path(&self, binding: &str) -> PathBuf {
+        let mut path = self.database.as_os_str().to_owned();
+        path.push(format!(".service-{binding}.key"));
+        PathBuf::from(path)
+    }
+
+    pub(crate) fn service_key(&self, binding: &str) -> io::Result<Option<String>> {
+        match read_private(&self.service_path(binding)) {
+            Ok(key) if valid_key(&key) => Ok(Some(key)),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) async fn save_service_key(&self, binding: &str, key: &str) -> io::Result<()> {
+        let _guard = self.write_lock.lock().await;
+        let path = self.service_path(binding);
+        if key.is_empty() {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else if valid_key(key) {
+            write_private(&path, key)
+        } else {
+            Err(io::ErrorKind::InvalidInput.into())
         }
     }
 

@@ -65,6 +65,8 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         return;
     };
     for (name, hint) in [
+        ("audio_transcribe", " audio_transcribe: 转写工作区音频。"),
+        ("mcp_list", " mcp_list / mcp_call: 查询已授权的只读扩展。"),
         ("intent_read", " intent_read: 查看私聊里的后台任务及结果。"),
         ("intent_manage", " intent_manage: 稍后处理、研究、订阅。"),
         ("history_search", " history_search: this conversation."),
@@ -135,6 +137,8 @@ fn relevant(name: &str, query: &str) -> bool {
             "网页", "网址", "链接", "网站", "打开", "访问", "url", "https://", "browse",
         ],
         "web_search" => &["搜索", "联网", "上网", "搜一下", "网上", "search"],
+        "audio_transcribe" => &["语音转文字", "听录音", "转写", "音频", "transcribe"],
+        "mcp_list" | "mcp_call" => &["mcp", "外接工具", "扩展服务"],
         "intent_read" => &["任务", "进度", "研究结果", "挂念", "订阅"],
         "intent_manage" => &["任务", "订阅", "有空", "研究", "稍后", "监听", "后台"],
         "history_search" => &["聊天记录", "历史"],

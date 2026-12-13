@@ -60,6 +60,12 @@ pub struct Tools {
     pub web_search_enabled: bool,
     pub web_fetch_enabled: bool,
     pub web_browse: bool,
+    pub transcription_enabled: bool,
+    pub transcription_url: String,
+    pub transcription_model: String,
+    pub transcription_daily_limit: u32,
+    pub mcp_url: String,
+    pub mcp_tools: Vec<String>,
     pub background_tasks: bool,
     pub background_min_role: crate::permissions::Role,
     pub web_fetch_min_role: crate::permissions::Role,
@@ -78,6 +84,12 @@ impl Default for Tools {
             web_search_enabled: true,
             web_fetch_enabled: false,
             web_browse: false,
+            transcription_enabled: false,
+            transcription_url: "https://api.openai.com/v1/audio/transcriptions".into(),
+            transcription_model: "whisper-1".into(),
+            transcription_daily_limit: 10,
+            mcp_url: String::new(),
+            mcp_tools: Vec::new(),
             background_tasks: false,
             background_min_role: Role::User,
             web_fetch_min_role: Role::User,
@@ -327,6 +339,50 @@ impl Config {
         config.image_generation.validate()?;
         if config.tools.organize_min_role == crate::permissions::Role::Guest {
             return Err("tools.organize_min_role: expected user or admin".into());
+        }
+        let tools = &config.tools;
+        for (name, endpoint) in [
+            ("transcription_url", &tools.transcription_url),
+            ("mcp_url", &tools.mcp_url),
+        ] {
+            if name == "mcp_url" && endpoint.is_empty() {
+                continue;
+            }
+            if endpoint.len() > 1024
+                || endpoint.chars().any(char::is_whitespace)
+                || url::Url::parse(endpoint).ok().is_none_or(|url| {
+                    let local = match url.host() {
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        _ => false,
+                    };
+                    !url.has_host()
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                        || url.query().is_some()
+                        || url.fragment().is_some()
+                        || !(url.scheme() == "https" || local && url.scheme() == "http")
+                })
+            {
+                return Err(format!(
+                    "tools.{name}: use HTTPS or loopback HTTP without credentials, query or fragment"
+                ));
+            }
+        }
+        let valid = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if tools.mcp_tools.len() > 32 || tools.mcp_tools.iter().any(|n| !valid(n)) {
+            return Err("tools.mcp_tools: up to 32 tool names (letters, digits, period, underscore, hyphen)".into());
+        }
+        if !valid(&tools.transcription_model) || tools.transcription_daily_limit > 10000 {
+            return Err(
+                "tools.transcription_model or tools.transcription_daily_limit is invalid".into(),
+            );
         }
         if config.tools.command_min_role == crate::permissions::Role::Guest {
             return Err("tools.command_min_role: expected user or admin".into());

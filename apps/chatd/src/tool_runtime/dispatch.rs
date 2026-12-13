@@ -59,6 +59,8 @@ impl ToolRuntime {
             .all(|plugin| plugin.before_tool(&action))
         {
             ActionStatus::Rejected
+        } else if action.client_id == integrations::TARGET {
+            self.integration(action).await
         } else if action.client_id == chat_core::inbox::behavior::TARGET {
             self.intent(action).await
         } else if action.client_id == crate::image_generation::TARGET {

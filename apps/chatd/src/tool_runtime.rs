@@ -2,6 +2,7 @@
 
 mod authorization;
 mod dispatch;
+pub(crate) mod integrations;
 mod intents;
 mod specs;
 use specs::*;
@@ -337,6 +338,9 @@ impl CatalogProvider for ToolRuntime {
                         tool.spec.id.as_str(),
                         "runtime_status"
                             | "intent_read"
+                            | "audio_transcribe"
+                            | "mcp_list"
+                            | "mcp_call"
                             | "intent_manage"
                             | Workspace::EXEC
                             | Workspace::ORGANIZE
@@ -480,6 +484,13 @@ impl CatalogProvider for ToolRuntime {
             }
         }
         let mut blocked = std::collections::BTreeMap::new();
+        integrations::append(
+            &self.settings.borrow().tools,
+            scope,
+            self.workspace.is_some(),
+            &mut tools,
+            &mut blocked,
+        );
         for spec in intents::specs() {
             if self.settings.borrow().tools.background_tasks {
                 tools.push(CatalogTool {

@@ -22,6 +22,7 @@ async fn extract(
     }
     let mut child = cmd
         .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())

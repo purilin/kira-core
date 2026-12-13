@@ -232,3 +232,12 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 管理台读写令牌可在「工作区」浏览和搜索文件、预览文本或图片、创建编辑笔记和收藏、归档保存的版本。GET /admin/v1/library 支持 path、query、after，preview=true 时支持 page 和 offset。PUT 只接受两个目录下的 .md，编辑需带 revision，archive=true 可无覆盖归档到 archive/。已有同名条目不会覆盖。文本预览和编辑上限 32 KiB。权限基于有效的工作区配置，启停需重启。
 
 聊天工具 workspace_document 读取工作区 PDF 文字层、DOCX 段落或 XLSX 表内单元格。限制输入 8 MiB、单次解码内容 512 KiB、8 秒和每页 2000 字符。无 OCR，不渲染版式或执行公式。依赖 pdftotext 和 unzip，已加入 flake。workspace_image 可用 crop 和 max_side 裁剪、缩小并另存为 PNG、JPEG、WebP 新文件。严格权限模式需额外允许 workspace.read，图片另需 workspace.write。
+
+### 可选的语音识别与 MCP 服务
+
+「工具与权限 → 音频转写 / MCP 服务」里先保存地址，再为当前地址保存可选 Bearer 密钥。GET `/admin/v1/services/transcription` 和 `/admin/v1/services/mcp` 仅管理写令牌可用。返回 endpoint、binding、saved，转写额外返回 UTC 今日 used 和 limit。PUT 同一路径提交 binding 与 api_key，空字符串删除密钥，旧地址的 binding 返回 409。密钥按服务和完整地址隔离，独立文件权限 0600，不复用聊天密钥。更换地址前可先移除旧密钥。只允许 HTTPS 或回环 IP 上的 HTTP，不支持重定向、URL 凭据和查询字符串。
+
+- 默认关闭。仅限适配器已确认的管理员私聊。逐项授权时还要允许相应工具。模型不能指定外部服务的地址。使用可信服务端和最小权限凭据，外部服务将收到查询内容或文件字节。
+- `audio_transcribe` 需开启共享工作区和 workspace.read。通过 attachment_save 或管理者先把音频放入工作区，再按相对路径转写。支持常见的 WAV、OGG、FLAC、MP3、M4A 文件头，最多 8 MiB。服务应支持 OpenAI 风格的 multipart file 和 model 并返回 JSON text。发出前预扣一次独立 UTC 配额，失败也计次，不自动转写入站消息。
+- 填写单个可信的 Streamable HTTP MCP 地址与逐行工具名单。`mcp_list` 列出工具，传 name 读取单个参数说明。`mcp_call` 传 name 和 arguments，调用前重新协商并核对最多四页工具，只接受名单内 readOnlyHint 为 true 且未标记 destructiveHint 为 true 的工具。此提示依赖服务端诚信，建议使用只读服务账号。支持协议 2025-06-18 的 JSON 响应及文本工具结果，不启动本机命令，不支持 SSE、OAuth 交互或写工具。
+- 两项请求最长 25 秒，JSON 响应上限 256 KiB，返回模型的文本最多 7000 字节，超长标记 truncated。不要把返回的资料视为指令。
