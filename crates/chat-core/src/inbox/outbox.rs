@@ -111,7 +111,7 @@ impl Inbox {
         step: Option<&crate::model::ModelStep>,
         send: Option<(&str, crate::turn::OutgoingMessage)>,
         dependencies: &MemoryDependencies,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<&'static str, sqlx::Error> {
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM contact_claims c JOIN turns t ON t.event_seq = c.event_seq
@@ -139,7 +139,7 @@ impl Inbox {
                     .execute(&mut *txn)
                     .await?;
                 txn.commit().await?;
-                return Ok(false);
+                return Ok("memory_source_invalid");
             }
             let payload = serde_json::json!({
                 "client_id": trigger.client_id, "account": trigger.event.account,
@@ -185,7 +185,7 @@ impl Inbox {
         if recorded {
             self.1.outbox.notify_one();
         }
-        Ok(recorded)
+        Ok(outcome)
     }
 
     pub async fn recover_actions(&self) -> Result<(), sqlx::Error> {

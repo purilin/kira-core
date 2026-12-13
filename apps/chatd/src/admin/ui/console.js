@@ -104,7 +104,7 @@ const descriptions = {
   "attention.max_batch_wait_ms": ["连续来消息时最多等多久", "从第一条开始计算，避免一直等下去。不能短于上面两项中的任一项。", 1],
   "attention.background_check_interval_secs": ["后台检查间隔", "影响群聊巡检和主动联系的检查节奏。300 秒即 5 分钟，不代表每 5 分钟就发消息。", 1],
   "social_contact.relationship_mode": ["主动联系对象", "选「自动」时优先沿用配置文件的联系人名单，没有名单则按熟人关系判断。"],
-  "social_contact.pace":["问候节奏","自适应会在空闲 45–120 分钟后考虑联系，有挂念或常聊天时更早。安静沿用旧节奏，频繁最快 45 分钟。对方没回应时不会追发。"],
+  "social_contact.pace":["问候节奏","首次考虑联系前，自适应等待 45–120 分钟，频繁等待 45 分钟，安静等待 4 小时。已发出问候但对方还没回应时不会追发。"],
   "social_contact.quiet_start_hour": ["停止主动问候", "按系统运行页的时区填写，例如 22 代表晚上十点。", 0, 23],
   "social_contact.quiet_end_hour": ["恢复主动问候", "可跨午夜，例如 22 点到次日 9 点。两项相同则全天不限时。", 0, 23],
   "turn.max_model_calls": ["每轮模型调用上限", "包含首次生成和工具续步。最后一次只用于作答或沉默，设为 1 时无法查询工具。", 1],
@@ -394,7 +394,8 @@ const outcomes = {
   authentication: "模型认证或权限失败", provider_unavailable: "模型服务暂不可用", request_failed: "模型请求失败",
   superseded: "已被替代", recorded: "已收件", provider_failed: "模型请求失败", incomplete: "模型输出不完整",
   memory_source_invalid: "记忆来源已失效", waiting_for_actions: "等待动作",
-  contact_claimed: "主动联系待处理", stopped: "已停止",
+  contact_claimed: "主动联系待处理", contact_interrupted: "主动联系中断",
+  invalid_contact_reply: "主动联系的发送格式无效", stopped: "已停止",
 };
 
 function routeLabel({delivery,read_reason}) {

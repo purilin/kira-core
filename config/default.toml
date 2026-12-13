@@ -96,7 +96,8 @@ legacy_message_delivery = "as_hint"
 # 带旧 routes 的配置默认沿用原名单。设为 true 可启用关系模式。
 # relationship_mode = true
 timezone = "system" # 也可填 "Asia/Shanghai"
-# adaptive 根据近期双向互动与挂念调整，quiet 沿用旧节奏，frequent 更常尝试。
+# adaptive 根据近期双向互动与挂念调整，quiet 更安静，frequent 更常尝试。
+# 话题未变时，沉默后分别等 2 / 6 / 1 小时再考虑，不随沉默次数延长。
 pace = "adaptive"
 quiet_start_hour = 22
 quiet_end_hour = 9

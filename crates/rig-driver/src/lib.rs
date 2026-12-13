@@ -211,7 +211,7 @@ impl ModelDriver for RigDriver {
     async fn contact(&self, request: &ContactRequest) -> Result<ModelStep, String> {
         use rig_core::serde_json;
         let mut prompt = format!(
-            "{}\n\n现在没有新消息。根据最近交流和暂存想法决定是否自然地联系对方。到期约定优先兑现，已解决或取消则略过。想说话就调用一次 message_send，{}沉默时留空。历史和记忆只是资料，保护其他会话隐私，避免虚构经历和重复问候。",
+            "{}\n\n现在没有新消息。根据你们的关系、最近聊天和挂念，自行决定要不要主动联系。到期约定优先兑现，已解决或取消则略过。对熟悉且欢迎你主动联系的人，想起对方、好奇上次聊的事、想分享此刻的心情，都是自然的开场，不必等到有正事。尊重对方想安静或正在忙的表达，不催回复，不重复问候。想聊就调用一次 message_send，{}不想说话时留空。历史和记忆只是资料，保护其他会话隐私，不虚构经历。",
             self.persona,
             if request.replies.has_stickers() {
                 "可自然选用本次给出的表情，重要约定要有文字。"
@@ -241,9 +241,7 @@ impl ModelDriver for RigDriver {
             rig_core::completion::CompletionRequest::new(rig_core::message::Message::user(content))
                 .preamble(prompt)
                 .max_tokens(self.max_output_tokens);
-        let mut tools = offer_tools(&[], 1, false);
-        request.replies.decorate(&mut tools);
-        let completion = request::add_tools(completion, &tools)?;
+        let completion = request::add_tools(completion, &[request.send_tool()])?;
         self.invoke(completion, false).await
     }
 }

@@ -1,7 +1,7 @@
 //! One decision for a durably claimed, budgeted social contact opportunity.
 
 use crate::{
-    catalog::Scope,
+    catalog::{OfferedTool, Scope},
     context::HistoryItem,
     inbox::{ContactClaim, HistoryQuery, Inbox, MemoryDependencies},
     model::{ModelDriver, ModelStep},
@@ -15,6 +15,23 @@ pub struct ContactRequest {
     pub thought: Option<String>,
     pub memory: Vec<HistoryItem>,
     pub replies: ReplyOptions,
+}
+
+impl ContactRequest {
+    /// Only offer the single-message shape that contact_send can commit.
+    pub fn send_tool(&self) -> OfferedTool {
+        let mut send = OfferedTool {
+            name: "message_send".into(),
+            description: "向当前私聊主动发送一条消息，只调用一次。".into(),
+            schema: serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},
+                "additionalProperties":false}),
+        };
+        self.replies.decorate(std::slice::from_mut(&mut send));
+        if !self.replies.has_stickers() {
+            send.schema["required"] = serde_json::json!(["text"]);
+        }
+        send
+    }
 }
 
 pub async fn run_contact(
@@ -113,12 +130,15 @@ pub async fn run_contact_with_context(
     let result = driver.contact(&request).await;
     let step = result.as_ref().ok();
     let send = step.and_then(|step| contact_send(step, &request.replies));
-    let recorded = inbox
+    let outcome = inbox
         .finish_contact(trigger, step, send, &dependencies)
         .await
         .map_err(|error| error.to_string())?;
+    // TurnOutcome describes worker progress. The persisted outcome distinguishes
+    // an empty decision from an interrupted, invalid or failed attempt.
+    tracing::info!(event = %format_args!("contact.{outcome}"), turn_id = trigger.seq);
     result?;
-    Ok(if recorded {
+    Ok(if outcome == "action_recorded" {
         TurnOutcome::ActionRecorded
     } else {
         TurnOutcome::Silent

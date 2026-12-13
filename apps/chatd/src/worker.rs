@@ -276,8 +276,8 @@ async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut models: Models, lane:
                 Ok(TurnOutcome::Idle) => {
                     retry_delay = 1;
                 }
-                Ok(outcome) => {
-                    tracing::info!(event = "turn.finished", ?outcome);
+                Ok(_) => {
+                    // The turn and contact paths already log their committed outcomes with IDs.
                     retry_delay = 1;
                     continue;
                 }

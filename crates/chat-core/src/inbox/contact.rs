@@ -14,7 +14,7 @@ struct Timing {
     after_silence: i64,
 }
 
-fn timing(pace: ContactPace, thought: bool, regular: bool, skips: i64) -> Timing {
+fn timing(pace: ContactPace, thought: bool, regular: bool) -> Timing {
     let (away, after_send) = match pace {
         ContactPace::Quiet => (4 * HOUR, 7 * DAY),
         ContactPace::Frequent => (45 * MINUTE, DAY),
@@ -22,13 +22,12 @@ fn timing(pace: ContactPace, thought: bool, regular: bool, skips: i64) -> Timing
         ContactPace::Adaptive if regular => (75 * MINUTE, 30 * HOUR),
         ContactPace::Adaptive => (2 * HOUR, 2 * DAY),
     };
-    // Repeated decisions not to speak must not consume the proactive budget every hour.
-    let after_silence = match (pace, skips) {
-        (ContactPace::Quiet, _) => 6 * HOUR,
-        (_, 3..) => DAY,
-        (_, 2) => 6 * HOUR,
-        (ContactPace::Frequent, _) => HOUR,
-        _ => 2 * HOUR,
+    // Silence means no delivery was attempted. Reconsider at a stable cadence
+    // even if the same conversation has been quiet for several checks.
+    let after_silence = match pace {
+        ContactPace::Quiet => 6 * HOUR,
+        ContactPace::Frequent => HOUR,
+        ContactPace::Adaptive => 2 * HOUR,
     };
     Timing {
         away,
@@ -188,10 +187,10 @@ impl Inbox {
         };
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let thought = Self::find_contact_thought(&mut txn, person, scope, now_ms).await?;
-        let skips=sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM contact_claims c JOIN turns t ON t.event_seq=c.event_seq
-            WHERE c.person_key=? AND c.inbound_seq=? AND t.outcome='silent' LIMIT 3)")
-            .bind(person).bind(last).fetch_one(&mut *txn).await?;
-        let timing = timing(pace, thought.is_some(), regular, skips);
+        let timing = timing(pace, thought.is_some(), regular);
+        // A newer live message or a newer thought can resume the usual away
+        // interval. A thought is still pending until delivery, so compare its
+        // source against the claim to avoid accelerating every check.
         let inbound: Option<i64> = sqlx::query_scalar(
             "WITH room AS (
                 SELECT e.* FROM events e WHERE client_id = ?1 AND account = ?2
@@ -230,13 +229,16 @@ impl Inbox {
                    (c.claimed_ms + CASE
                         WHEN EXISTS(SELECT 1 FROM actions a WHERE a.event_seq=c.event_seq AND a.status IN ('pending','in_flight','succeeded','unknown'))
                             THEN ?7 * COALESCE(pref.interval_multiplier, 1)
-                        WHEN EXISTS(SELECT 1 FROM turns t WHERE t.event_seq=c.event_seq AND t.outcome='silent') THEN ?8
+                        WHEN EXISTS(SELECT 1 FROM turns t WHERE t.event_seq=c.event_seq AND t.outcome='silent')
+                            THEN CASE WHEN m.seq > c.event_seq OR ?9 > COALESCE(c.thought_seq,0)
+                                      THEN ?10 ELSE ?8 END
                         ELSE 1800000 END > ?5
                     OR (m.seq <= c.event_seq AND EXISTS (
                        SELECT 1 FROM actions a WHERE a.event_seq = c.event_seq
                        AND a.status IN ('pending','in_flight','succeeded','unknown')))))",
         ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(person).bind(now_ms)
          .bind(now_ms.saturating_sub(timing.away)).bind(timing.after_send).bind(timing.after_silence)
+         .bind(thought.as_ref().map(|(seq,_)| *seq)).bind(timing.away)
          .fetch_optional(&mut *txn).await?;
         let Some(inbound_seq) = inbound else {
             return Ok(None);

@@ -557,6 +557,16 @@ async function showOverview() {
 }
 
 const logNames = {
+  "turn.completed": "对话回合结束",
+  "contact.claimed": "开始考虑主动联系",
+  "follow_up.claimed": "开始处理到期约定",
+  "contact.silent": "主动联系 · 这次选择沉默",
+  "contact.action_recorded": "主动联系 · 消息已排队",
+  "contact.incomplete": "主动联系 · 模型输出不完整",
+  "contact.invalid_contact_reply": "主动联系 · 发送格式不符合要求",
+  "contact.provider_failed": "主动联系 · 模型请求失败",
+  "contact.superseded": "主动联系 · 情况变化，已取消",
+  "contact.memory_source_invalid": "主动联系 · 记忆来源已失效",
   "model.acp_thinking_level_unavailable": "所选思考强度不可用，已沿用模型当前档位",
   "image.generated": "图像已生成并保存",
   "image.generation_failed": "Antigravity 绘图失败",

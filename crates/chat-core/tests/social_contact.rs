@@ -1,7 +1,7 @@
 //! Exercise the empty-inbox path through the same durable outbox as ordinary replies.
 use chat_core::{
     catalog::{Catalog, Scope},
-    config::{Attention, Budget, Turn},
+    config::{Attention, Budget, ContactPace, Turn},
     contact_turn::{ContactRequest, run_contact},
     event::Event,
     inbox::{ContactClaim, Inbox},
@@ -41,6 +41,10 @@ impl ModelDriver for Fake {
     }
     async fn contact(&self, req: &ContactRequest) -> Result<ModelStep, String> {
         assert!(req.history.len() >= 2);
+        let tool = req.send_tool();
+        assert_eq!(tool.name, "message_send");
+        assert_eq!(tool.schema["properties"], json!({"text":{"type":"string"}}));
+        assert_eq!(tool.schema["required"], json!(["text"]));
         assert!(
             !serde_json::to_string(&req.history)
                 .unwrap()
@@ -260,12 +264,17 @@ async fn failed_contact_backs_off_without_week_lock_or_losing_plain_text() {
     process(&db, &sent).await;
     let due = jiff::Timestamp::now().as_millisecond() + 5 * 3_600_000;
     let first = claim(&db, due, 5).await.unwrap();
+    let id = first.turn_id();
     assert_eq!(
         run_contact(&db, &Proposal(true), first).await.unwrap(),
         TurnOutcome::Silent
     );
-    assert!(claim(&db, due + 60_000, 5).await.is_none());
-    let retry = claim(&db, due + 3_600_000, 5).await.unwrap();
+    assert_eq!(
+        db.admin_turn(id).await.unwrap().unwrap()["outcome"],
+        "incomplete"
+    );
+    assert!(claim(&db, due + 1_800_000 - 1, 5).await.is_none());
+    let retry = claim(&db, due + 1_800_000, 5).await.unwrap();
     assert_eq!(
         run_contact(&db, &Proposal(false), retry).await.unwrap(),
         TurnOutcome::ActionRecorded
@@ -392,7 +401,7 @@ async fn wake_only_group_reads_chatter_as_history_without_authority_or_extra_cal
 }
 
 #[tokio::test]
-async fn adaptive_contact_honors_quiet_pace_and_backs_off_after_silence() {
+async fn adaptive_contact_honors_quiet_pace_and_rechecks_without_escalating() {
     let dir = tempfile::tempdir().unwrap();
     let db = Inbox::open(&dir.path().join("pace.db")).await.unwrap();
     db.publish("ws", &event("first")).await.unwrap();
@@ -410,18 +419,107 @@ async fn adaptive_contact_honors_quiet_pace_and_backs_off_after_silence() {
                 total_cloud_calls_per_day: 30,
                 proactive_cloud_calls_per_day: 10
             },
-            chat_core::config::ContactPace::Quiet
+            ContactPace::Quiet
         )
         .await
         .unwrap()
         .is_none()
     );
-    for at in [2, 4] {
-        let request = claim(&db, now + at * hour, 10).await.unwrap();
-        run_contact(&db, &Fake { silent: true }, request)
+    for at in [2, 4, 6, 8] {
+        let due = now + at * hour;
+        if at > 2 {
+            assert!(claim(&db, due - 1, 10).await.is_none());
+        }
+        let request = claim(&db, due, 10).await.unwrap();
+        assert_eq!(
+            run_contact(&db, &Fake { silent: true }, request)
+                .await
+                .unwrap(),
+            TurnOutcome::Silent
+        );
+    }
+    db.close().await;
+    let db = Inbox::open(&dir.path().join("pace.db")).await.unwrap();
+    assert!(claim(&db, now + 10 * hour - 1, 10).await.is_none());
+    // Four decisions spent four calls. Eligibility checks don't spend any.
+    assert!(claim(&db, now + 10 * hour, 4).await.is_none());
+    let next = claim(&db, now + 10 * hour, 5).await.unwrap();
+    assert_eq!(
+        run_contact(&db, &Fake { silent: false }, next)
+            .await
+            .unwrap(),
+        TurnOutcome::ActionRecorded
+    );
+    let sent = Mutex::new(Vec::new());
+    process(&db, &sent).await;
+    assert_eq!(*sent.lock().unwrap(), ["陶杯做好了吗？"]);
+    assert!(claim(&db, now + 5 * DAY, 10).await.is_none());
+}
+
+#[tokio::test]
+async fn quiet_and_frequent_keep_their_own_silence_intervals() {
+    let hour = 3_600_000;
+    for (pace, interval) in [
+        (ContactPace::Frequent, hour),
+        (ContactPace::Quiet, 6 * hour),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&dir.path().join("pace.db")).await.unwrap();
+        db.publish("ws", &event("first")).await.unwrap();
+        process(&db, &Mutex::new(Vec::new())).await;
+        let start = jiff::Timestamp::now().as_millisecond() + 4 * hour;
+        let budget = Budget {
+            total_cloud_calls_per_day: 10,
+            proactive_cloud_calls_per_day: 10,
+        };
+        let get = async |at| {
+            db.claim_contact_with_pace("friend", &scope(), at, "social", &budget, pace)
+                .await
+                .unwrap()
+        };
+        for n in 0..4 {
+            let due = start + n * interval;
+            if n > 0 {
+                assert!(get(due - 1).await.is_none());
+            }
+            let request = get(due).await.unwrap();
+            run_contact(&db, &Fake { silent: true }, request)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_thought_can_advance_one_reconsideration_but_cannot_keep_waking_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thought.db");
+    let db = Inbox::open(&path).await.unwrap();
+    db.publish("ws", &event("first")).await.unwrap();
+    process(&db, &Mutex::new(Vec::new())).await;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let first = now + 2 * 3_600_000;
+    let silent = Fake { silent: true };
+    run_contact(&db, &silent, claim(&db, first, 10).await.unwrap())
+        .await
+        .unwrap();
+    // A thought about the existing conversation appeared after the decision.
+    let pool =
+        sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
             .await
             .unwrap();
-    }
-    assert!(claim(&db, now + 6 * hour, 10).await.is_none());
-    assert!(claim(&db, now + 10 * hour, 10).await.is_some());
+    sqlx::query(
+        "INSERT INTO contact_thoughts(source_seq,person_key,thought,expires_ms)
+                 SELECT seq,'friend','陶杯',? FROM events WHERE external_id='first'",
+    )
+    .bind(now + DAY)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fresh = first + 45 * 60_000;
+    assert!(claim(&db, fresh - 1, 10).await.is_none());
+    let request = claim(&db, fresh, 10).await.unwrap();
+    run_contact(&db, &silent, request).await.unwrap();
+    assert!(claim(&db, fresh + 45 * 60_000, 10).await.is_none());
+    assert!(claim(&db, fresh + 2 * 3_600_000, 10).await.is_some());
 }

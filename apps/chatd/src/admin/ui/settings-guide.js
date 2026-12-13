@@ -69,7 +69,11 @@ function settingAdvice(section,v) {
     case "回复节奏": return ["自然对话会等你说完再处理，模型生成时间另计。即时交互跳过等待和模拟打字。","即时模式","attention.legacy_message_delivery"];
     case "群聊注意力": return [!observation ? "已关闭主动巡检。被提及、唤醒或互动时仍可参考同群近期消息。"
       : !budget ? "主动额度为 0，群聊不会主动巡检。" : "巡检与私聊问候共用每天 "+budget+" 次主动额度。群聊上限可设得更低，给私聊留余量。","每日额度",proactive];
-    case "主动联系": return [budget ? "每天共享 "+budget+" 次主动调用。符合条件时才会考虑联系，可能选择沉默。" : "主动额度为 0，当前不会主动问候。先分配额度，再选择联系人和安静时段。","每日额度",proactive];
+    case "主动联系": {
+      const hours={adaptive:2,frequent:1,quiet:6}[v("social_contact.pace")];
+      return [budget ? "同一话题沉默后，等 "+hours+" 小时再考虑，连续沉默也不延长。有新消息或新挂念时可提前。每次评估消耗 1 次主动额度，每天共享 "+budget+" 次。"
+        : "主动额度为 0，当前不会主动问候。先分配额度，再选择联系人和安静时段。","每日额度",proactive];
+    }
     case "每日额度": return ["按 UTC 零点重置。一次聊天可能多次调用模型。主动调用和记忆整理都计入总额度，语音、画图各自计数。","记忆整理","memory.semantic_calls_per_day"];
     case "记忆与整理": return ["近期聊天直接进入上下文。空闲整理另外调用模型，受每日总额度限制。","每日额度","budget.total_cloud_calls_per_day"];
     case "对话上下文": return ["条数和字节数同时限制本轮带入的聊天历史。先碰到哪一项就停止增加，不会删除已存记录。"];

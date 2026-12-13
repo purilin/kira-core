@@ -91,3 +91,13 @@ test("credential presence is separate from the outcome of the last provider call
   assert.match(searchCheck({at:1,result:"search_unauthorized"}),/授权失败/);
   assert.match(searchCheck({at:1,result:"ok"}),/搜索成功/);
 });
+
+test("contact guidance follows the selected pace and warns about a disabled budget",()=>{
+  const {settingAdvice}=settings();
+  for (const [pace,hours] of [["adaptive",2],["frequent",1],["quiet",6]]) {
+    const values={"social_contact.pace":pace,"budget.proactive_cloud_calls_per_day":10};
+    const [message]=settingAdvice("主动联系",p=>values[p]);
+    assert.ok(message.includes("等 "+hours+" 小时"));
+  }
+  assert.match(settingAdvice("主动联系",()=>0)[0],/不会主动问候/);
+});
