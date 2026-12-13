@@ -1,0 +1,53 @@
+:root[data-palette=tea] {--hue:169; --canvas:#f1f7f5; --ink:#183932; --muted:#506961; --border:#dce9e5; --primary:#087765; --accent:#056957; --accent-tint:#dcf4ec; --hover:#edf8f4}
+:root[data-palette=rose] {--hue:338; --canvas:#fbf5f7; --ink:#402733; --muted:#775666; --border:#ecdfe6; --primary:#b3386d; --accent:#a3275e; --accent-tint:#fce5f0; --hover:#fdf0f6}
+:root[data-palette=ocean] {--hue:212; --canvas:#f2f6fc; --ink:#192f4c; --muted:#536682; --border:#dbe6f6; --primary:#235fba; --accent:#2055a5; --accent-tint:#e3eeff; --hover:#edf3fe}
+:root[data-palette=amber] {--hue:29; --canvas:#fbf7ef; --ink:#432e19; --muted:#76634f; --border:#ede3cf; --primary:#a34e11; --accent:#94440c; --accent-tint:#ffead3; --hover:#fcf3e6}
+:root[data-palette]:not([data-palette=iris]) {
+  --primary-hover:color-mix(in srgb,var(--primary) 85%,black); --focus:var(--primary);
+  --strong-border:color-mix(in srgb,var(--border) 85%,var(--accent));
+  --chart-received:var(--primary); --chart-sent:hsl(calc(var(--hue) + 90) 43% 46%); --sky:var(--accent-tint);
+}
+:root[data-palette]:not([data-palette=iris])[data-theme=dark] {
+  --canvas:hsl(var(--hue) 18% 9%); --surface:hsl(var(--hue) 16% 14%); --rail:hsl(var(--hue) 18% 11%);
+  --ink:hsl(var(--hue) 20% 94%); --muted:hsl(var(--hue) 14% 78%); --border:hsl(var(--hue) 14% 23%);
+  --primary:hsl(var(--hue) 78% 77%); --accent:var(--primary); --on-primary:hsl(var(--hue) 52% 14%);
+  --primary-hover:hsl(var(--hue) 78% 85%); --accent-tint:hsl(var(--hue) 31% 22%); --hover:hsl(var(--hue) 18% 19%);
+}
+.appearance {width:min(420px,92vw);border-radius:20px;padding:24px}
+.appearance-header,.settings-results,.settings-route {display:flex;align-items:center;justify-content:space-between;gap:10px}
+.appearance h3 {font-size:13px;color:var(--muted);margin:22px 0 10px}
+.appearance p {margin:18px 0 0;font-size:12px}
+.appearance-mode,.appearance-palette {display:grid;gap:7px;grid-template-columns:repeat(3,1fr)}
+.appearance-palette {grid-template-columns:repeat(5,1fr)}
+.appearance button[data-value] {border:1px solid var(--border);background:var(--canvas);color:var(--ink);padding:10px 2px;border-radius:12px;font-size:13px}
+.appearance button[aria-pressed=true] {background:var(--accent-tint);color:var(--accent);border-color:var(--accent);font-weight:650}
+.swatch {display:block;width:27px;height:27px;border-radius:50%;margin:0 auto 7px;background:linear-gradient(135deg,var(--color,#7454d7) 60%,white 220%)}
+[data-value=tea] {--color:#148673}
+[data-value=rose] {--color:#c8457c}
+[data-value=ocean] {--color:#3973ce}
+[data-value=amber] {--color:#ca6f27}
+#groups {margin-bottom:10px;flex-wrap:wrap}
+#subgroups {display:flex;gap:5px;flex-wrap:wrap;margin:0 0 18px;align-items:center}
+#subgroups button {padding:7px 13px;color:var(--muted);border-radius:20px;font-size:13px;background:transparent;border:1px solid transparent}
+#subgroups button:hover {color:var(--accent);border-color:var(--border)}
+#subgroups button[aria-pressed=true],#subgroups .settings-results button {background:var(--accent-tint);color:var(--accent);font-weight:600}
+.settings-results {width:100%;color:var(--muted);font-size:13px;padding-left:8px}
+.settings-route {padding:15px 20px;border:1px solid var(--border);background:var(--surface);border-radius:14px;color:var(--accent);font-size:14px;text-decoration:none}
+.settings-route .icon:last-child {margin-left:auto}
+.setting-target {background:var(--accent-tint);box-shadow:inset 3px 0 var(--accent)}
+#settings-content .timeline-empty {display:grid;justify-items:center;gap:16px}
+@media (prefers-reduced-motion:no-preference) {
+  #settings-content > section {animation:settings-in .18s ease-out both}
+  @keyframes settings-in {from {opacity:.45;transform:translateY(4px)} to {opacity:1;transform:none}}
+}
+@media (max-width:760px) {
+  #subgroups button {font-size:12px;padding:7px 9px}
+  .settings-header .search-wrap {flex-basis:100%}
+  .settings-header {flex-wrap:wrap}
+}
+.settings-shortcuts button {display:flex;align-items:center;justify-content:space-between;width:100%;padding:9px 18px;border:0;color:var(--muted);font-size:13px;background:transparent;border-radius:0}
+.settings-shortcuts button:hover,.settings-shortcuts button:focus-visible {color:var(--accent);background:var(--accent-tint)}
+.settings-shortcuts button:last-child {margin-bottom:8px}
+.settings-shortcuts button .icon {width:14px;height:14px}
+.settings-status {max-height:calc(100dvh - 100px);overflow:auto}
+@media(max-width:1050px){.settings-status{max-height:none;overflow:visible}}

@@ -514,6 +514,7 @@ const chatPanel = (() => {
   };
   $("chat-model").onclick = () => {
     state.group = "model";
+    state.section = "模型";
     $("settings-search").value = "";
     $("modified-only").checked = false;
   };

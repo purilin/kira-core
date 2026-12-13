@@ -39,42 +39,6 @@ const views = {
   settings: ["配置", "管理对话、工具权限和运行方式。"],
 };
 
-const groups = [
-  { id: "model", title: "模型与人格", icon: "chip", sections: [
-    ["模型", ["model.provider", "model.name", "model.acp_thinking_level", "model.acp_reuse_process", "model.input_modalities", "model.image_read_mode", "model.max_output_tokens"]],
-    ["核心人格", ["persona.system_prompt"]],
-    ["采样", ["model.temperature", "model.top_p", "model.presence_penalty", "model.frequency_penalty"]],
-  ] },
-  { id: "tools", title: "工具与权限", icon: "key", sections: [
-    ["身份与授权", ["permissions.internal.mode", "permissions.internal.trusted_role_ceiling"]],
-    ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_browse", "tools.web_fetch_min_role"]],
-    ["共享工作区", ["workspace.enabled", "tools.workspace_min_role", "tools.workspace_overwrite"]],
-    ["虚拟终端", ["tools.workspace_commands", "tools.command_min_role", "tools.workspace_organize", "tools.organize_min_role"]],
-    ["工具白名单", ["permissions.internal.min_role"]],
-  ] },
-  { id: "expression", title: "语音与表情", icon: "sound", sections: [
-    ["语音回复", ["tts.enabled", "tts.provider", "tts.voice", "tts.automatic", "tts.min_role", "tts.daily_limit"]],
-    ["合成选项", ["tts.model", "tts.base_url", "tts.speed", "tts.timeout_secs"]],
-  ]},
-  { id: "drawing", title: "图像生成", icon: "spark", sections: [
-    ["画图工具", ["image_generation.enabled", "image_generation.provider", "image_generation.daily_limit", "image_generation.min_role"]],
-    ["供应商设置", ["image_generation.agy_model", "image_generation.model", "image_generation.base_url", "image_generation.timeout_secs"]],
-  ] },
-  { id: "attention", title: "回复与注意力", icon: "clock", sections: [
-    ["回复节奏", ["attention.legacy_message_delivery", "attention.pace_replies", "attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.background_check_interval_secs"]],
-    ["群聊注意力", ["attention.group_observation_calls_per_day", "attention.group_sleep_minutes", "attention.wake_keywords"]],
-    ["回合限制", ["turn.parallel_conversations", "turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
-    ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
-  ] },
-  { id: "memory", title: "记忆与预算", icon: "stack", sections: [
-    ["记忆", ["memory.cross_conversation_search", "memory.semantic_calls_per_day", "turn.history_items", "turn.history_bytes"]],
-    ["每日额度", ["budget.total_cloud_calls_per_day", "budget.proactive_cloud_calls_per_day"]],
-  ] },
-  { id: "runtime", title: "运行", icon: "terminal", sections: [
-    ["运行设置", ["timezone", "server.write_action_timeout_secs", "logging.level"]],
-  ] },
-];
-
 const descriptions = {
   "turn.parallel_conversations": ["并行会话数", "同时等待模型回复的会话数。同一会话始终按顺序处理。", 1, 4],
   "permissions.internal.mode": ["授权模式", "兼容模式只检查各功能自身的权限。逐项授权还会限制平台可上报的最高角色，未授权的内部工具默认关闭。"],
@@ -136,7 +100,7 @@ const descriptions = {
   "turn.max_model_calls": ["每轮模型调用上限", "包含最初回复和工具续步。", 1],
   "turn.max_tool_calls": ["每轮工具调用上限", "同一回合可处理的工具调用总数。", 1],
   "turn.max_visible_tools": ["模型可见工具上限", "每次模型请求最多附带的工具数。", 1],
-  "memory.cross_conversation_search": ["跨会话记忆查询", "开启后，所有会话可查询跨平台聊天与记忆，私聊也能带入少量不含群名和正文的近期本人活动。"],
+  "memory.cross_conversation_search": ["跨会话记忆查询", "开启后，所有会话可查询跨平台聊天与记忆，私聊可回忆近期活动，并在话题相关时带入已绑定账号的私聊短摘录。只在所有接入会话都可信时开启。"],
   "memory.semantic_calls_per_day": ["每日空闲整理额度", "计入总额度。设为 0 时关闭模型整理。", 0],
   "turn.history_items": ["近期历史条数", "加入回合上下文的最大条数。", 1, 64],
   "turn.history_bytes": ["近期历史字节数", "加入回合上下文的大小上限。", 1024, 65536],
@@ -312,7 +276,7 @@ function openConnect() {
 }
 
 function mustDiscard() {
-  return (state.draft.size || memoryConsole.dirty) && !window.confirm("还有未保存的更改。确认丢弃？");
+  return (state.draft.size || memoryConsole.dirty || lifePanel.dirty) && !window.confirm("还有未保存的更改。确认丢弃？");
 }
 
 $("connect-form").addEventListener("submit", async (event) => {
@@ -374,9 +338,10 @@ function applyConfig(response, reset = false) {
 }
 
 $("disconnect").addEventListener("click", () => {
-  if (state.saving || mustDiscard()) return;
+  if (state.saving || !lifePanel.canLeave() || mustDiscard()) return;
   chatPanel.reset();
   lifePanel.reset();
+  resetSettingsNavigation();
   clientPanel.reset();
   rememberToken("");
   state.token = "";
@@ -842,7 +807,7 @@ function renderPromptLayers() {
   const heading = el("div", "panel-heading");
   heading.append(el("h2", "", "提示词分层"), el("span", "badge", "只读"));
   const body = el("div", "prompt-layers");
-  body.append(el("p", "prompt-note", "核心人格在上方编辑。Core 按会话和当前步骤加载下面适用的规则，未标记的会话使用通用规则。主动联系和记忆整理使用各自的任务提示。"));
+  body.append(el("p", "prompt-note", "核心人格可在「模型与人格 → 核心人格」编辑。Core 按会话和当前步骤加载下面适用的规则，未标记的会话使用通用规则。主动联系和记忆整理使用各自的任务提示。"));
   for (const [key, title, entries] of promptSections) {
     const group = el("details", "prompt-layer");
     group.append(el("summary", "", title));
@@ -996,75 +961,6 @@ function renderToolStatus() {
   details.append(el("p", "", hint));
   section.append(heading, grid, details);
   return section;
-}
-
-function renderSettings() {
-  if (!state.config) return;
-  const nav = groups.map((group) => {
-    const tab = button(group.title, "", () => {
-      state.group = group.id;
-      $("settings-search").value = "";
-      $("modified-only").checked = false;
-      renderSettings();
-      $("groups").querySelector('[aria-pressed="true"]')?.focus();
-    });
-    tab.prepend(icon(group.icon));
-    tab.setAttribute("aria-pressed", String(state.group === group.id));
-    return tab;
-  });
-  $("groups").replaceChildren(...nav);
-  const search = $("settings-search").value.trim().toLowerCase();
-  $("permission-view").setAttribute("aria-pressed", String(search === "权限"));
-  const modifiedOnly = $("modified-only").checked;
-  const configured = state.config.configured_paths || [];
-  const contents = [];
-  let accessList;
-  for (const group of groups) {
-    if (group.id !== state.group && !search && !modifiedOnly) continue;
-    if (group.id === "attention" && !search && !modifiedOnly) contents.push(readingGuide());
-    if (group.id === "tools" && !search && !modifiedOnly && state.config.tool_status) {
-      contents.push(renderToolStatus());
-    }
-    for (const [title, paths] of group.sections) {
-      const matches = paths.filter((path) => state.schema.has(path) && settingApplies(path)
-        && (!modifiedOnly || configured.includes(path) || state.draft.has(path))
-        && (!search || (search === "权限" ? path.includes("min_role") || path.startsWith("permissions.")
-          : [path, group.title, title, ...getDescription(path), ...permissionKeywords(path)].join(" ").toLowerCase().includes(search))));
-      if (!matches.length) continue;
-      const section = el("section", "card");
-      const heading = el("div", "panel-heading");
-      heading.append(el("h2", "", title));
-      section.append(heading, ...matches.map(renderField));
-      if (search === "权限" && matches.includes(toolRoles)) accessList = section;
-      else contents.push(section);
-      if (matches.includes("persona.system_prompt") && state.config.prompt_layers && !modifiedOnly) {
-        contents.push(renderPromptLayers());
-      }
-    }
-    if (group.id === "attention" && !modifiedOnly
-        && (!search || ["黑名单", "会话", "blacklist"].some(term => term.includes(search)))) {
-      contents.push(renderConversationBlacklist());
-    }
-    if (group.id === "expression" && !search && !modifiedOnly && state.config.can_write) {
-      contents.splice(1,0,expressionCard("凭据与试听", speechControls(true)));
-      contents.push(expressionCard("表情收藏", stickerLibrary()));
-    }
-    if (group.id === "drawing" && !search && !modifiedOnly && state.schema.has("image_generation.enabled")) {
-      const usage = renderDrawingStatus();
-      if (usage) contents.push(usage);
-      contents.push(renderDrawingCredentials());
-    }
-    if (group.id === "model" && search && !modifiedOnly && state.config.prompt_layers
-        && !contents.some(section => section.querySelector(".prompt-layers"))
-        && ["提示词", "场景", "私聊", "群聊", "平台场景说明", "prompt"].some(term => term.includes(search))) {
-      contents.push(renderPromptLayers());
-    }
-  }
-  if (accessList) contents.push(accessList);
-  if (!contents.length) contents.push(el("div", "card timeline-empty", "没有符合条件的设置。"));
-  $("settings-content").replaceChildren(...contents);
-  renderSettingsStatus();
-  updateSaveBar();
 }
 
 async function rebase() {
@@ -1351,16 +1247,8 @@ $("next-turns").addEventListener("click", () => loadTurns(true));
 for (const id of ["access-badge", "empty-connect", "connection-button"]) $(id).addEventListener("click", openConnect);
 $("close-connect").addEventListener("click", () => $("connect-dialog").close());
 $("connect-dialog").addEventListener("close", () => { $("token").value = ""; });
-$("settings-search").addEventListener("input", renderSettings);
-$("modified-only").addEventListener("change", renderSettings);
-$("theme").addEventListener("click", () => {
-  const dark = document.documentElement.dataset.theme !== "dark";
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  try { localStorage.setItem("kira-theme",document.documentElement.dataset.theme); } catch {}
-  $("theme").replaceChildren(icon(dark ? "sun" : "moon"));
-  $("theme").setAttribute("aria-pressed", String(dark));
-  window.dispatchEvent(new Event("console-theme"));
-});
+$("settings-search").addEventListener("input", () => renderSettings());
+$("modified-only").addEventListener("change", () => renderSettings());
 window.addEventListener("hashchange", () => {
   setNotice("");
   loadView();

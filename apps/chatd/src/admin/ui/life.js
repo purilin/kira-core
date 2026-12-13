@@ -147,5 +147,5 @@ const lifePanel = (() => {
       render(data);
     } catch(e) {if (turn === version) setNotice(e.message,"danger");}
   }
-  return {load,reset,canLeave};
+  return {load,reset,canLeave,get dirty(){return dirty;}};
 })();
