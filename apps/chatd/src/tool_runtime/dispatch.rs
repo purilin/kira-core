@@ -68,7 +68,13 @@ impl ToolRuntime {
                 return ActionStatus::RejectedWith(json!({"code":"workspace_unavailable"}));
             };
             self.drawing
-                .run(&self.inbox, workspace, &self.settings, &action)
+                .run(
+                    &self.inbox,
+                    workspace,
+                    &self.settings,
+                    &self.platforms,
+                    &action,
+                )
                 .await
         } else if action.client_id == crate::web_fetch::TARGET {
             let browse = self.settings.borrow().tools.web_browse;
@@ -278,7 +284,7 @@ impl ToolRuntime {
             .fetch_attachment(&source, action.authority.as_ref())
             .await
         {
-            Ok(bytes) => bytes,
+            Ok(media) => media.bytes,
             Err(reason) => return reject(reason.as_str()),
         };
         let (bytes, approval) = if let Some(description) = favorite {

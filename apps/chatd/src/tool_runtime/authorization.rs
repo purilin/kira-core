@@ -242,7 +242,16 @@ impl ToolRuntime {
         let policy = self.settings.borrow().permissions.internal.clone();
         let tool = action.tool.as_deref().unwrap_or("message.send");
         let drawing = target.client_id == crate::image_generation::TARGET;
-        let transfer = transfer_permissions(&target.client_id, tool);
+        let chat_reference = drawing
+            && action
+                .arguments
+                .as_ref()
+                .is_some_and(|args| args.get("image_id").is_some());
+        let transfer = if chat_reference {
+            Some(("media.fetch", "image_open"))
+        } else {
+            transfer_permissions(&target.client_id, tool)
+        };
         let actual_target = if transfer.is_some() { &origin } else { &target };
         let platform_operation = transfer.map_or(tool, |(operation, _)| operation);
         let (Ok(origin_managed), Ok(target_managed)) = (
@@ -334,8 +343,23 @@ impl ToolRuntime {
             Role::Guest
         };
         if drawing {
-            return tool == crate::image_generation::TOOL
-                && self.image_allowed(&origin.client_id, origin_role);
+            if tool != crate::image_generation::TOOL
+                || !self.image_allowed(&origin.client_id, origin_role)
+                || (action
+                    .arguments
+                    .as_ref()
+                    .is_some_and(|args| args.get("reference_path").is_some())
+                    && !self.local_allowed(&origin.client_id, origin_role, "workspace.read", false))
+            {
+                return false;
+            }
+            if !chat_reference {
+                return true;
+            }
+            if !policy.allows(&origin.client_id, origin_role, "image_open") {
+                return false;
+            }
+            // Continue through the adapter's media.fetch check and bind its revision.
         }
         let overwrite = target.client_id == Workspace::TARGET
             && tool == "workspace.write"
@@ -367,6 +391,7 @@ impl ToolRuntime {
                 Ok(true)
             );
         if internal
+            && !drawing
             && ((tool == "intent_manage"
                 && action.arguments.as_ref().is_some_and(|args| {
                     if args["url"].is_string() {
@@ -418,7 +443,10 @@ impl ToolRuntime {
             else {
                 return false;
             };
-            if !result.allowed || result.role < min {
+            if !result.allowed
+                || result.role < min
+                || (chat_reference && !policy.allows(&origin.client_id, result.role, "image_open"))
+            {
                 return false;
             }
             if action.voice && !self.speech_role(&target.client_id, result.role) {

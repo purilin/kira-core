@@ -22,6 +22,8 @@ pub(super) struct Client {
 
 struct ImageTool {
     image_name: String,
+    reference: Option<String>,
+    reference_seen: bool,
     id: Option<String>,
     completed: bool,
 }
@@ -46,10 +48,13 @@ impl Client {
         has_api_key: bool,
         model: &str,
         image_name: &str,
+        reference: Option<String>,
     ) -> Result<String, String> {
         let (id, _) = self.model_session(cwd, has_api_key, false, model).await?;
         self.image_tool = Some(ImageTool {
             image_name: image_name.into(),
+            reference,
+            reference_seen: false,
             id: None,
             completed: false,
         });
@@ -62,6 +67,13 @@ impl Client {
         .await?;
         if !self.image_tool.as_ref().is_some_and(|tool| tool.completed) {
             return Err("Antigravity did not complete its image tool".into());
+        }
+        if self
+            .image_tool
+            .as_ref()
+            .is_some_and(|tool| tool.reference.is_some() && !tool.reference_seen)
+        {
+            return Err("Antigravity did not confirm the reference image".into());
         }
         Ok(id)
     }
@@ -286,15 +298,22 @@ impl Client {
                     .as_str()
                     .ok_or("Antigravity image tool ID is missing")?;
                 let args = &update["rawInput"];
-                if args["image_name"]
-                    .as_str()
-                    .is_some_and(|name| name != tool.image_name)
-                    || ["image_paths", "imagePaths"].iter().any(|key| {
-                        !args[key].is_null()
-                            && args[key].as_array().is_none_or(|paths| !paths.is_empty())
-                    })
+                if ["image_name", "imageName"]
+                    .iter()
+                    .any(|key| !args[key].is_null() && args[key].as_str() != Some(&tool.image_name))
                 {
                     return Err("Antigravity image tool requested unexpected arguments".into());
+                }
+                // ACP may send the arguments only once across several partial updates.
+                for key in ["image_paths", "imagePaths"] {
+                    if args[key].is_null() {
+                        continue;
+                    }
+                    let expected = tool.reference.as_slice();
+                    if args[key] != json!(expected) {
+                        return Err("Antigravity image tool requested unexpected arguments".into());
+                    }
+                    tool.reference_seen = true;
                 }
                 if let Some(current) = &tool.id {
                     if id != current {

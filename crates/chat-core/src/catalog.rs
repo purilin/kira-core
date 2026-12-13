@@ -128,6 +128,7 @@ impl Catalog {
         let query = query.trim().to_lowercase();
         let category = category.map(|category| category.trim().to_lowercase());
         let category = match category.as_deref() {
+            Some("绘图" | "画图" | "图片" | "图生图" | "image") => Some("images"),
             Some("历史" | "聊天记录") => Some("history"),
             Some("记忆") => Some("memory"),
             Some("文件" | "工作区" | "workspace") => Some("files"),

@@ -62,6 +62,24 @@ function permissionHints(info, path, readOnly) {
       + "修改此项并保存会清理旧规则。");
   }
   if (!strict) return;
+  function showPermission(key) {
+    openSettings("access","工具白名单");
+    const target=[...$("settings-content").querySelectorAll("select[data-key]")].find(row=>row.dataset.key===key);
+    if (target) {
+      target.closest("details").open=true;
+      target.scrollIntoView({block:"center"});
+      target.focus({preventScroll:true});
+    }
+  }
+  if (path==="image_generation.min_role") {
+    const imageRole=policy.image_open;
+    const higher=imageRole && Object.keys(roleLabels).indexOf(imageRole)>Object.keys(roleLabels).indexOf(draftValue(path));
+    if (!imageRole || higher) {
+      const warning=el("p","permission-warn",higher ? "聊天参考图需要「查看图片」权限，当前最低角色为"+roleLabels[imageRole]+"。" : "聊天图片暂不能用作参考图，需放行「查看图片」。");
+      warning.append(button("查看权限 →","guide-link",()=>showPermission("image_open")));
+      info.append(warning);
+    }
+  }
   const required={
     "tools.web_search_enabled":["web_search"],
     "tools.transcription_enabled":["audio_transcribe","workspace.read"],
@@ -74,15 +92,7 @@ function permissionHints(info, path, readOnly) {
   const missing=required[path]?.filter(id=>!policy[id]);
   if (missing?.length) {
     const warning=el("p","permission-warn", (path==="image_generation.min_role" ? "图片发回聊天还缺权限" : "工具白名单还未放行")+" · "+missing.map(id=>localTools.get(id).split(" · ")[0]).join("、"));
-    warning.append(button("去授权 →","guide-link",()=>{
-      openSettings("access","工具白名单");
-      const target=[...$("settings-content").querySelectorAll("select[data-key]")].find(row=>row.dataset.key===missing[0]);
-      if (target) {
-        target.closest("details").open=true;
-        target.scrollIntoView({block:"center"});
-        target.focus({preventScroll:true});
-      }
-    }));
+    warning.append(button("去授权 →","guide-link",()=>showPermission(missing[0])));
     info.append(warning);
   }
   if (path === "tools.web_fetch_min_role") {

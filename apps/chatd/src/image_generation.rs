@@ -1,5 +1,7 @@
 use crate::{
-    model_credentials::ModelCredentials, platforms::media::validate_image, workspace::Workspace,
+    model_credentials::ModelCredentials,
+    platforms::{PlatformSessions, media::validate_image},
+    workspace::Workspace,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chat_core::{
@@ -26,17 +28,127 @@ pub(crate) fn spec(provider: ImageProvider) -> ToolSpec {
     ToolSpec {
         id: TOOL.into(),
         category: "images".into(),
-        description: "Generate one new image from a visual brief and save it in the shared workspace.".into(),
-        usage: "Use only when someone asks to create an image. Wait for the saved path, then use workspace.upload to share it with the current conversation if available. Do not claim success before the result.".into(),
+        description: "按文字生成一张图，保存到共享工作区。".into(),
+        usage: "仅在明确要求创作或改图时使用。改图必须带一张指定的参考图，prompt 写出保留和修改的内容。早期图片可用 history_search 找 ID。缺图或失败时询问，勿自行改成文生图。成功后用 workspace_upload 发回当前会话（若可用）。".into(),
         effect: EffectKind::Write,
         activity_kind: None,
         min_role: None,
         input_schema: json!({"type":"object","properties":{
             "prompt":{"type":"string","minLength":1,"maxLength":4000},
-            "aspect_ratio":{"type":"string","enum":ratios}
+            "aspect_ratio":{"type":"string","enum":ratios},
+            "image_id":{"type":"string","minLength":1,"maxLength":64,"description":"本会话原图的 image_id，如 img_18_0。直接传 ID，无需先看图或保存。"},
+            "reference_path":{"type":"string","minLength":1,"maxLength":1024,"description":"已保存图片的工作区相对路径，如 generated/example.png。与 image_id 二选一。"}
         },"required":["prompt"],"additionalProperties":false}),
         output_schema: json!({"type":"object"}),
     }
+}
+
+pub(crate) fn limit_references(spec: &mut ToolSpec, chat: bool, files: bool) {
+    let fields = spec.input_schema["properties"]
+        .as_object_mut()
+        .expect("drawing schema");
+    if !chat {
+        fields.remove("image_id");
+    }
+    if !files {
+        fields.remove("reference_path");
+    }
+    if chat || files {
+        spec.description.push_str(" 支持图生图、参考图重绘和编辑。");
+    } else {
+        spec.description
+            .push_str(" 当前仅可文生图，不支持读参考图。");
+    }
+}
+
+struct Reference {
+    mime: ImageMime,
+    bytes: Vec<u8>,
+}
+
+fn image_mime(bytes: &[u8]) -> Option<ImageMime> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some(ImageMime::Png),
+        image::ImageFormat::Jpeg => Some(ImageMime::Jpeg),
+        image::ImageFormat::WebP => Some(ImageMime::Webp),
+        _ => None,
+    }
+}
+
+fn extension(mime: ImageMime) -> &'static str {
+    match mime {
+        ImageMime::Png => "png",
+        ImageMime::Jpeg => "jpg",
+        ImageMime::Webp => "webp",
+    }
+}
+
+async fn reference_image(
+    inbox: &Inbox,
+    workspace: &Arc<Workspace>,
+    platforms: &PlatformSessions,
+    action: &Action,
+    args: &Value,
+) -> Result<Option<Reference>, &'static str> {
+    let bytes = match (args["image_id"].as_str(), args["reference_path"].as_str()) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return Err("choose_one_reference"),
+        (Some(id), None) => {
+            let origin = action.origin.as_ref().ok_or("invalid_arguments")?;
+            let source = inbox
+                .action_attachment_source(origin, id, action.action_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|source| source.kind == "image")
+                .ok_or("reference_unavailable")?;
+            if source
+                .size_bytes
+                .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
+            {
+                return Err("reference_too_large");
+            }
+            let media = platforms
+                .fetch_attachment(&source, action.authority.as_ref())
+                .await
+                .map_err(|_| "reference_fetch_failed")?;
+            // Image transfers were decoded by the gateway. Generic attachments
+            // and files still need the same format, size and pixel checks.
+            if let Some(mime) = media.validated_mime {
+                return Ok(Some(Reference {
+                    mime,
+                    bytes: media.bytes,
+                }));
+            }
+            media.bytes
+        }
+        (None, Some(path)) => {
+            let workspace = workspace.clone();
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || {
+                workspace.snapshot_bounded::<{ MAX_IMAGE_BYTES as u64 }>(&path)
+            })
+            .await
+            .map_err(|_| "reference_unavailable")?
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::FileTooLarge {
+                    "reference_too_large"
+                } else {
+                    "reference_unavailable"
+                }
+            })?
+            .bytes
+            .into()
+        }
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("reference_too_large");
+    }
+    let mime = image_mime(&bytes).ok_or("reference_invalid")?;
+    let bytes = validate_image(bytes, mime)
+        .await
+        .map_err(|_| "reference_invalid")?;
+    Ok(Some(Reference { mime, bytes }))
 }
 
 pub(crate) struct Drawing {
@@ -69,7 +181,7 @@ impl Drawing {
         }
     }
 
-    fn backend(&self, config: &ImageGeneration) -> Result<Backend, &'static str> {
+    fn backend(&self, config: &ImageGeneration, edit: bool) -> Result<Backend, &'static str> {
         match config.provider {
             ImageProvider::GoogleAcp => rig_driver::GoogleImageGenerator::new(
                 config.agy_model.as_deref(),
@@ -97,8 +209,9 @@ impl Drawing {
                     .as_deref()
                     .unwrap_or("https://api.openai.com/v1");
                 let url = reqwest::Url::parse(&format!(
-                    "{}/images/generations",
-                    url.trim_end_matches('/')
+                    "{}/images/{}",
+                    url.trim_end_matches('/'),
+                    if edit { "edits" } else { "generations" }
                 ))
                 .ok()
                 .filter(|url| {
@@ -119,6 +232,7 @@ impl Drawing {
         inbox: &Inbox,
         workspace: Arc<Workspace>,
         settings: &watch::Receiver<chat_core::config::Config>,
+        platforms: &PlatformSessions,
         action: &Action,
     ) -> ActionStatus {
         let reject = |code| ActionStatus::RejectedWith(json!({"code":code}));
@@ -147,13 +261,39 @@ impl Drawing {
             return reject("invalid_arguments");
         }
         let ratio = args["aspect_ratio"].as_str().unwrap_or("1:1");
-        let backend = match self.backend(&config) {
+        let edit = args.get("image_id").is_some() || args.get("reference_path").is_some();
+        let backend = match self.backend(&config, edit) {
             Ok(backend) => backend,
             Err(code) => return reject(code),
         };
         let Ok(_slot) = self.slot.try_acquire() else {
             return reject("image_generation_busy");
         };
+        let reference = match reference_image(inbox, &workspace, platforms, action, args).await {
+            Ok(reference) => reference,
+            Err(code) => return reject(code),
+        };
+        // The source can be withdrawn during transfer or while the provider works.
+        let source_available = async || {
+            if let Some(id) = args["image_id"].as_str() {
+                return matches!(
+                    inbox
+                        .action_attachment_source(origin, id, action.action_id)
+                        .await,
+                    Ok(Some(_))
+                );
+            }
+            true
+        };
+        if edit
+            && (!source_available().await
+                || !matches!(inbox.conversation_blocked(origin).await, Ok(false)))
+        {
+            return reject("reference_unavailable");
+        }
+        if edit && !settings.borrow().image_generation.available() {
+            return reject("image_generation_disabled");
+        }
         let day = time::OffsetDateTime::now_utc().date().to_string();
         match inbox
             .reserve_image_generation(action.action_id, &day, config.daily_limit)
@@ -167,11 +307,17 @@ impl Drawing {
         let name = format!("kira_{}", uuid::Uuid::new_v4().simple());
         let result = tokio::time::timeout(Duration::from_secs(config.timeout_secs), async {
             match backend {
-                Backend::Google(backend) => backend.generate(prompt, ratio, &name, MAX_IMAGE_BYTES).await.map_err(|reason| {
-                    tracing::warn!(event = "image.generation_failed", action_id = action.action_id, %reason);
-                    "image_provider_failed"
-                }),
-                Backend::Openai { url, model, key } => self.openai(url, key, &model, prompt, ratio).await,
+                Backend::Google(backend) => {
+                    let input = reference.as_ref().map(|r| (r.mime, r.bytes.as_slice()));
+                    backend.generate_with_reference(prompt, ratio, &name, MAX_IMAGE_BYTES, input)
+                        .await.map_err(|reason| {
+                            tracing::warn!(event = "image.generation_failed", action_id = action.action_id, %reason);
+                            "image_provider_failed"
+                        })
+                }
+                Backend::Openai { url, model, key } => {
+                    self.openai(url, key, &model, prompt, ratio, reference).await
+                }
             }
         }).await;
         let bytes = match result {
@@ -179,11 +325,8 @@ impl Drawing {
             Ok(Err(code)) => return reject(code),
             Err(_) => return reject("image_provider_timeout"),
         };
-        let mime = match image::guess_format(&bytes) {
-            Ok(image::ImageFormat::Png) => ImageMime::Png,
-            Ok(image::ImageFormat::Jpeg) => ImageMime::Jpeg,
-            Ok(image::ImageFormat::WebP) => ImageMime::Webp,
-            _ => return reject("image_output_invalid"),
+        let Some(mime) = image_mime(&bytes) else {
+            return reject("image_output_invalid");
         };
         let Ok(bytes) = validate_image(bytes, mime).await else {
             return reject("image_output_invalid");
@@ -194,11 +337,10 @@ impl Drawing {
         if !matches!(inbox.conversation_blocked(origin).await, Ok(false)) {
             return reject("conversation_blocked");
         }
-        let extension = match mime {
-            ImageMime::Png => "png",
-            ImageMime::Jpeg => "jpg",
-            ImageMime::Webp => "webp",
-        };
+        if !source_available().await {
+            return reject("reference_unavailable");
+        }
+        let extension = extension(mime);
         let path = format!("generated/{name}.{extension}");
         let destination = path.clone();
         let size = bytes.len();
@@ -212,7 +354,11 @@ impl Drawing {
             return reject("image_save_failed");
         };
         tracing::info!(
-            event = "image.generated",
+            event = if edit {
+                "image.edited"
+            } else {
+                "image.generated"
+            },
             action_id = action.action_id,
             ?provider,
             size
@@ -229,26 +375,44 @@ impl Drawing {
         model: &str,
         prompt: &str,
         ratio: &str,
+        reference: Option<Reference>,
     ) -> Result<Vec<u8>, &'static str> {
         let size = match ratio {
             "3:2" => "1536x1024",
             "2:3" => "1024x1536",
             _ => "1024x1024",
         };
-        let mut response = self
+        let request = self
             .http
             .as_ref()
             .ok_or("image_provider_not_configured")?
             .post(url)
-            .header(reqwest::header::AUTHORIZATION, key)
-            .json(&json!({"model":model,"prompt":prompt,"size":size,"n":1}))
-            .send()
-            .await
-            .map_err(|_| "image_provider_failed")?;
+            .header(reqwest::header::AUTHORIZATION, key);
+        let edit = reference.is_some();
+        let request = if let Some(reference) = reference {
+            use reqwest::multipart::{Form, Part};
+            let part = Part::bytes(reference.bytes)
+                .file_name(format!("reference.{}", extension(reference.mime)))
+                .mime_str(reference.mime.as_str())
+                .map_err(|_| "reference_invalid")?;
+            request.multipart(
+                Form::new()
+                    .text("model", model.to_owned())
+                    .text("prompt", prompt.to_owned())
+                    .text("size", size)
+                    .text("n", "1")
+                    .part("image", part),
+            )
+        } else {
+            request.json(&json!({"model":model,"prompt":prompt,"size":size,"n":1}))
+        };
+        let mut response = request.send().await.map_err(|_| "image_provider_failed")?;
         match response.status().as_u16() {
             200..=299 => {}
             401 | 403 => return Err("image_provider_auth"),
             429 => return Err("image_provider_rate_limited"),
+            404 | 405 | 501 if edit => return Err("image_edit_unavailable"),
+            400 | 415 | 422 if edit => return Err("image_edit_rejected"),
             _ => return Err("image_provider_failed"),
         }
         const LIMIT: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4 + 64 * 1024;

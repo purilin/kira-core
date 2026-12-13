@@ -22,7 +22,7 @@ const INTERACTION: &str = "结合互动类型、标签、摘要和目标理解�
 const PLAIN_REPLY: &str = "私聊单条纯文字回复直接写入最终正文，使用工具之后也一样。分条、提及、引用或伴随工具调用时用 message_send。调用工具时正文不会发送。";
 const EXPLICIT_REPLY: &str = "在当前会话中说话必须调用 message_send。";
 const SEND: &str = "每次 message_send 按顺序发送一条消息。不要发送内部笔记或工具操作旁白。";
-const STICKER: &str = "想用表情时调用 message_send 并选 sticker_id。只用当前候选，不上传工作区的普通图片，贴合情绪才使用。";
+const STICKER: &str = "想用表情时调用 message_send 并选 sticker_id。只用当前候选，不用工作区普通图片代替表情，贴合情绪才使用。";
 const VOICE: &str = "需要语音时用 message_send(text, voice=true)，不写动作旁白、网址或私密信息。";
 const FISH_SCRIPT: &str = "Fish Audio 语音用 message_send，voice=true。text 只写干净原话。需要表现语气时可加 voice_script，逐字复制 text，只在句首或停顿处插入下列英文标记，不增删文字或空格。自然为主，通常一两个就够，不必每句都加。正文与文字消息禁用朗读标记。";
 const FISH_S1: &str = "S1 只用圆括号。情绪 (happy) (excited) (calm) (sad) (surprised)，声音 (whispering) (chuckling) (laughing) (sighing)，停顿 (break) (long-break)。例：text=晚安。好梦。 voice_script=(whispering)晚安。(break)好梦。";

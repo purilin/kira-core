@@ -568,6 +568,7 @@ const logNames = {
   "contact.superseded": "主动联系 · 情况变化，已取消",
   "contact.memory_source_invalid": "主动联系 · 记忆来源已失效",
   "model.acp_thinking_level_unavailable": "所选思考强度不可用，已沿用模型当前档位",
+  "image.edited": "已按参考图生成并另存图片",
   "image.generated": "图像已生成并保存",
   "image.generation_failed": "Antigravity 绘图失败",
   "adapter.connected": "适配器已连接", "action.dispatched": "已向平台派发动作", "turn.finished": "回合结束",

@@ -9,7 +9,7 @@ use chat_core::{
     catalog::{Scope, ToolSpec},
     context::HistoryItem,
     event::ConversationKind,
-    media::{AttachmentSource, IMAGE_TIMEOUT, ImageRequest, ImageStatus},
+    media::{AttachmentSource, IMAGE_TIMEOUT, ImageMime, ImageRequest, ImageStatus},
     permissions::ActionAuthorization,
     turn::{Action, ActionStatus},
 };
@@ -22,6 +22,11 @@ use std::{
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, mpsc, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
+
+pub(crate) struct FetchedMedia {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) validated_mime: Option<ImageMime>,
+}
 
 pub(crate) struct UploadFile {
     pub(crate) name: String,
@@ -520,13 +525,14 @@ impl PlatformSessions {
                 .ok_or(ImageStatus::Unavailable)
         })
         .await
+        .map(|media| media.bytes)
     }
 
     pub(crate) async fn fetch_attachment(
         &self,
         source: &AttachmentSource,
         authority: Option<&ActionAuthorization>,
-    ) -> Result<Vec<u8>, ImageStatus> {
+    ) -> Result<FetchedMedia, ImageStatus> {
         self.fetch_media(&source.scope, authority, |session| {
             if session.authorization.is_some() != authority.is_some() {
                 return Err(ImageStatus::Unavailable);
@@ -541,7 +547,7 @@ impl PlatformSessions {
         scope: &Scope,
         authority: Option<&ActionAuthorization>,
         request: impl FnOnce(&Session) -> Result<MediaRequest, ImageStatus>,
-    ) -> Result<Vec<u8>, ImageStatus> {
+    ) -> Result<FetchedMedia, ImageStatus> {
         let (completion, result) = oneshot::channel();
         let (deadline, image_mime, session_id) = {
             let sessions = self.sessions.lock().await;
@@ -584,7 +590,10 @@ impl PlatformSessions {
             if authority.is_some_and(|auth| !session.accepts_media_authority(scope, auth)) {
                 return Err(ImageStatus::Unavailable);
             }
-            Ok(bytes)
+            Ok(FetchedMedia {
+                bytes,
+                validated_mime: image_mime,
+            })
         })
         .await
         .map_err(|_| ImageStatus::Timeout)?

@@ -117,7 +117,38 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
             "up to",
             "what did",
         ]);
+    let redraw = has(&[
+        "图生图",
+        "参考图",
+        "重绘",
+        "改图",
+        "修图",
+        "换背景",
+        "换个背景",
+        "换成水彩",
+        "转绘",
+        "重新画",
+        "image edit",
+        "edit this image",
+        "img2img",
+        "image-to-image",
+        "redraw",
+    ]) || (has(&["这张", "那张", "原图", "照片", "图片", "头像", "这幅"])
+        && has(&[
+            "改成",
+            "换成",
+            "变成",
+            "改一下",
+            "画成",
+            "风格",
+            "去掉",
+            "背景",
+            "加上",
+            "改为",
+            "换个",
+        ]));
     let mut scored = [
+        (super::IMAGE_GENERATE, if redraw { 12 } else { 0 }),
         (
             "workspace_exec",
             if command && file {
@@ -277,6 +308,9 @@ mod tests {
             ("今天杭州天气如何", "web_search"),
             ("去 github.com 看看", "web_fetch"),
             ("你昨天吃完饭在忙什么", "memory_search"),
+            ("把这张图改成水彩风", "image_generate"),
+            ("用参考图换个背景", "image_generate"),
+            ("裁剪图片", "workspace_image"),
         ] {
             assert_eq!(rank(text).first(), Some(&first));
         }

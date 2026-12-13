@@ -305,38 +305,50 @@ impl CatalogProvider for ToolRuntime {
             });
         let mut visible = Vec::new();
         let mut routed = Vec::new();
-        for tool in catalog.tools {
-            let allowed =
-                if tool.target.client_id == GLOBAL_MEMORY_TARGET {
-                    self.global_memory_enabled()
-                } else if tool.target.client_id == crate::image_generation::TARGET {
-                    self.image_allowed(&scope.client_id, role)
-                } else if tool.target.client_id.starts_with("host:")
-                    || tool.target.client_id.starts_with("plugin:")
-                {
-                    let transfer_allowed = match authorization::transfer_permissions(
-                        &tool.target.client_id,
-                        &tool.spec.id,
-                    ) {
-                        Some((operation, permission)) => {
-                            policy.allows(&scope.client_id, role, permission)
-                                && (!managed
-                                    || self.platforms.minimum(scope, operation).await.is_some_and(
-                                        |minimum| revision.is_some() && role >= minimum,
-                                    ))
-                        }
-                        None => true,
-                    };
-                    transfer_allowed
-                        && self.local_allowed(&scope.client_id, role, &tool.spec.id, direct)
-                } else if &tool.target == scope && managed {
-                    revision.is_some() && tool.spec.min_role.is_some_and(|minimum| role >= minimum)
-                } else if &tool.target != scope && (managed || tool.spec.min_role.is_some()) {
-                    routed.push(tool);
-                    continue;
-                } else {
-                    true
+        for mut tool in catalog.tools {
+            let allowed = if tool.target.client_id == GLOBAL_MEMORY_TARGET {
+                self.global_memory_enabled()
+            } else if tool.target.client_id == crate::image_generation::TARGET {
+                let chat = policy.allows(&scope.client_id, role, "image_open")
+                    && self.platforms.supports_attachment_fetch(scope).await
+                    && (!managed
+                        || (revision.is_some()
+                            && self
+                                .platforms
+                                .minimum(scope, "media.fetch")
+                                .await
+                                .is_some_and(|min| role >= min)));
+                let files = self.local_allowed(&scope.client_id, role, "workspace.read", direct);
+                crate::image_generation::limit_references(&mut tool.spec, chat, files);
+                self.image_allowed(&scope.client_id, role)
+            } else if tool.target.client_id.starts_with("host:")
+                || tool.target.client_id.starts_with("plugin:")
+            {
+                let transfer_allowed = match authorization::transfer_permissions(
+                    &tool.target.client_id,
+                    &tool.spec.id,
+                ) {
+                    Some((operation, permission)) => {
+                        policy.allows(&scope.client_id, role, permission)
+                            && (!managed
+                                || self
+                                    .platforms
+                                    .minimum(scope, operation)
+                                    .await
+                                    .is_some_and(|minimum| revision.is_some() && role >= minimum))
+                    }
+                    None => true,
                 };
+                transfer_allowed
+                    && self.local_allowed(&scope.client_id, role, &tool.spec.id, direct)
+            } else if &tool.target == scope && managed {
+                revision.is_some() && tool.spec.min_role.is_some_and(|minimum| role >= minimum)
+            } else if &tool.target != scope && (managed || tool.spec.min_role.is_some()) {
+                routed.push(tool);
+                continue;
+            } else {
+                true
+            };
             if allowed {
                 visible.push(tool);
             } else if tool.target.client_id.starts_with("host:") {
@@ -662,151 +674,12 @@ impl CatalogProvider for ToolRuntime {
 }
 
 #[cfg(test)]
+mod drawing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chat_core::config::Config;
-
-    #[tokio::test]
-    async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use chat_core::{
-            event::Event,
-            model::{ModelDriver, ModelRequest, ModelStep, RequestedCall},
-            permissions::Role,
-            turn::{run_outbox_once, run_with_catalog},
-        };
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct TestDriver(Mutex<Vec<String>>);
-        impl ModelDriver for TestDriver {
-            async fn step(&self, _: &Event) -> Result<ModelStep, String> {
-                unreachable!()
-            }
-            async fn complete(&self, request: &ModelRequest<'_>) -> Result<ModelStep, String> {
-                if let Some(exchange) = request.exchanges.last() {
-                    let result = &exchange.results[0];
-                    let value = result["data"]["path"]
-                        .as_str()
-                        .or_else(|| result["data"]["code"].as_str())
-                        .unwrap();
-                    self.0.lock().unwrap().push(value.into());
-                    return Ok(ModelStep::default());
-                }
-                assert!(
-                    request
-                        .tools
-                        .iter()
-                        .any(|tool| tool.name == crate::image_generation::TOOL)
-                );
-                Ok(ModelStep {
-                    calls: vec![RequestedCall {
-                        id: Some("draw".into()),
-                        name: crate::image_generation::TOOL.into(),
-                        arguments: Some(json!({"prompt":"blue heron","aspect_ratio":"3:2"})),
-                    }],
-                    ..ModelStep::default()
-                })
-            }
-        }
-
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbImage::from_pixel(3, 2, image::Rgb([0, 100, 200]))
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let data = STANDARD.encode(png.into_inner());
-        let server = axum::Router::new().route("/v1/images/generations", axum::routing::post(
-            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
-                let encoded = data.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer image-fixture-key");
-                    assert_eq!(body, json!({"model":"gpt-image-1","prompt":"blue heron","size":"1536x1024","n":1}));
-                    axum::Json(json!({"data":[{"b64_json":encoded}]}))
-                }
-            }
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-
-        let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join("test.db");
-        let inbox = Inbox::open(&database).await.unwrap();
-        let credentials = Arc::new(crate::model_credentials::ModelCredentials::load(&database));
-        credentials
-            .save_image_key(Some("image-fixture-key".into()))
-            .await
-            .unwrap();
-        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
-        let config = Config::parse(&format!("[image_generation]\nenabled=true\nprovider='openai'\ndaily_limit=1\nbase_url='http://{addr}/v1'")).unwrap();
-        let (update, settings) = tokio::sync::watch::channel(config.clone());
-        let runtime = ToolRuntime::new(
-            inbox.clone(),
-            PlatformSessions::default(),
-            Arc::new(PluginRegistry::default()),
-            Some(workspace),
-            settings,
-            credentials,
-        );
-        let origin = Scope {
-            client_id: "adapter".into(),
-            account: "bot".into(),
-            conversation: "room".into(),
-        };
-        let event = |id| {
-            serde_json::from_value::<Event>(json!({
-            "account":"bot","conversation":"room","actor":"guest","conversation_kind":"direct",
-            "external_event_id":id,"kind":"message","hint":"wake","delivery":"immediate","content":{"text":"画一张图"}
-        })).unwrap()
-        };
-        let visible = |catalog: Catalog| {
-            catalog
-                .tools
-                .iter()
-                .any(|tool| tool.spec.id == crate::image_generation::TOOL)
-        };
-        assert!(!visible(
-            runtime.for_turn(&origin, &[event("before")]).await.unwrap()
-        ));
-        update.send_modify(|c| c.image_generation.min_role = Role::Guest);
-        let driver = TestDriver::default();
-        let day = time::OffsetDateTime::now_utc().date().to_string();
-        for id in ["first", "second"] {
-            inbox.publish(&origin.client_id, &event(id)).await.unwrap();
-            let run = || {
-                run_with_catalog(
-                    &inbox,
-                    &driver,
-                    &config.budget,
-                    (&config.turn, &config.attention),
-                    (&day, false),
-                    &runtime,
-                    |action| runtime.dispatch(action),
-                )
-            };
-            run().await.unwrap();
-            assert!(
-                run_outbox_once(&inbox, &runtime, &config.attention, |action| runtime
-                    .dispatch(action))
-                .await
-                .unwrap()
-            );
-            run().await.unwrap();
-        }
-        let results = driver.0.into_inner().unwrap();
-        assert!(results[0].starts_with("generated/"));
-        assert_eq!(
-            image::open(dir.path().join(&results[0])).unwrap().width(),
-            3
-        );
-        assert_eq!(results[1], "image_daily_limit");
-        assert_eq!(inbox.image_generation_used(&day).await.unwrap(), 1);
-        update.send_modify(|c| c.image_generation.enabled = false);
-        assert!(!visible(
-            runtime.for_turn(&origin, &[event("after")]).await.unwrap()
-        ));
-        server.abort();
-    }
 
     #[tokio::test]
     async fn search_key_rotation_updates_live_catalog_and_resets_the_cache() {

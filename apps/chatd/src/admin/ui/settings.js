@@ -85,6 +85,7 @@ const settingAliases = {
   "permissions.internal.trusted_role_ceiling":"权限上限 信任平台",
   "tts.provider":"语音服务 fishaudio fish audio 鱼声",
   "tts.min_role":"语音权限",
+  "image_generation.enabled":"文生图 图生图 参考图 改图 重绘 image edit img2img",
   "image_generation.min_role":"绘图权限 画图权限 图片权限",
   "tools.web_browse":"主动上网 浏览器 网页搜索 访问网页",
   "tools.workspace_commands":"跑命令 执行命令 shell",
