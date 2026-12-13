@@ -70,6 +70,12 @@ flowchart LR
 
 [工具选择](../crates/chat-core/src/turn/tools.rs) · [目录与派发](../apps/chatd/src/tool_runtime.rs) · [权限检查](../apps/chatd/src/tool_runtime/authorization.rs)
 
+## 代码边界
+
+- [回合调度](../crates/chat-core/src/turn.rs) 驱动模型续轮和中断恢复。[准备上下文](../crates/chat-core/src/turn/prepare.rs)、[选择工具](../crates/chat-core/src/turn/menu.rs)、[解释调用](../crates/chat-core/src/turn/decision.rs) 和 [提交决策](../crates/chat-core/src/turn/commit.rs) 各自独立。最后一次模型调用或剩一个工具位置时，只提供有权使用的发送动作和单独结束本轮的 `turn_silent`。批量查询不能挤掉最后的回复位置。
+- [工具目录](../apps/chatd/src/tool_runtime.rs) 负责可见性和运行时能力。[声明](../apps/chatd/src/tool_runtime/specs.rs) 定义参数，[派发](../apps/chatd/src/tool_runtime/dispatch.rs) 处理授权后的调用和附件传输。平台通信仍通过适配器完成。
+- [记忆维护](../crates/chat-core/src/inbox/memory/maintenance.rs) 负责后台任务和整理事务。[联想](../crates/chat-core/src/inbox/memory/association.rs) 在读取时做本地评分，[依赖](../crates/chat-core/src/inbox/memory/dependencies.rs) 跟踪失效来源。[日程联动](../crates/chat-core/src/inbox/life/continuity.rs) 只投影短时活动或候选序号。
+
 ## 改功能从哪里入手
 
 | 需求 | 修改入口 | 验证重点 |
