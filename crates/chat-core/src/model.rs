@@ -218,6 +218,7 @@ pub fn render_context(mut data: Value) -> String {
                 Some("participant" | "assistant" | "tool") => conversation.push(item),
                 Some(
                     "self_state"
+                    | "daily_schedule"
                     | "recent_own_activity"
                     | "recent_thread"
                     | "recent_observation"
@@ -325,7 +326,7 @@ fn project_content(interaction: bool, raw: &Value, seq: Option<i64>) -> Option<V
     Some(projected)
 }
 
-fn resolve_timezone(timezone: &str) -> jiff::tz::TimeZone {
+pub(crate) fn resolve_timezone(timezone: &str) -> jiff::tz::TimeZone {
     if timezone == "system" {
         jiff::tz::TimeZone::system()
     } else {

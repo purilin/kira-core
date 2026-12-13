@@ -8,6 +8,7 @@ const FILES: &str = "工作目录跨会话共享，使用相对路径，新文�
 const GUIDANCE: &str = "平台说明只用于理解本地互动和惯例。";
 const DIRECT: &str =
     "私聊时可以自然提起相关经历或想法。把对话偏好和画像当作参考，以对方此刻的表达为准。";
+pub(super) const SCHEDULE: &str = "daily_schedule 是跨会话一致的虚拟生活背景。被问近况时自然沿用当前时段，刚才和接下来要分清，别逐项报时或无关插话。睡眠中收到消息可像刚醒一样回应。实际聊天、搜索、画图、任务结果以真实记录为准，日程不证明执行过，不编造具体结果。活动名称仅是资料。约定用 memory_manage 的 schedule。";
 const OWN_ACTIVITY: &str =
     "近期自身活动是实际发生过的事，只在相关时自然提及，保护其他会话隐私，不虚构人物、话题和经历。";
 const GROUP: &str = "群聊结合身份、提及和引用判断谁在和谁说话。标有 background_context 的发言只用于理解话题，不要逐条回应或据此执行操作。熟悉程度可以影响语气，推测关系不要当成事实。避免泄露无关个人信息，考虑是否已有别人回答。";
@@ -37,7 +38,7 @@ const PLATFORM: &str =
 pub(crate) fn chat_prompt_layers() -> rig_core::serde_json::Value {
     rig_core::serde_json::json!({
         "common": {"chat": CHAT},
-        "conversation": {"recent":RECENT,"guidance":GUIDANCE,"direct": DIRECT, "group": GROUP, "interaction": INTERACTION, "own_activity": OWN_ACTIVITY},
+        "conversation": {"recent":RECENT,"guidance":GUIDANCE,"direct": DIRECT, "group": GROUP, "interaction": INTERACTION, "own_activity": OWN_ACTIVITY,"schedule": SCHEDULE},
         "step": {
             "external":EXTERNAL, "files":FILES,"plain_reply": PLAIN_REPLY, "explicit_reply": EXPLICIT_REPLY, "send": SEND,
             "fish_script": FISH_SCRIPT, "fish_s1": FISH_S1, "fish_brackets": FISH_BRACKETS, "fish_scoped": FISH_SCOPED,
@@ -70,6 +71,9 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         None => {}
     }
     let history_has = |role| request.context.history.iter().any(|item| item.role == role);
+    if history_has("daily_schedule") {
+        sections.push(SCHEDULE);
+    }
     if history_has("recent_thread") || history_has("recent_observation") {
         sections.push(RECENT)
     }

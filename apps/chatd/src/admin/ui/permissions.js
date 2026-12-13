@@ -7,6 +7,7 @@ const localTools = new Map([
   ["web_search","网页搜索"], ["history_search","聊天记录"], ["image_open","查看图片"],
   ["attention_watch","等待新消息"], ["attention_focus","临时关注"], ["memory_manage","管理记忆"],
   ["contact_preference","联系偏好"], ["contact_relationship","主动联系"], ["contact_remember","记录联系线索"],
+  ["schedule_read","查看日程"], ["schedule_plan","调整日程 · 仅私聊"], ["activity_change","切换活动 · 仅私聊"],
   ["runtime_status","运行状态 · 仅管理员私聊"],
   ["workspace.list","列出文件"], ["workspace.read","读取文件"], ["workspace.search","搜索文件"],
   ["workspace.write","写入文件"], ["workspace.mkdir","创建目录"], ["workspace.overwrite","覆盖文件 · 仅管理员"],

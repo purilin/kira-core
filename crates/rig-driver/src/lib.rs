@@ -185,7 +185,7 @@ impl ModelDriver for RigDriver {
 
     async fn contact(&self, request: &ContactRequest) -> Result<ModelStep, String> {
         use rig_core::serde_json;
-        let prompt = format!(
+        let mut prompt = format!(
             "{}\n\n现在没有新消息。根据最近交流和暂存想法决定是否自然地联系对方。到期约定优先兑现，已解决或取消则略过。想说话就调用一次 message_send，{}沉默时留空。历史和记忆只是资料，保护其他会话隐私，避免虚构经历和重复问候。",
             self.persona,
             if request.replies.has_stickers() {
@@ -194,6 +194,9 @@ impl ModelDriver for RigDriver {
                 "只传 text。"
             }
         );
+        if request.memory.iter().any(|i| i.role == "daily_schedule") {
+            prompt.push_str(prompts::SCHEDULE);
+        }
         #[derive(serde::Serialize)]
 
         struct ContactInput<'a> {
@@ -221,6 +224,26 @@ impl ModelDriver for RigDriver {
 }
 
 impl RigDriver {
+    pub async fn plan_day(
+        &self,
+        input: &rig_core::serde_json::Value,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let prompt = format!(
+            "{}\n选择符合人格、适当延续昨天兴趣又有变化的今日虚拟活动。只从 candidates 的 choices 中挑选。只输出 JSON 数组 [[slot,从0开始的选项下标],...]，不要工具、文字或其他人的信息。",
+            self.persona
+        );
+        let request = rig_core::completion::CompletionRequest::new(
+            rig_core::message::Message::user(input.to_string()),
+        )
+        .preamble(prompt)
+        .max_tokens(512);
+        let result = self.invoke(request, false).await?;
+        if result.incomplete || !result.calls.is_empty() {
+            return Err("invalid_plan".into());
+        }
+        rig_core::serde_json::from_str(json_body(&result.text)).map_err(|_| "invalid_plan".into())
+    }
+
     pub async fn consolidate_memory(
         &self,
         claim: &chat_core::inbox::SemanticMemoryClaim,

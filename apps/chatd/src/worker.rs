@@ -95,6 +95,35 @@ async fn maintain_once(
             .await
             .map_err(|e| e.to_string())?;
         *last_prune = Some(Instant::now());
+        let zone = &config.social_contact.timezone;
+        if !config.model.name.trim().is_empty()
+            && inbox
+                .routine()
+                .await
+                .is_ok_and(|(_, r)| r.enabled && r.autonomous)
+            && let Ok(driver) =
+                RigDriver::from_settings_with_google_auth(&config.model, auth.clone())
+            && let Some(request) = inbox
+                .claim_planning(now_ms, zone, &now.date().to_string(), &config.budget)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            let choices = driver
+                .with_persona(&config.persona.system_prompt)
+                .plan_day(&request.input)
+                .await
+                .unwrap_or_default();
+            let applied = inbox
+                .complete_planning(
+                    request,
+                    choices,
+                    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+                    zone,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            tracing::info!(event = "schedule.planned", applied);
+        }
     }
     let worked = inbox
         .run_local_maintenance(now_ms)
@@ -337,6 +366,7 @@ async fn step(
         }
     }
     let observe = proactive_due
+        && allow_observation(inbox, config, interval).await
         && inbox
             .observation_available(
                 &day,
@@ -359,6 +389,29 @@ async fn step(
         return check_contacts(inbox, tools, config, driver, last_social_check).await;
     }
     Ok(outcome)
+}
+
+async fn current_mode(inbox: &Inbox, config: &Config) -> Option<chat_core::inbox::life::Mode> {
+    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    inbox
+        .life_now(now, &config.social_contact.timezone)
+        .await
+        .ok()
+        .flatten()
+        .map(|(day, clock)| day.mode(&clock))
+}
+async fn allow_observation(inbox: &Inbox, config: &Config, interval: Duration) -> bool {
+    use chat_core::inbox::life::Mode;
+    if config.attention.group_observation_calls_per_day == 0 {
+        return false;
+    }
+    match current_mode(inbox, config).await {
+        Some(Mode::Sleep) => false,
+        Some(Mode::Focus) => (time::OffsetDateTime::now_utc().unix_timestamp() as u64
+            / interval.as_secs().max(1))
+        .is_multiple_of(3),
+        _ => true,
+    }
 }
 
 async fn check_contacts(
@@ -407,6 +460,9 @@ async fn check_contacts(
         return Ok(outcome);
     }
     *last_social_check = Instant::now();
+    if current_mode(inbox, config).await == Some(chat_core::inbox::life::Mode::Sleep) {
+        return Ok(outcome);
+    }
     let mut routes = config.social_contact.routes.clone();
     if config.social_contact.uses_relationships() {
         let automatic = inbox

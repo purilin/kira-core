@@ -206,6 +206,17 @@ impl Inbox {
                         .await?
                         .to_string(),
                 ),
+                Effect::Activity(c, zone, current_only) => {
+                    let result = if stale {
+                        None
+                    } else {
+                        Self::apply_activity(&mut txn, c, now_ms, zone, *current_only).await?
+                    };
+                    if result.is_none() {
+                        status = "schedule_changed_or_invalid";
+                    }
+                    result.map(|v| v.to_string())
+                }
                 Effect::Found(results) => Some(results.to_string()),
                 _ => None,
             };

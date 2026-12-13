@@ -427,6 +427,9 @@ impl CatalogProvider for ToolRuntime {
             .map(str::to_owned)
     }
 
+    fn daily_life(&self) -> bool {
+        true
+    }
     fn timezone(&self) -> String {
         self.settings.borrow().social_contact.timezone.clone()
     }
@@ -588,7 +591,14 @@ impl CatalogProvider for ToolRuntime {
         };
         names
             .iter()
-            .filter(|name| policy.allows(&scope.client_id, role, name))
+            .filter(|name| {
+                if policy.mode == chat_core::permissions::Mode::Legacy
+                    && matches!(**name, "schedule_plan" | "activity_change")
+                {
+                    return false;
+                }
+                policy.allows(&scope.client_id, role, name)
+            })
             .map(|name| (*name).to_owned())
             .collect()
     }

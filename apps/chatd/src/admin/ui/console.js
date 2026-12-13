@@ -34,6 +34,7 @@ const views = {
   turns: ["回合调试", "从入站事件追踪模型回合、工具调用与平台动作。"],
   memories: ["记忆库", "按平台和会话查看情景、事实和聊天记录。"],
   relationships: ["关系图谱", "浏览对话里积累的关系及其来源。"],
+  life: ["生活与日程", "所有会话共享一份虚拟作息。日程不会代替真实任务或发送提醒。"],
   clients: ["平台接入", "为每个外部适配器单独签发令牌，查看连接状态和账号数量。"],
   settings: ["配置", "管理对话、工具权限和运行方式。"],
 };
@@ -272,6 +273,7 @@ function loadView() {
     location.hash = state.view;
     return;
   }
+  if (state.view === "life" && view !== "life") { if (!lifePanel.canLeave()) {location.hash = "life"; return;} lifePanel.reset(); }
   if (state.view === "clients" && view !== "clients") {
     if (!adapterEditor.canLeave()) { location.hash = "clients"; return; }
     clientPanel.reset();
@@ -281,6 +283,7 @@ function loadView() {
   if (!state.config) return;
   if (state.view === "overview") showOverview();
   else if (state.view === "chat") chatPanel.open();
+  else if (state.view === "life") lifePanel.load();
   else if (state.view === "clients") clientPanel.load();
   else if (state.view === "logs") showLogs();
   else if (state.view === "turns") {
@@ -373,6 +376,7 @@ function applyConfig(response, reset = false) {
 $("disconnect").addEventListener("click", () => {
   if (state.saving || mustDiscard()) return;
   chatPanel.reset();
+  lifePanel.reset();
   clientPanel.reset();
   rememberToken("");
   state.token = "";
@@ -805,6 +809,7 @@ const promptSections = [
     ["group", "群聊", "会话明确标记为群聊时加载。"],
     ["recent", "近期关注", "有可共享的近期话题或观察时加载。"],
     ["guidance", "平台语境", "当前适配器提供了场景说明时加载。"],
+    ["schedule", "虚拟作息", "启用生活与日程时，所有聊天共享当前、上个和下个时段。"],
     ["own_activity", "近期个人活动", "私聊上下文包含近期本人活动时加载。"],
     ["interaction", "互动事件", "本轮包含结构化互动事件时加载。"],
   ]],
@@ -1328,6 +1333,7 @@ $("refresh").addEventListener("click", async () => {
       applyConfig(response);
       renderSettings();
     } else if (state.view === "chat") await chatPanel.refresh();
+    else if (state.view === "life") await lifePanel.load();
     else if (state.view === "clients") await clientPanel.load();
     else if (state.view === "overview") await showOverview();
     else if (state.view === "turns") await loadTurns();

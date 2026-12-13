@@ -61,6 +61,7 @@ pub(crate) enum Effect {
     Failed(&'static str),
     Watch(Watch),
     Focus { target: Scope, seconds: u32 },
+    Activity(crate::inbox::life::Change, String, bool),
     Disengage,
     Remember { thought: String, hours: u32 },
     Preference(ContactPreference),
@@ -79,6 +80,7 @@ impl Effect {
             Self::Failed(code) => code,
             Self::Watch(_)
             | Self::Focus { .. }
+            | Self::Activity(..)
             | Self::Disengage
             | Self::Remember { .. }
             | Self::Preference(_)
@@ -338,6 +340,9 @@ pub trait CatalogProvider {
     }
     fn contact_person(&self, _scope: &Scope) -> Option<String> {
         None
+    }
+    fn daily_life(&self) -> bool {
+        false
     }
     fn timezone(&self) -> String {
         "system".into()
@@ -892,6 +897,13 @@ where
         replies = ReplyOptions::load(inbox, &origin, caps, &text, now).await;
         replies.context(&mut recent);
     }
+    let life = if catalog_for.daily_life() {
+        inbox.life_context(now, &timezone).await
+    } else {
+        None
+    };
+    let has_life = life.is_some();
+    recent.extend(life);
     let context = TurnContext {
         trigger: &pending.event,
         unread: &unread,
@@ -899,6 +911,12 @@ where
         timezone: &timezone,
     };
     let mut internal = vec!["attention_watch", "attention_focus"];
+    if has_life {
+        internal.push("schedule_read");
+        if direct_chat && !proactive {
+            internal.extend(["schedule_plan", "activity_change"]);
+        }
+    }
     if direct_chat {
         internal.push("memory_manage");
     }
@@ -919,8 +937,9 @@ where
             catalog.blocked.insert(name.into(), "permission_denied");
         }
     }
-    let has_local =
-        !catalog.blocked.is_empty() || catalog.tools.iter().any(|tool| !tool.is_adapter());
+    let has_local = has_life
+        || !catalog.blocked.is_empty()
+        || catalog.tools.iter().any(|tool| !tool.is_adapter());
     let private = tools::register_private(&mut catalog, &origin, &allowed);
     let mut selection = tools::select(&catalog, &unread, &exchanges, config.turn.max_visible_tools);
     let has_adapter = catalog.tools.iter().any(CatalogTool::is_adapter)
@@ -1109,6 +1128,9 @@ where
             offered.push(crate::catalog::attention_tool(allow_disengage));
         }
         for tool in &private {
+            if crate::inbox::life::is_tool(&tool.name) {
+                continue;
+            }
             if offered.len() < limit && !offered.iter().any(|other| other.name == tool.name) {
                 offered.push(tool.clone());
             }
@@ -1251,8 +1273,11 @@ where
             } else if call.name == "attention_focus" {
                 resolve_focus(inbox, &origin, &unread, &catalog, call).await?
             } else if private.iter().any(|tool| tool.name == call.name) {
-                // A discovered built-in still commits in the same transaction.
-                builtin_effect(call)
+                if crate::inbox::life::is_tool(&call.name) {
+                    schedule_effect(inbox, call, &timezone).await?
+                } else {
+                    builtin_effect(call)
+                }
             } else if let Some(tool) = selection.iter().find(|tool| tool.model_name == call.name) {
                 call.arguments
                     .as_ref()
@@ -1326,7 +1351,11 @@ where
         let needs_result = decisions.iter().any(|decision| {
             matches!(
                 decision.effect,
-                Effect::Found(_) | Effect::Failed(_) | Effect::External(_) | Effect::Focus { .. }
+                Effect::Found(_)
+                    | Effect::Failed(_)
+                    | Effect::External(_)
+                    | Effect::Focus { .. }
+                    | Effect::Activity(..)
             )
         });
         tracing::info!(
@@ -1503,6 +1532,46 @@ fn asks_conversation_status(event: &crate::event::Event) -> bool {
     ]
     .iter()
     .any(|cue| text.contains(cue))
+}
+
+async fn schedule_effect(
+    inbox: &Inbox,
+    call: &RequestedCall,
+    zone: &str,
+) -> Result<Effect, String> {
+    let Some(args) = call.arguments.as_ref() else {
+        return Ok(Effect::Failed("invalid_arguments"));
+    };
+    if call.name == "schedule_read" {
+        let (today, clock) =
+            crate::inbox::life::local(jiff::Timestamp::now().as_millisecond(), zone);
+        let Some(date) =
+            crate::inbox::life::target_date(args["day"].as_str().unwrap_or("today"), today)
+        else {
+            return Ok(Effect::Failed("invalid_day"));
+        };
+        return Ok(
+            match inbox
+                .life_day(date, today)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                Some(day) => {
+                    let mut result = day.choices();
+                    if date == today {
+                        result["current_slot"] = json!(day.current_slot(&clock));
+                    }
+                    Effect::Found(result)
+                }
+                None => Effect::Failed("schedule_unavailable"),
+            },
+        );
+    }
+    Ok(
+        serde_json::from_value(args.clone()).map_or(Effect::Failed("invalid_arguments"), |c| {
+            Effect::Activity(c, zone.into(), call.name == "activity_change")
+        }),
+    )
 }
 
 pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {

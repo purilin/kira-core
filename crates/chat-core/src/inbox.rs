@@ -21,6 +21,7 @@ mod conversation_block;
 mod migration_tests;
 pub use contact::ContactClaim;
 mod history;
+pub mod life;
 pub use history::HistoryQuery;
 mod media;
 mod speech;
@@ -80,7 +81,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 41 {
+        if version > 42 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -397,6 +398,11 @@ impl Inbox {
         }
         if version < 41 {
             sqlx::raw_sql(include_str!("../migrations/0041_group_context.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 42 {
+            sqlx::raw_sql(include_str!("../migrations/0042_daily_life.sql"))
                 .execute(&mut *transaction)
                 .await?;
         }

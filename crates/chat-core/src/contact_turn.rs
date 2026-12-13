@@ -66,6 +66,7 @@ pub async fn run_contact_with_media(
                 .map_err(|error| error.to_string())?,
         );
     }
+    memory.extend(inbox.life_context(now, driver.timezone()).await);
     let topic = claim
         .thought
         .as_deref()

@@ -19,6 +19,7 @@ pub(super) fn register_private(
 ) -> Vec<OfferedTool> {
     let mut tools: Vec<_> = std::iter::once(memory_tool())
         .chain(contact_tools())
+        .chain(crate::inbox::life::tools())
         .filter(|tool| allowed.contains(&tool.name))
         .collect();
     tools.sort_by_key(|tool| tool.name == "contact_remember");
@@ -32,7 +33,9 @@ pub(super) fn register_private(
             },
             spec: ToolSpec {
                 id: tool.name.clone(),
-                category: if tool.name == "memory_manage" {
+                category: if crate::inbox::life::is_tool(&tool.name) {
+                    "schedule"
+                } else if tool.name == "memory_manage" {
                     "memory"
                 } else {
                     "contact"
@@ -41,7 +44,11 @@ pub(super) fn register_private(
                 description: tool.description.clone(),
                 input_schema: tool.schema.clone(),
                 output_schema: json!({"type":"null"}),
-                effect: EffectKind::Write,
+                effect: if tool.name == "schedule_read" {
+                    EffectKind::Read
+                } else {
+                    EffectKind::Write
+                },
                 activity_kind: None,
                 min_role: None,
                 usage: String::new(),
@@ -59,6 +66,11 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
     };
     for (name, hint) in [
         ("history_search", " history_search: this conversation."),
+        ("schedule_read", " schedule_read: 查看自己的日程。"),
+        (
+            "schedule_plan",
+            " schedule_plan / activity_change: 调整虚拟日程。",
+        ),
         (
             crate::inbox::GLOBAL_MEMORY_TOOL,
             " memory_search: other chats and own activity.",
@@ -249,6 +261,23 @@ pub(super) fn select(
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
+        if [
+            "日程",
+            "今天的安排",
+            "明天的安排",
+            "明天有空",
+            "活动安排",
+            "schedule",
+        ]
+        .iter()
+        .any(|cue| text.contains(cue))
+            && let Some(tool) = catalog
+                .tools
+                .iter()
+                .find(|t| t.model_name == "schedule_read")
+        {
+            selection.push(tool.clone());
+        }
         // Hints only prioritize already-authorized tools. The model still decides.
         for (name, cues) in [
             (

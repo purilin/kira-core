@@ -187,3 +187,12 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 - GET /admin/v1/models/google-acp/thinking-levels?model=模型标识 查询指定模型会话的思考强度。返回默认档位 ID `current` 和可选档位 `items`（每项含 `id`、`label`），未提供此选项时返回 null 和空数组。查询不发送提示。
 - GET /admin/v1/models/google-acp/credentials 返回认证来源。PUT 接受 `{"api_key":"..."}`，需要管理写权限，保存后即用于后续模型请求。接口只返回来源状态。
 - POST /admin/v1/models/google-acp/login 启动一次 Google 账号授权，返回短期 `id` 和 `url`。POST /admin/v1/models/google-acp/login/complete 接收 `id` 与一次性授权 `code`。两者都需要管理写权限。
+
+### 生活与日程
+
+在「生活与日程」查看全局虚拟作息。默认按 social_contact.timezone 在本地排程，不调用模型。睡眠暂停自发问候和后台群巡检，专注时约每三个周期巡检一次。明确唤醒、即时消息及到期的约定沿用原有策略。每天首次空闲时可选用人格、昨日安排和候选项规划今天的后续时段，最多扣一次普通调用，保留最后一次给聊天，失败沿用本地计划。不上传其他会话原文。创建新日程时清理 30 天以前的计划。
+
+- GET `/admin/v1/life?day=today` 支持 yesterday、today、tomorrow 或 YYYY-MM-DD。返回模板 routine、默认模板 defaults、模板 revision、日期 selected、时区 zone、本地 clock、当前下标 current_slot 及 day。day 缺失表示当天没有记录，只有今天和明天按需生成。
+- PUT `/admin/v1/life` 提交 `{revision,routine}`。模板含 enabled、autonomous、jitter（0–30 分钟）、slots（按时间递增的 1–24 项，从 00:00 开始）。每项含 start、mode（sleep、meal、free、focus）、activities（1–8 个候选，每项最多 48 字）。
+- PATCH 同一路径提交 `{day,revision,slot,choice}`。使用 day 对象的日期和版本，时段与候选从 0 编号，-1 恢复。两种写入均需写令牌，过期版本返回 409。
+- 聊天用 schedule_read 查看。schedule_plan 可改今天尚未结束或明天的时段，activity_change 只改当前时段。后两者需在 roles 模式授权且仅限私聊，建议仅授权管理员。约定仍使用 memory_manage 的 schedule。

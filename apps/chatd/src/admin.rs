@@ -5,6 +5,7 @@ mod configuration;
 mod events;
 mod expression;
 mod google_login;
+mod life;
 mod memory_library;
 mod model_auth;
 mod observability;
@@ -149,6 +150,10 @@ pub(crate) fn router(
         .route(
             "/admin/v1/adapters/{id}/config",
             get(adapter_config::read).patch(adapter_config::write),
+        )
+        .route(
+            "/admin/v1/life",
+            get(life::get).put(life::save).patch(life::change),
         )
         .route("/admin/v1/clients", get(clients::list).post(clients::issue))
         .route("/admin/v1/clients/{id}/rotate", post(clients::rotate))
