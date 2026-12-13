@@ -1,4 +1,8 @@
-use crate::{model_credentials::GoogleAuth, tool_runtime::ToolRuntime};
+use crate::{
+    model_credentials::GoogleAuth,
+    model_runtime::{self, Models},
+    tool_runtime::ToolRuntime,
+};
 use chat_core::{
     config::Config,
     inbox::Inbox,
@@ -17,13 +21,14 @@ pub async fn run(
     settings: watch::Receiver<Config>,
     google_auth: watch::Receiver<GoogleAuth>,
 ) {
+    let (models, reload) = model_runtime::subscribe(settings.clone(), google_auth);
     tokio::join!(
+        reload,
         futures_util::future::join_all(
             (0..chat_core::config::MAX_PARALLEL_CONVERSATIONS).map(|lane| run_turns(
                 &inbox,
                 &tools,
-                settings.clone(),
-                google_auth.clone(),
+                models.clone(),
                 lane
             ))
         ),
@@ -32,8 +37,8 @@ pub async fn run(
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         recover_claims(&inbox),
-        tools.run_intents(settings.clone(), google_auth.clone()),
-        maintain(&inbox, settings.clone(), google_auth.clone()),
+        tools.run_intents(models.clone()),
+        maintain(&inbox, models.clone()),
     );
 }
 
@@ -46,21 +51,23 @@ async fn recover_claims(inbox: &Inbox) {
     }
 }
 
-async fn maintain(
-    inbox: &Inbox,
-    mut settings: watch::Receiver<Config>,
-    google_auth: watch::Receiver<GoogleAuth>,
-) {
+async fn maintain(inbox: &Inbox, mut models: Models) {
     let mut last_prune = None;
     let mut delay = 2;
     loop {
         tokio::select! {
             _ = sleep(Duration::from_secs(delay)) => {},
-            change = settings.changed() => if change.is_err() { return; },
+            change = models.changed() => if change.is_err() { return; },
         }
-        let config = settings.borrow_and_update().clone();
-        let key = google_auth.borrow().clone();
-        delay = match maintain_once(inbox, &config, key, &mut last_prune).await {
+        let active = models.borrow_and_update().clone();
+        delay = match maintain_once(
+            inbox,
+            &active.config,
+            active.driver.as_deref(),
+            &mut last_prune,
+        )
+        .await
+        {
             Ok(true) => 2,
             Ok(false) => (delay * 2).min(10),
             Err(reason) => {
@@ -74,7 +81,7 @@ async fn maintain(
 async fn maintain_once(
     inbox: &Inbox,
     config: &Config,
-    auth: GoogleAuth,
+    driver: Option<&RigDriver>,
     last_prune: &mut Option<Instant>,
 ) -> Result<bool, String> {
     if inbox
@@ -101,13 +108,11 @@ async fn maintain_once(
             .map_err(|e| e.to_string())?;
         *last_prune = Some(Instant::now());
         let zone = &config.social_contact.timezone;
-        if !config.model.name.trim().is_empty()
+        if let Some(driver) = driver
             && inbox
                 .routine()
                 .await
                 .is_ok_and(|(_, r)| r.enabled && r.autonomous)
-            && let Ok(driver) =
-                RigDriver::from_settings_with_google_auth(&config.model, auth.clone())
             && let Some(mut request) = inbox
                 .claim_planning(now_ms, zone, &now.date().to_string(), &config.budget)
                 .await
@@ -127,11 +132,7 @@ async fn maintain_once(
                     Err(e) => tracing::warn!(event="schedule.signals_unavailable",error=%e),
                 }
             }
-            let choices = driver
-                .with_persona(&config.persona.system_prompt)
-                .plan_day(&request.input)
-                .await
-                .unwrap_or_default();
+            let choices = driver.plan_day(&request.input).await.unwrap_or_default();
             let applied = inbox
                 .complete_planning(
                     request,
@@ -157,8 +158,8 @@ async fn maintain_once(
     {
         return Ok(worked);
     }
-    let Ok(driver) = RigDriver::from_settings_with_google_auth(&config.model, auth) else {
-        // The turn worker reports model setup errors. Local maintenance still runs.
+    let Some(driver) = driver else {
+        // Model setup failures are reported on reload. Local maintenance still runs.
         return Ok(worked);
     };
     let day = now.date().to_string();
@@ -227,112 +228,80 @@ async fn dispatch(inbox: &Inbox, tools: &ToolRuntime, mut settings: watch::Recei
     }
 }
 
-async fn run_turns(
-    inbox: &Inbox,
-    tools: &ToolRuntime,
-    mut settings: watch::Receiver<Config>,
-    mut google_auth: watch::Receiver<GoogleAuth>,
-    lane: usize,
-) {
+async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut models: Models, lane: usize) {
     let mut last_proactive = Instant::now();
     let mut last_social_check = last_proactive;
-    let mut cache = None;
-    let mut driver: Option<RigDriver> = None;
     let mut retry_delay = 1;
     loop {
-        let config = settings.borrow_and_update().clone();
+        let active = models.borrow_and_update().clone();
+        let config = &active.config;
         if lane >= config.turn.parallel_conversations {
-            if settings.changed().await.is_err() {
+            drop(active);
+            if models.changed().await.is_err() {
                 return;
             }
             continue;
         }
-        let saved_auth = google_auth.borrow_and_update().clone();
-        if !config.model.name.trim().is_empty() {
-            let persona = &config.persona.system_prompt;
-            let timezone = &config.social_contact.timezone;
-            let auth = if config.model.provider == "google_acp" {
-                saved_auth
-            } else {
-                None
-            };
-            let inputs = (
-                config.model.clone(),
-                persona.clone(),
-                timezone.clone(),
-                auth,
-            );
-            if cache.as_ref() != Some(&inputs) {
-                driver =
-                    match RigDriver::from_settings_with_google_auth(&inputs.0, inputs.3.clone()) {
-                        Ok(driver) => Some(driver.with_persona(persona).with_timezone(timezone)),
-                        Err(reason) => {
-                            tracing::warn!(event = "model.configuration_failed", %reason);
-                            None
-                        }
-                    };
-                cache = Some(inputs);
-                retry_delay = 1;
-            }
-            if let Some(driver) = driver.as_ref() {
-                match step(
-                    inbox,
-                    tools,
-                    &config,
-                    driver,
-                    &mut last_proactive,
-                    &mut last_social_check,
-                    lane == 0,
-                )
-                .await
-                {
-                    Ok(TurnOutcome::BudgetExhausted) => {
-                        retry_delay = 1;
-                        // Only the total cap stops interactive work. Don't rebuild
-                        // history every 250 ms while all model calls are blocked.
-                        let now = time::OffsetDateTime::now_utc();
-                        if matches!(
-                            inbox
-                                .total_budget_spent(&now.date().to_string(), &config.budget)
-                                .await,
-                            Ok(true)
-                        ) {
-                            let until_reset = 86_400 - now.unix_timestamp().rem_euclid(86_400);
-                            tokio::select! {
-                                _ = sleep(Duration::from_secs(until_reset.min(60) as u64)) => {},
-                                changed = settings.changed() => if changed.is_err() {return;},
-                                _ = google_auth.changed() => {},
-                            }
-                            continue;
-                        }
-                    }
-                    Ok(TurnOutcome::Idle) => {
-                        retry_delay = 1;
-                    }
-                    Ok(outcome) => {
-                        tracing::info!(event = "turn.finished", ?outcome);
-                        retry_delay = 1;
-                        continue;
-                    }
-                    Err(reason) => {
-                        let provider_backoff = reason.contains("HTTP 429")
-                            || reason.contains("HTTP 5")
-                            || reason.contains("timed out")
-                            || reason == "Rig provider request failed";
-                        let wait = if provider_backoff { retry_delay } else { 1 };
-                        tracing::warn!(event = "turn.failed", %reason, retry_delay = wait);
+        if let Some(driver) = active.driver.as_deref() {
+            match step(
+                inbox,
+                tools,
+                config,
+                driver,
+                &mut last_proactive,
+                &mut last_social_check,
+                lane == 0,
+            )
+            .await
+            {
+                Ok(TurnOutcome::BudgetExhausted) => {
+                    retry_delay = 1;
+                    // Only the total cap stops interactive work. Don't rebuild
+                    // history every 250 ms while all model calls are blocked.
+                    let now = time::OffsetDateTime::now_utc();
+                    if matches!(
+                        inbox
+                            .total_budget_spent(&now.date().to_string(), &config.budget)
+                            .await,
+                        Ok(true)
+                    ) {
+                        let until_reset = 86_400 - now.unix_timestamp().rem_euclid(86_400);
                         tokio::select! {
-                            _ = sleep(Duration::from_secs(wait)) => {},
-                            _ = settings.changed() => {},
-                            _ = google_auth.changed() => {},
+                            _ = sleep(Duration::from_secs(until_reset.min(60) as u64)) => {},
+                            changed = models.changed() => if changed.is_err() {return;},
                         }
-                        retry_delay = if provider_backoff {
-                            (retry_delay * 2).min(30)
-                        } else {
-                            1
-                        };
                         continue;
                     }
+                }
+                Ok(TurnOutcome::Idle) => {
+                    retry_delay = 1;
+                }
+                Ok(outcome) => {
+                    tracing::info!(event = "turn.finished", ?outcome);
+                    retry_delay = 1;
+                    continue;
+                }
+                Err(reason) => {
+                    let provider_backoff = reason.contains("HTTP 429")
+                        || reason.contains("HTTP 5")
+                        || reason.contains("timed out")
+                        || reason == "Rig provider request failed";
+                    let wait = if provider_backoff { retry_delay } else { 1 };
+                    tracing::warn!(event = "turn.failed", %reason, retry_delay = wait);
+                    tokio::select! {
+                        _ = sleep(Duration::from_secs(wait)) => {},
+                        changed = models.changed() => {
+                            if changed.is_err() {return;}
+                            retry_delay=1;
+                            continue;
+                        },
+                    }
+                    retry_delay = if provider_backoff {
+                        (retry_delay * 2).min(30)
+                    } else {
+                        1
+                    };
+                    continue;
                 }
             }
         }
@@ -349,8 +318,7 @@ async fn run_turns(
         };
         tokio::select! {
             _ = inbox.wait_for_turn() => {},
-            _ = google_auth.changed() => {},
-            _ = settings.changed() => {},
+            changed = models.changed() => if changed.is_err() {return;},
             _ = sleep(reassess) => {},
         }
     }

@@ -4,6 +4,7 @@ mod gateway;
 mod image_generation;
 mod logging;
 mod model_credentials;
+mod model_runtime;
 mod paths;
 mod platforms;
 mod plugins;

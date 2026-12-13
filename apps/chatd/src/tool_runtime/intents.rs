@@ -1,12 +1,8 @@
 //! Isolated job runner. Never holds the interactive lane, a DB lease transaction
 //! or a platform connection while waiting on a web/model response.
 use super::*;
-use crate::model_credentials::GoogleAuth;
-use chat_core::{
-    config::Config,
-    inbox::behavior::{Change, Job, Progress},
-};
-use tokio::sync::watch;
+use crate::model_runtime::{ModelRuntime, Models};
+use chat_core::inbox::behavior::{Change, Job, Progress};
 
 pub(super) fn specs() -> [ToolSpec; 2] {
     let spec = |id: &str, effect, description: &str, input_schema| ToolSpec {
@@ -74,17 +70,14 @@ impl ToolRuntime {
         }
     }
 
-    pub(crate) async fn run_intents(
-        &self,
-        mut settings: watch::Receiver<Config>,
-        auth: watch::Receiver<GoogleAuth>,
-    ) {
+    pub(crate) async fn run_intents(&self, mut models: Models) {
         loop {
             tokio::select! {
-                _=tokio::time::sleep(Duration::from_secs(12)), if settings.borrow().tools.background_tasks=>{},
-                r=settings.changed()=>if r.is_err(){return}
+                _=tokio::time::sleep(Duration::from_secs(12)), if models.borrow().config.tools.background_tasks=>{},
+                r=models.changed()=>if r.is_err(){return}
             }
-            let config = settings.borrow_and_update().clone();
+            let active = models.borrow_and_update().clone();
+            let config = &active.config;
             if !config.tools.background_tasks || self.busy().await {
                 continue;
             }
@@ -114,10 +107,9 @@ impl ToolRuntime {
                     continue;
                 }
             };
-            let key = auth.borrow().clone();
             let progress = tokio::select! {
-                _=settings.changed()=>Progress::Defer("busy"),
-                r=tokio::time::timeout(Duration::from_secs(120),self.work(&mut job,&config,key))=>r.unwrap_or(Progress::Retry("timeout"))
+                _=models.changed()=>Progress::Defer("busy"),
+                r=tokio::time::timeout(Duration::from_secs(120),self.work(&mut job,&active))=>r.unwrap_or(Progress::Retry("timeout"))
             };
             match self.inbox.finish_intent(&job, progress, now()).await {
                 Ok(applied) => tracing::info!(event = "intent.step", id = job.id, applied),
@@ -131,7 +123,8 @@ impl ToolRuntime {
             || self.inbox.has_delivery_backlog().await.unwrap_or(true)
     }
 
-    async fn work(&self, job: &mut Job, cfg: &Config, key: GoogleAuth) -> Progress {
+    async fn work(&self, job: &mut Job, active: &ModelRuntime) -> Progress {
+        let cfg = &active.config;
         if let Some(action) = &mut job.action
             && !self.authorize_action(action).await
         {
@@ -171,8 +164,7 @@ impl ToolRuntime {
                 _ => Progress::Pause("search_failed"),
             };
         }
-        let Ok(driver) = rig_driver::RigDriver::from_settings_with_google_auth(&cfg.model, key)
-        else {
+        let Some(driver) = active.driver.as_deref() else {
             return Progress::Pause("model_unavailable");
         };
         if !self
