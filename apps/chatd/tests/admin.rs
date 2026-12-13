@@ -29,6 +29,9 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
     let mut service = Service(
         Command::new(env!("CARGO_BIN_EXE_chatd"))
             .args(["--config", config.to_str().unwrap(), "serve"])
+            .env_remove("BRAVE_SEARCH_API_KEY")
+            .env_remove("OPENAI_BASE_URL")
+            .env("OPENAI_API_KEY", "env-chat-fixture")
             .env("CHATD_ADMIN_READ_TOKEN", READ)
             .env("CHATD_ADMIN_WRITE_TOKEN", WRITE)
             .stdout(Stdio::piped())
@@ -70,6 +73,7 @@ async fn loopback_admin_uses_separate_credentials_and_revision_checks() {
         StatusCode::UNAUTHORIZED
     );
     check_adapter_enrollment(&client, &admin, &adapter, READ, WRITE).await;
+    check_service_credentials(&client, &admin, READ, WRITE).await;
     let admin_ui = admin.strip_suffix("/v1").unwrap();
     let page = client.get(format!("{admin_ui}/")).send().await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
@@ -643,4 +647,87 @@ async fn check_adapter_enrollment(
     );
     assert!(connect(new_token).is_err());
     assert_eq!(list().await["items"], json!([]));
+}
+
+async fn check_service_credentials(client: &Client, admin: &str, read: &str, write: &str) {
+    for (kind, baseline) in [("web-search", "missing"), ("openai", "environment_key")] {
+        let url = format!("{admin}/services/{kind}");
+        let fetch = || client.get(&url).bearer_auth(write).send();
+        let save = |token: &str, binding: &Value, key: &str| {
+            client
+                .put(&url)
+                .bearer_auth(token)
+                .json(&json!({"binding":binding,"api_key":key}))
+                .send()
+        };
+        let before: Value = fetch()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(before["source"], baseline);
+        let binding = &before["binding"];
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(read)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            save(read, binding, "test").await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            save(write, &json!("old"), "test").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        for key in ["fixture-one", "fixture-two", ""] {
+            let after: Value = save(write, binding, key)
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                after["source"],
+                if key.is_empty() {
+                    baseline
+                } else {
+                    "stored_key"
+                }
+            );
+            assert!(!after.to_string().contains("fixture"));
+            assert_eq!(
+                save(write, binding, "  ").await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+            let current: Value = fetch().await.unwrap().json().await.unwrap();
+            assert_eq!(current, after);
+            let config: Value = client
+                .get(format!("{admin}/config"))
+                .bearer_auth(write)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(!config.to_string().contains("fixture-"));
+            if kind == "web-search" {
+                assert_eq!(
+                    config["tool_status"]["search_key_configured"],
+                    !key.is_empty()
+                );
+            }
+        }
+    }
 }

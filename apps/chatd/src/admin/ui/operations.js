@@ -36,13 +36,15 @@ function imageCredentials() {
   const clear = button("移除已保存密钥", "secondary small", () => update("DELETE"));
   clear.hidden = true;
   save.disabled = true;
-  const sources = { stored_key: "已保存图像密钥", environment_key: "使用服务环境中的 KIRA_IMAGE_API_KEY", missing: "尚未配置图像密钥" };
+  const sources = { stored_key: "图像服务密钥已隐藏，无需重复填写。", environment_key: "来自 KIRA_IMAGE_API_KEY。", missing: "请填写图像服务的密钥。" };
   function show(data) {
     if (!root.isConnected || state.token !== token) return;
-    status.textContent = sources[data.source] || sources.missing;
+    status.replaceChildren(credentialBadge(data.source)," "+(sources[data.source] || sources.missing));
+    input.placeholder=data.source==="missing" ? "输入图像 API Key" : "仅更换时填写新密钥";
     clear.hidden = data.source !== "stored_key";
   }
   async function update(method, body) {
+    if (method==="DELETE" && !confirm("移除本机保存的图像密钥？如果设置了 KIRA_IMAGE_API_KEY，将恢复使用该环境变量。")) return;
     save.disabled = clear.disabled = input.disabled = true;
     try {
       const { data } = await request(path, { method, body, token });
@@ -72,17 +74,29 @@ function googleCredentials() {
   const status = el("p", "operation-status", "正在读取认证状态…");
   status.setAttribute("role", "status");
   const sources = {
-    stored_key: "已保存 Gemini API Key",
-    stored_account: "已保存 Antigravity 账号登录",
-    environment_key: "当前使用服务环境中的 Gemini API Key",
-    account_directory: "已配置 Antigravity 登录目录",
-    missing: "尚未配置 Google 认证",
+    stored_key: "当前使用 Gemini API Key，无需再登录账号。",
+    stored_account: "当前使用 Antigravity 账号，无需填写密钥。可点「刷新可用模型」检查登录是否仍有效。",
+    environment_key: "当前使用 GEMINI_API_KEY，无需重复填写。",
+    account_directory: "当前使用 KIRA_GOOGLE_ACP_HOME。可点「刷新可用模型」检查账号状态。",
+    missing: "请登录 Google 账号或填写 Gemini API Key，任选一种即可。",
   };
+  const choices=el("details","google-auth-options");
+  const label=el("summary","","选择登录方式");
+  const feedback=el("p","operation-status");
+  feedback.setAttribute("role","status");
+  function describe(source) {
+    choices.open=source==="missing";
+    label.textContent=choices.open ? "选择登录方式" : "重新登录或更换密钥";
+    status.replaceChildren(source==="missing" ? el("span","badge warn","未配置认证") : credentialBadge(source)," "+sources[source]);
+  }
   root.append(status);
   request(path, { token }).then(({ data }) => {
-    if (!updating && root.isConnected && state.token === token) status.textContent = sources[data.source];
+    if (!updating && root.isConnected && state.token === token) describe(data.source);
   }).catch(error => {
-    if (!updating && root.isConnected && state.token === token) status.textContent = error.message;
+    if (!updating && root.isConnected && state.token === token) {
+      status.textContent = "无法读取 Google 登录状态 · "+error.message;
+      choices.open=true;
+    }
   });
   if (!state.config.can_write) return root;
   const input = el("input", "field-input");
@@ -101,9 +115,10 @@ function googleCredentials() {
       if (state.token !== token) return;
       modelCatalog = null;
       input.value = "";
-      status.textContent = "API Key 已保存，下一次模型调用会使用新凭据。";
+      describe("stored_key");
+      feedback.textContent="已切换到 Gemini API Key，下次调用生效。";
     } catch (error) {
-      status.textContent = ({
+      feedback.textContent = ({
         invalid_api_key: "请输入不含空格的有效 API Key。",
         api_key_save_failed: "无法保存 API Key，请检查 chatd 对数据目录的写权限。",
       })[error.code] || error.message;
@@ -114,11 +129,15 @@ function googleCredentials() {
   });
   save.disabled = true;
   input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
-  root.append(googleAccountLogin(token, () => {
+  choices.append(label,googleAccountLogin(token, () => {
     updating = true;
     modelCatalog = null;
-    status.textContent = sources.stored_account;
-  }), labeledControl("Gemini API Key", input), save);
+    input.value="";
+    save.disabled=true;
+    describe("stored_account");
+    feedback.textContent="Google 账号登录成功。";
+  }), labeledControl("或使用 Gemini API Key", input), save);
+  root.append(choices,feedback);
   return root;
 }
 
@@ -216,7 +235,7 @@ function bindGooglePicker(control, input, disabled) {
       if (token !== state.token) return;
       modelCatalog = data.items;
       fill();
-      status.textContent = "找到 " + data.items.length + " 个模型";
+      status.textContent = "已从 Antigravity 读取 " + data.items.length + " 个模型";
       input.focus();
     } catch (error) {
       status.textContent = labels[error.code] || error.message;

@@ -140,3 +140,22 @@
   #settings-content .panel-heading {padding:10px 12px}
   .tool-family {padding:0 8px}
 }
+.provider-key {grid-column:1/-1;min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--canvas)}
+.key-head,.key-row {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.key-head strong {font-size:13px}
+.key-head .guide-link {margin-left:auto;font-size:12px}
+.key-row {margin:10px 0 6px}
+.key-row input {flex:1 1 180px;min-width:0}
+.provider-key .key-notice:empty {display:none}
+.provider-key .key-notice {color:var(--ink)}
+.field:has(.provider-key) .field-control,.field:has(.provider-key) > div:first-child {min-width:0}
+.field:has(.model-credentials) {grid-template-columns:minmax(0,1fr)}
+.field-control>.model-credentials {width:100%}
+@media(max-width:540px) {
+  .key-row input {flex-basis:100%}
+  .provider-key {padding:10px}
+  .key-head {gap:5px}
+}
+.google-auth-options summary {font-size:13px;font-weight:600;color:var(--accent);cursor:pointer}
+.google-auth-options[open] {display:grid;gap:10px}
+.google-auth-options > * {margin:6px 0}

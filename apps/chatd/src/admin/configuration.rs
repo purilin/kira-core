@@ -531,7 +531,7 @@ pub(super) async fn view(
             "tool_status":{"workspace_enabled":active.workspace.enabled,"adapters":adapters,
                 "legacy_drawing_rule":source.parse::<DocumentMut>().ok().and_then(|d|
                     d.get("permissions")?.get("internal")?.get("min_role")?.get("image_generate")?.as_str().map(str::to_owned)),
-                "search_key_configured":crate::web_search::WebSearch::key().is_some(),
+                "search_key_configured":state.models.search().is_some(),
                 "commands":crate::workspace::Workspace::READ_COMMANDS,
                 "organize_commands":crate::workspace::Workspace::WRITE_COMMANDS,
                 "permissions":match active.permissions.internal.mode {

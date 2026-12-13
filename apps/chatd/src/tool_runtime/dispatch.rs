@@ -74,7 +74,7 @@ impl ToolRuntime {
             let browse = self.settings.borrow().tools.web_browse;
             crate::web_fetch::run(action, browse).await
         } else if action.client_id == "host:search" {
-            let Some(search) = &self.search else {
+            let Some(search) = self.credentials.search() else {
                 return ActionStatus::Rejected;
             };
             let spec = search_spec();

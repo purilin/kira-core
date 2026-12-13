@@ -133,7 +133,7 @@ async fn run() -> AppResult<()> {
                     &paths,
                     &config,
                     &source,
-                    web_search::WebSearch::key().is_some()
+                    model_credentials::ModelCredentials::load_search(&paths.database).is_some()
                 ))?
             );
         }
@@ -356,8 +356,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
     };
     tokio::pin!(admin_server);
     let router = gateway.router();
-    let tools_search_configured = tools.search_configured();
-    let worker = worker::run(inbox, tools, settings, credentials.subscribe());
+    let worker = worker::run(inbox, tools, settings, credentials.clone());
     tokio::pin!(worker);
     let server = async move {
         axum::serve(listener, router)
@@ -410,7 +409,7 @@ async fn serve(mut paths: Paths) -> AppResult<()> {
                 config = candidate;
                 let _ = updates.send(config.clone());
                 let _ = active_updates.send((config.clone(), digest(&last_seen)));
-                tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, tools_search_configured));
+                tracing::info!(event = "config.effective", effective = %effective(&paths, &config, &last_seen, credentials.search().is_some()));
                 tracing::info!(
                     event = "config.reloaded",
                     config_path = %paths.config.display(),

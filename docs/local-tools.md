@@ -40,7 +40,7 @@ workspace_overwrite = false
 | `workspace_upload` | `workspace.upload` | 发送工作区文件到当前会话，需读权限和平台上传能力 |
 | `workspace_exec` | `workspace.exec` | 虚拟终端，只读，仅私聊，至少要求用户角色 |
 | `workspace_organize` | `workspace.organize` | 创建目录、新建、复制和移动到新路径，需额外开启，默认仅管理员私聊 |
-| `web_search` | `web_search` | Brave 公开搜索，需要进程启动时提供 `BRAVE_SEARCH_API_KEY` |
+| `web_search` | `web_search` | Brave 公开搜索，可在「配置 → 网页搜索与密钥」保存密钥，或设置 `BRAVE_SEARCH_API_KEY` |
 | `web_fetch` | `web_fetch` | 直接阅读公开网页，不依赖搜索密钥，默认用户及以上 |
 
 「配置 → 全部权限」汇集各功能门槛、授权模式、在线及离线适配器的信任上限与工具白名单。兼容模式仍检查功能开关和功能自身的角色要求。启用 `permissions.internal.mode = "roles"` 后，Core 将平台上报的角色限制在此适配器的 `trusted_role_ceiling` 以内，未设置时最多为访客。普通内部工具还需显式列入 `permissions.internal.min_role`。绘图、语音单独使用各自的角色设置，无需加入此表。全局记忆检索仍由 `memory.cross_conversation_search` 控制。

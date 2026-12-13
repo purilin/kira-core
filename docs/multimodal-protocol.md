@@ -86,7 +86,7 @@ provider = "openai"
 input_modalities = ["text", "image"]
 ```
 
-把 `input_modalities` 加到现有的 `[model]` 段。缺省是 `["text"]`，沿用 `OPENAI_API_KEY`。以实际使用的服务地址和模型名为准。Core 交给 Rig 已校验的图片字节，Rig 通过 Chat Completions 的 `image_url` 内容段发送带 MIME 的 data URL。实际端点应能在同一请求中接收图文和工具定义，并在后续请求中读到对应的工具回执。端点拒绝请求时，记录不含内容的错误并沿用回合失败路径。切换到纯文本可改回 `["text"]`。
+把 `input_modalities` 加到现有的 `[model]` 段。缺省是 `["text"]`，使用管理台保存的聊天密钥或 `OPENAI_API_KEY`。以实际使用的服务地址和模型名为准。Core 交给 Rig 已校验的图片字节，Rig 通过 Chat Completions 的 `image_url` 内容段发送带 MIME 的 data URL。实际端点应能在同一请求中接收图文和工具定义，并在后续请求中读到对应的工具回执。端点拒绝请求时，记录不含内容的错误并沿用回合失败路径。切换到纯文本可改回 `["text"]`。
 
 | 层 | 实现责任 |
 | --- | --- |

@@ -33,7 +33,6 @@ pub(crate) struct ToolRuntime {
     plugins: Arc<PluginRegistry>,
     workspace: Option<Arc<Workspace>>,
     image_cache: std::sync::Mutex<crate::platforms::image_cache::ImageCache>,
-    search: Option<crate::web_search::WebSearch>,
     drawing: crate::image_generation::Drawing,
     credentials: Arc<crate::model_credentials::ModelCredentials>,
     settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
@@ -53,7 +52,6 @@ impl ToolRuntime {
             inbox,
             platforms,
             plugins,
-            search: crate::web_search::WebSearch::from_env(),
             drawing: crate::image_generation::Drawing::new(credentials.clone()),
             credentials,
             settings,
@@ -64,7 +62,7 @@ impl ToolRuntime {
     }
 
     pub(crate) fn search_configured(&self) -> bool {
-        self.search.is_some()
+        self.credentials.search().is_some()
     }
 
     fn global_memory_enabled(&self) -> bool {
@@ -808,6 +806,55 @@ mod tests {
             runtime.for_turn(&origin, &[event("after")]).await.unwrap()
         ));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn search_key_rotation_updates_live_catalog_and_resets_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let mut config = Config::default();
+        config.tools.web_search_enabled = true;
+        let credentials = Arc::new(crate::model_credentials::ModelCredentials::load(&db));
+        let plugins = Arc::new(crate::plugins::registry(&config).unwrap());
+        let (changes, settings) = tokio::sync::watch::channel(config);
+        let runtime = ToolRuntime::new(
+            Inbox::open(&db).await.unwrap(),
+            PlatformSessions::default(),
+            plugins,
+            None,
+            settings,
+            credentials.clone(),
+        );
+        let origin = Scope {
+            client_id: "web".into(),
+            account: "a".into(),
+            conversation: "room".into(),
+        };
+        let visible = async || {
+            runtime
+                .for_scope(&origin)
+                .await
+                .unwrap()
+                .tools
+                .iter()
+                .any(|tool| tool.spec.id == "web_search")
+        };
+        let fallback = runtime.search_configured();
+        credentials.save_search_key("brave-one").await.unwrap();
+        assert!(visible().await);
+        let old = credentials.search().unwrap();
+        credentials.save_search_key("brave-two").await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &credentials.search().unwrap()));
+        assert!(
+            crate::model_credentials::ModelCredentials::load_search(&db)
+                .unwrap()
+                .stored
+        );
+        changes.send_modify(|cfg| cfg.tools.web_search_enabled = false);
+        assert!(!visible().await);
+        credentials.save_search_key("").await.unwrap();
+        changes.send_modify(|cfg| cfg.tools.web_search_enabled = true);
+        assert_eq!(visible().await, fallback);
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::{
-    model_credentials::GoogleAuth,
+    model_credentials::ModelCredentials,
     model_runtime::{self, Models},
     tool_runtime::ToolRuntime,
 };
@@ -19,9 +19,9 @@ pub async fn run(
     inbox: Inbox,
     tools: ToolRuntime,
     settings: watch::Receiver<Config>,
-    google_auth: watch::Receiver<GoogleAuth>,
+    credentials: std::sync::Arc<ModelCredentials>,
 ) {
-    let (models, reload) = model_runtime::subscribe(settings.clone(), google_auth);
+    let (models, reload) = model_runtime::subscribe(settings.clone(), credentials);
     tokio::join!(
         reload,
         futures_util::future::join_all(

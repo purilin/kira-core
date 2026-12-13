@@ -47,6 +47,8 @@ test("search uses task aliases and tool names, never draft contents",()=>{
   assert.equal(matches(secret).length,0);
   assert.ok(matches("群聊 唤醒").some(e=>e.path==="attention.wake_keywords"));
   assert.ok(matches("workspace.read").some(e=>e.path==="permissions.internal.min_role"));
+  assert.ok(matches("网页搜索密钥").some(e=>e.path==="tools.web_search_enabled"));
+  assert.ok(matches("OPENAI_API_KEY".toLowerCase()).some(e=>e.path==="model.provider"));
   assert.ok(matches("语音密钥").some(e=>e.section==="语音回复"));
 });
 
@@ -76,4 +78,16 @@ test("only conflicting caps and quiet windows block saving, zero proactive calls
   values[total]=9;
   values[wait]=400;
   assert.deepEqual([...settingConflicts(v).keys()],[proactive,memory,wait]);
+});
+
+test("credential presence is separate from the outcome of the last provider call",()=>{
+  const {credentialBadge,searchCheck}=runInNewContext(read("ui/credentials.js")+"\n({credentialBadge,searchCheck})",{
+    el:(_tag,_class,text)=>text
+  });
+  assert.equal(credentialBadge("stored_key"),"已保存密钥");
+  assert.equal(credentialBadge("environment_key"),"使用环境变量");
+  assert.notEqual(credentialBadge("stored_account"),credentialBadge("stored_key"));
+  assert.match(searchCheck(null),/没有实际搜索/);
+  assert.match(searchCheck({at:1,result:"search_unauthorized"}),/授权失败/);
+  assert.match(searchCheck({at:1,result:"ok"}),/搜索成功/);
 });

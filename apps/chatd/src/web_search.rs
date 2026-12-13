@@ -7,12 +7,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+pub(crate) const ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const TTL: Duration = Duration::from_secs(300);
 
 pub struct WebSearch {
     http: std::sync::LazyLock<Option<reqwest::Client>>,
     key: reqwest::header::HeaderValue,
+    pub(crate) stored: bool,
+    // Last real provider response for this credential only. Never retain the query here.
+    pub(crate) last_check: Mutex<Option<(i64, &'static str)>>,
     cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
 }
 
@@ -34,17 +37,14 @@ struct Hit {
 }
 
 impl WebSearch {
-    pub fn key() -> Option<reqwest::header::HeaderValue> {
-        let secret = std::env::var("BRAVE_SEARCH_API_KEY").ok()?;
+    pub(crate) fn new(saved: Option<String>) -> Option<Self> {
+        let stored = saved.is_some();
+        let secret = saved.or_else(|| std::env::var("BRAVE_SEARCH_API_KEY").ok())?;
         let mut key = reqwest::header::HeaderValue::from_str(secret.trim()).ok()?;
         if key.is_empty() {
             return None;
         }
         key.set_sensitive(true);
-        Some(key)
-    }
-    pub fn from_env() -> Option<Self> {
-        let key = Self::key()?;
         let http: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(8))
@@ -56,6 +56,8 @@ impl WebSearch {
         Some(Self {
             http,
             key,
+            stored,
+            last_check: Default::default(),
             cache: Mutex::new(HashMap::new()),
         })
     }
@@ -80,7 +82,7 @@ impl WebSearch {
             Ok(false) => return reject("search_limit"),
             Err(_) => return reject("search_storage"),
         }
-        let data = match self.request(ENDPOINT, query).await {
+        let data = match self.checked_request(ENDPOINT, query).await {
             Ok(data) => data,
             Err(code) => return reject(code),
         };
@@ -91,6 +93,19 @@ impl WebSearch {
         }
         ActionStatus::SucceededWith(data)
     }
+    async fn checked_request(
+        &self,
+        endpoint: &str,
+        query: &str,
+    ) -> Result<serde_json::Value, &'static str> {
+        let result = self.request(endpoint, query).await;
+        *self.last_check.lock().expect("search check") = Some((
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+            result.as_ref().map(|_| "ok").unwrap_or_else(|code| *code),
+        ));
+        result
+    }
+
     async fn request(
         &self,
         endpoint: &str,
@@ -111,6 +126,9 @@ impl WebSearch {
         else {
             return Err("search_unavailable");
         };
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err("search_unauthorized");
+        }
         if response.status().as_u16() == 429 {
             return Err("search_rate_limited");
         }
@@ -176,19 +194,23 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let search = WebSearch {
-            http: std::sync::LazyLock::new(|| Some(reqwest::Client::new())),
-            key: reqwest::header::HeaderValue::from_static("test-key"),
-            cache: Default::default(),
-        };
-        let result = search.request(&endpoint, "陶杯 & 茶").await.unwrap();
+        let search = WebSearch::new(Some("test-key".to_owned())).unwrap();
+        assert!(search.key.is_sensitive());
+        let result = search
+            .checked_request(&endpoint, "陶杯 & 茶")
+            .await
+            .unwrap();
         assert_eq!(
             result["results"],
             json!([{"title":"杯","url":"https://example.org/","snippet":"摘要"}])
         );
         assert_eq!(
-            search.request(&endpoint, "rate").await,
+            search.checked_request(&endpoint, "rate").await,
             Err("search_rate_limited")
+        );
+        assert_eq!(
+            search.last_check.lock().unwrap().unwrap().1,
+            "search_rate_limited"
         );
         server.abort();
     }

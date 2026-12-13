@@ -156,7 +156,7 @@ impl ToolRuntime {
         }
         let day = time::OffsetDateTime::now_utc().date().to_string();
         if job.kind == "research" && job.evidence.is_none() {
-            let (Some(search), Some(action)) = (&self.search, &job.action) else {
+            let (Some(search), Some(action)) = (self.credentials.search(), &job.action) else {
                 return Progress::Pause("search_disabled");
             };
             return match search.run(&self.inbox, action.action_id, &job.title).await {

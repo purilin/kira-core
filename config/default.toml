@@ -3,7 +3,7 @@ config_version = 1
 # timezone = "Asia/Shanghai" # 可选，默认使用系统时区
 
 [model]
-# openai 使用兼容 Chat Completions 的端点，从 OPENAI_API_KEY 读取密钥。
+# openai 使用兼容 Chat Completions 的端点。在管理台「模型与人格 → 模型」保存密钥，或设置 OPENAI_API_KEY。
 # google_acp 使用本机的 Antigravity CLI，通过 agy acp 接入 Google 模型。
 provider = "openai"
 # 留空时只收件，填写后启用模型。模型设置从下一轮生效。
@@ -128,7 +128,7 @@ semantic_calls_per_day = 0
 # path = "core.sqlite3"
 
 [tools]
-# 搜索需要设置 BRAVE_SEARCH_API_KEY。网页读取独立开关，仅访问公网 HTTPS 正文。
+# 搜索密钥可在管理台「网页搜索与密钥」设置，也可使用 BRAVE_SEARCH_API_KEY。网页读取独立开关，仅访问公网 HTTPS 正文。
 web_search_enabled = true
 web_fetch_enabled = false
 # 关闭时只读用户给出的域名、链接或搜索结果。开启后可自主选择公网 HTTPS 网站并跟进链接。

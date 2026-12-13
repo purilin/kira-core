@@ -46,6 +46,19 @@ enum Backend {
     GoogleAcp(google_acp::GoogleAcp),
 }
 
+/// Effective destination used to bind a locally stored OpenAI-compatible key.
+pub fn openai_endpoint(settings: &Model) -> String {
+    settings
+        .base_url
+        .clone()
+        .or_else(|| {
+            std::env::var("OPENAI_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| OpenAIConfig::new("").base_url)
+}
+
 impl RigDriver {
     pub fn new(model: DynModel<Completion>) -> Self {
         Self::with_backend(Backend::Rig(model))
@@ -88,11 +101,19 @@ impl RigDriver {
         settings: &Model,
         auth: Option<GoogleAuthentication>,
     ) -> Result<Self, String> {
+        Self::from_settings_with_credentials(settings, auth, None)
+    }
+
+    pub fn from_settings_with_credentials(
+        settings: &Model,
+        auth: Option<GoogleAuthentication>,
+        openai_key: Option<String>,
+    ) -> Result<Self, String> {
         if settings.name.trim().is_empty() {
             return Err("model.name: choose a model first".into());
         }
         let backend = match settings.provider.as_str() {
-            "openai" => Backend::Rig(Self::openai_model(settings)?),
+            "openai" => Backend::Rig(Self::openai_model(settings, openai_key)?),
             "google_acp" => Backend::GoogleAcp(
                 google_acp::GoogleAcp::new(
                     &settings.name,
@@ -111,9 +132,13 @@ impl RigDriver {
         Ok(driver)
     }
 
-    fn openai_model(settings: &Model) -> Result<DynModel<Completion>, String> {
-        let mut config =
-            OpenAIConfig::from_env().map_err(|_| "OpenAI credentials are missing or invalid")?;
+    fn openai_model(settings: &Model, key: Option<String>) -> Result<DynModel<Completion>, String> {
+        let mut config = match key {
+            Some(key) => OpenAIConfig::new(key).with_base_url(openai_endpoint(settings)),
+            None => {
+                OpenAIConfig::from_env().map_err(|_| "OpenAI credentials are missing or invalid")?
+            }
+        };
         if let Some(url) = &settings.base_url {
             config = config.with_base_url(url);
         }

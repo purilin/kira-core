@@ -6,7 +6,7 @@ function settingsHome(index) {
   const v = draftValue;
   const active = path=>v(path) ? "开启" : "关闭";
   const ms = path=>v("attention."+path)/1000+" 秒";
-  const symbols={"persona.system_prompt":"bubble","attention.wake_keywords":"wave","social_contact.relationship_mode":"send","permissions.internal.mode":"key"};
+  const symbols={"tools.web_search_enabled":"search","persona.system_prompt":"bubble","attention.wake_keywords":"wave","social_contact.relationship_mode":"send","permissions.internal.mode":"key"};
   const tasks = el("div","setting-tasks");
   for (const [title,path,description] of [
     ["接入聊天模型","model.name",v("model.name") || "尚未选模型 · 只接收事件"],
@@ -15,6 +15,7 @@ function settingsHome(index) {
     ["设置群聊唤醒","attention.wake_keywords",(v("attention.wake_keywords")?.length || 0)+" 个唤醒词 · "+(v("budget.proactive_cloud_calls_per_day") && v("attention.group_observation_calls_per_day") ? "巡检上限 "+v("attention.group_observation_calls_per_day")+" 次" : "巡检暂停")],
     ["让她主动联系","social_contact.relationship_mode",v("budget.proactive_cloud_calls_per_day") ? "主动额度 "+v("budget.proactive_cloud_calls_per_day")+" 次 / 天" : "主动额度为 0 · 已暂停"],
     ["限制每日用量","budget.total_cloud_calls_per_day","模型调用上限 "+v("budget.total_cloud_calls_per_day")+" 次"],
+    ["网页搜索与密钥","tools.web_search_enabled",!state.config.tool_status?.search_key_configured ? "Brave · 缺少密钥" : "已配置密钥 · 搜索"+active("tools.web_search_enabled")],
     ["语音与试听","tts.enabled","语音回复 · "+active("tts.enabled")],
     ["画图与密钥","image_generation.enabled","图像生成 · "+active("image_generation.enabled")],
     ["管理工具权限","permissions.internal.mode",v("permissions.internal.mode")==="roles" ? "逐项授权" : "兼容模式"],
@@ -60,8 +61,8 @@ function settingAdvice(section,v) {
   const observation=v("attention.group_observation_calls_per_day");
   switch(section) {
     case "模型": return usesGoogleAcp()
-      ? ["先完成 Google 授权，再选择模型。切换供应商会重置模型名称。"]
-      : ["聊天密钥用服务器环境变量 OPENAI_API_KEY。自定义地址填在 config.toml 的 model.base_url，修改后重启 chatd。"];
+      ? ["Google 账号和 Gemini 密钥任选一种。已配置时直接选择模型即可。"]
+      : ["密钥只绑定当前接口。自定义接口地址仍在服务器 config.toml 的 model.base_url 中设置。"];
     case "看图与输入": return [v("model.input_modalities")?.includes("image")
       ? "平台也要支持提供图片，模型才能读取原图。" : "当前只传文字。要读取原图，请先选择「文本和图片」。"];
     case "回复风格": return ["建议先只调随机性，观察几轮再改其他项。留空沿用服务商默认值，部分模型不接受自定义采样参数。"];
@@ -74,7 +75,8 @@ function settingAdvice(section,v) {
     case "对话上下文": return ["条数和字节数同时限制本轮带入的聊天历史。先碰到哪一项就停止增加，不会删除已存记录。"];
     case "后台任务": return [budget>1 ? "在「生活与日程」管理任务。网址任务还需要阅读链接和自主浏览。" : "后台模型任务会保留最后一次主动调用，额度至少设为 2。","每日额度",proactive];
     case "网页访问": return [v("tools.web_search_enabled") && !state.config.tool_status?.search_key_configured
-      ? "搜索还缺少 BRAVE_SEARCH_API_KEY。可先打开阅读链接，直接访问指定网页。"
+      ? "搜索尚未就绪。只阅读指定网页时可直接使用「阅读链接」，无需搜索密钥。"
+      : !v("tools.web_search_enabled") && state.config.tool_status?.search_key_configured ? "已配置搜索密钥。打开「搜索公开网页」并保存配置后才能使用。"
       : v("tools.web_browse") && !v("tools.web_fetch_enabled") ? "自主浏览需要同时开启「阅读链接」。" : "查资料用搜索，打开网址用阅读链接。只想读你发的网页时，保持自主浏览关闭。",...(strict ? ["工具白名单",toolRoles] : [])];
     case "音频转写": case "虚拟终端": case "画图工具":
       if (!v(files)) return ["当前工作区已关闭。启用并重启 chatd 后才可使用。","共享工作区",files];

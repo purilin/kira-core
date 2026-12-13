@@ -1,3 +1,4 @@
+use crate::web_search::WebSearch;
 use rig_driver::GoogleAuthentication;
 use std::{
     fs::File,
@@ -14,6 +15,9 @@ const ACCOUNT_MARKER: &str = "agy-account\n";
 pub(crate) struct ModelCredentials {
     pub(crate) speech: crate::speech::Speech,
     database: PathBuf,
+    // A key rotation swaps the client and its result cache as a unit.
+    search: watch::Sender<Option<Arc<WebSearch>>>,
+    pub(crate) openai_updates: watch::Sender<()>,
     path: PathBuf,
     auth: watch::Sender<GoogleAuth>,
     account_home: PathBuf,
@@ -60,6 +64,8 @@ impl ModelCredentials {
             .map(Arc::from);
         Self {
             database: database.to_owned(),
+            search: watch::channel(Self::load_search(database)).0,
+            openai_updates: watch::channel(()).0,
             speech: crate::speech::Speech::new(database),
             path,
             auth: watch::channel(value).0,
@@ -71,14 +77,32 @@ impl ModelCredentials {
         }
     }
 
-    fn service_path(&self, binding: &str) -> PathBuf {
-        let mut path = self.database.as_os_str().to_owned();
+    pub(crate) fn search_binding() -> String {
+        crate::digest(&format!("web-search|{}", crate::web_search::ENDPOINT))
+    }
+
+    pub(crate) fn load_search(database: &Path) -> Option<Arc<WebSearch>> {
+        let path = Self::service_path(database, &Self::search_binding());
+        let saved = read_private(&path).ok().filter(|key| valid_key(key));
+        WebSearch::new(saved).map(Arc::new)
+    }
+
+    pub(crate) fn search(&self) -> Option<Arc<WebSearch>> {
+        self.search.borrow().clone()
+    }
+
+    pub(crate) fn openai_binding(model: &chat_core::config::Model) -> String {
+        crate::digest(&format!("openai|{}", rig_driver::openai_endpoint(model)))
+    }
+
+    fn service_path(database: &Path, binding: &str) -> PathBuf {
+        let mut path = database.as_os_str().to_owned();
         path.push(format!(".service-{binding}.key"));
         PathBuf::from(path)
     }
 
     pub(crate) fn service_key(&self, binding: &str) -> io::Result<Option<String>> {
-        match read_private(&self.service_path(binding)) {
+        match read_private(&Self::service_path(&self.database, binding)) {
             Ok(key) if valid_key(&key) => Ok(Some(key)),
             Ok(_) => Err(io::ErrorKind::InvalidData.into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -88,7 +112,31 @@ impl ModelCredentials {
 
     pub(crate) async fn save_service_key(&self, binding: &str, key: &str) -> io::Result<()> {
         let _guard = self.write_lock.lock().await;
-        let path = self.service_path(binding);
+        self.write_service_key(binding, key)
+    }
+
+    pub(crate) async fn save_search_key(&self, key: &str) -> io::Result<()> {
+        let _guard = self.write_lock.lock().await;
+        self.write_service_key(&Self::search_binding(), key)?;
+        let saved = (!key.is_empty()).then(|| key.to_owned());
+        self.search
+            .send_replace(WebSearch::new(saved).map(Arc::new));
+        Ok(())
+    }
+
+    pub(crate) async fn save_openai_key(
+        &self,
+        model: &chat_core::config::Model,
+        key: &str,
+    ) -> io::Result<()> {
+        self.save_service_key(&Self::openai_binding(model), key)
+            .await?;
+        self.openai_updates.send_replace(());
+        Ok(())
+    }
+
+    fn write_service_key(&self, binding: &str, key: &str) -> io::Result<()> {
+        let path = Self::service_path(&self.database, binding);
         if key.is_empty() {
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),

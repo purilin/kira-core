@@ -22,6 +22,11 @@ pub(super) fn router() -> Router<AdminState> {
         ("/admin/console.css", CSS, include_str!("ui/console.css")),
         ("/admin/design.css", CSS, include_str!("ui/design.css")),
         ("/admin/chat.css", CSS, include_str!("ui/chat.css")),
+        (
+            "/admin/credentials.js",
+            JS,
+            include_str!("ui/credentials.js"),
+        ),
         ("/admin/console.js", JS, include_str!("ui/console.js")),
         (
             "/admin/settings-guide.js",

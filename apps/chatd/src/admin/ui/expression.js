@@ -76,9 +76,9 @@ function speechControls(settings) {
     preview.disabled = busy || dirty || !active?.ready || active.used >= active.limit || !text.value.trim();
     if (!active) return;
     const provider = {fish_audio:"Fish Audio",openai:"OpenAI 兼容",elevenlabs:"ElevenLabs"}[active.provider];
-    const source = {missing:"缺少密钥",stored_key:"已保存密钥",environment_key:"使用环境密钥"}[active.source];
+    key.placeholder=active.source==="missing" ? "输入新密钥" : "仅更换时填写新密钥";
     const url = settings && active.provider === "openai" && state.config.effective["tts.base_url"];
-    line.textContent = provider+" · "+source+" · 今日 "+active.used+" / "+active.limit+(url ? " · "+url : "");
+    line.replaceChildren(provider+" · ",credentialBadge(active.source)," · 今日已用 "+active.used+" / "+active.limit+(url ? " · "+url : ""));
     preview.title = dirty ? "请先保存语音设置" : "";
   }
   async function reload() {
@@ -129,9 +129,13 @@ function speechControls(settings) {
   key.oninput = text.oninput = reflect;
   reflect();
   reload().then(()=>{
+    if (!state.config || !box.isConnected) return;
     status.textContent = settings && [...state.draft.keys()].some(k=>k.startsWith("tts.")) ? "请先保存语音设置。"
       : active.limit > 0 && active.used >= active.limit ? "今日合成次数已用完。"
-      : !active.ready ? "请在「语音与表情」中启用服务，检查密钥、音色和每日上限。"
+      : !state.config.effective["tts.enabled"] ? "语音回复已关闭。请先开启并保存配置。"
+      : !active.limit ? "每日合成次数为 0，当前暂停合成。"
+      : active.source==="missing" ? "请先在「语音与表情」中保存密钥。"
+      : !active.ready ? "请检查音色 ID 和语音服务设置。"
       : "试听消耗一次合成额度，不写入聊天记录。";
   }).catch(error=>{ line.textContent = expressionError(error); });
   return box;

@@ -54,7 +54,7 @@ const descriptions = {
   "tools.background_tasks":["后台任务与订阅","在生活与日程里管理。等待空闲后执行，模型步骤使用主动额度并保留最后一次。网址任务还需开启网页访问和自主浏览。关闭会暂停执行。"],
   "tools.background_min_role":["可管理任务的最低角色","仅限同一人的私聊。严格权限模式还需允许 intent_read 和 intent_manage，网页任务另需对应联网权限。"],
   "tools.web_browse": ["自主浏览", "关闭时只读本轮提供的网址或搜索结果。开启后可自主选择公开网站和跟进链接，最多跟随 3 次安全跳转。请求会向所选网站暴露访问 IP 和网址参数。"],
-  "tools.web_search_enabled": ["搜索公开网页", "使用 Brave Search 查找资料。启动前需设置 BRAVE_SEARCH_API_KEY。"],
+  "tools.web_search_enabled": ["搜索公开网页", "通过 Brave Search 查资料。开启后仍需密钥，每天最多请求 20 次。"],
   "tools.web_fetch_enabled": ["阅读链接", "直接提取公网 HTTPS 网页正文，无需搜索密钥。支持省略 https://，不携带登录凭据。"],
   "tools.web_fetch_min_role": ["网页阅读权限", "未声明角色的适配器按访客处理。"],
   "workspace.enabled": ["启用工作区", "对所有会话共用。关闭后也无法保存附件、上传文件或生成图片。修改后需重启。"],
@@ -213,8 +213,8 @@ function setNotice(text, tone = "") {
 function updateConnection() {
   const connected = Boolean(state.config);
   $("access-badge").className = "badge " + (connected ? "good" : "neutral");
-  $("access-badge").replaceChildren(el("span", "status-dot"), connected ? (state.config.can_write ? "已连接 · 读写" : "已连接 · 只读") : "未连接");
-  $("connection-state").textContent = connected ? "已连接" : "未连接";
+  $("access-badge").replaceChildren(el("span", "status-dot"), connected ? (state.config.can_write ? "管理台已登录 · 读写" : "管理台已登录 · 只读") : "未连接");
+  $("connection-state").textContent = connected ? "管理台已登录" : "未连接";
   $("disconnect").hidden = !connected;
   $("refresh").disabled = !connected || state.saving || state.refreshing;
 }
@@ -484,6 +484,7 @@ function getDescription(path) {
     }[draftValue("tts.provider")];
     if (help) return [descriptions[path][0],help[path==="tts.voice" ? 0 : 1]];
   }
+  if (path==="model.provider" && !usesGoogleAcp()) return ["模型供应商","使用 OpenAI 兼容接口时，先核对下方服务地址，再填写该服务的聊天密钥。"];
   if (usesGoogleAcp()) {
     if (path === "model.provider") {
       return ["模型供应商", "在 chatd 所在机器安装 agy。可在这里用 Google 账号授权，或保存 Gemini API Key。"];
@@ -594,7 +595,7 @@ function bindServiceKey(control,path,endpoint,effective) {
     clear.disabled=key.disabled;
     clear.hidden=!active?.saved;
     status.textContent=dirty ? "请先保存服务地址，生效后再设置密钥。" : error || (busy ? "正在保存…" : !active ? "读取中…" :
-      (active.saved ? "密钥已保存" : "未配置密钥") + (active.limit!=null ? " · 今日已用 "+active.used+" / "+active.limit : ""));
+      (active.saved ? "密钥已保存 · 仅用于此地址" : "未配置密钥") + (active.limit!=null ? " · 今日已用 "+active.used+" / "+active.limit : ""));
   }
   async function store(remove){
     if (!active || endpoint.value!==effective || busy || (remove && !confirm("移除当前地址的密钥？"))) return;
@@ -659,7 +660,7 @@ function renderField(path) {
     info.append(applied);
   }
   info.append(technical);
-  if (path === "model.provider" && effective === "openai" && !usesGoogleAcp()) {
+  if (readOnly && path === "model.provider" && effective === "openai" && !usesGoogleAcp()) {
     info.append(el("p", "", state.config.custom_endpoint_effective ? "当前使用自定义 API 地址" : "当前使用默认 API 地址"));
   }
   const control = el("div", "field-control");
@@ -792,6 +793,12 @@ function renderField(path) {
   technical.append(reset);
   control.append(origin, error, constraint);
   field.append(info, control);
+  if (!state.config.can_write && path==="tools.web_search_enabled")
+    info.append(el("p","",state.config.tool_status?.search_key_configured ? "已配置搜索密钥。" : "未配置搜索密钥，请用读写令牌登录后填写。"));
+  if (state.config.can_write) {
+    if (path==="tools.web_search_enabled") field.append(providerKey("web-search"));
+    if (path==="model.provider" && !usesGoogleAcp()) field.append(providerKey("openai"));
+  }
   return field;
 }
 
