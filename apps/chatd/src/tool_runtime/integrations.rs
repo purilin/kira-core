@@ -50,7 +50,7 @@ fn specs() -> [(Service, ToolSpec); 3] {
             Service::Transcription,
             spec(
                 "audio_transcribe",
-                "按需将工作区内的音频发送到已配置的语音识别服务并返回文字。附件先保存至工作区。",
+                "将管理员指定的工作区音频或 MP4 整个文件发送给转写服务，返回文字。附件先保存至工作区。",
                 json!({"type":"object","properties":{"path":{"type":"string","maxLength":512}},"required":["path"],"additionalProperties":false}),
             ),
         ),

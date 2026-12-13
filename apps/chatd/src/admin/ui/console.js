@@ -47,7 +47,7 @@ const descriptions = {
   "permissions.internal.min_role": ["内部工具白名单", "选择最低角色即授权，留空表示禁用。绘图和语音各有独立权限，无需在这里重复授权。"],
   "tools.transcription_enabled":["音频转写","管理员私聊可按需发送工作区音频至转写服务。需工作区读取权限，最大 8 MiB。"],
   "tools.transcription_url":["转写地址与密钥","OpenAI 兼容的完整转写地址，支持 HTTPS 或本机回环 HTTP。更换地址后需单独保存密钥。"],
-  "tools.transcription_model":["转写模型","例如 whisper-1 或 openai/whisper-large-v3。支持 MP3、WAV、OGG、FLAC、M4A。"],
+  "tools.transcription_model":["转写模型","例如 whisper-1 或 openai/whisper-large-v3。支持 MP3、WAV、OGG、FLAC、M4A 和常见 MP4。转写会上传整个文件。"],
   "tools.transcription_daily_limit":["每日转写次数","按 UTC 日重置，请求发出前扣次。设为 0 停止转写。",0,10000],
   "tools.mcp_url":["MCP 服务地址与密钥","留空关闭。仅连接可信的 Streamable HTTP 服务，支持 JSON 和 SSE 响应。请填写完整 HTTPS 地址或本机回环 HTTP 地址。"],
   "tools.mcp_tools":["允许的只读工具","每行一个服务端工具名，最多 32 项。需服务端标记为只读，仅管理员私聊可用。留空关闭。"],
@@ -180,14 +180,14 @@ const errorTexts = {
   origin_rejected: "管理接口拒绝了当前页面来源。",
 };
 
-async function request(path, { method = "GET", body, etag, token = state.token } = {}) {
+async function request(path, { method = "GET", body, etag, token = state.token, keepalive = false } = {}) {
   const headers = new Headers({ Accept: "application/json", Authorization: "Bearer " + token });
   if (etag) headers.set("If-Match", etag);
   if (body !== undefined) headers.set("Content-Type", "application/json");
   let response;
   try {
     response = await fetch("/admin/v1" + path, {
-      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers, keepalive, body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store", credentials: "same-origin",
     });
   } catch {
@@ -255,6 +255,7 @@ function loadView() {
     if (!adapterEditor.canLeave()) { location.hash = "clients"; return; }
     clientPanel.reset();
   }
+  if (state.view==="settings" && view!=="settings") closeGoogleLogin?.();
   state.view = view;
   showView();
   if (!state.config) return;

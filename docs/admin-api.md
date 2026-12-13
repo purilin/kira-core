@@ -198,7 +198,7 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 
 - GET /admin/v1/models/google-acp/thinking-levels?model=模型标识 查询指定模型会话的思考强度。返回默认档位 ID `current` 和可选档位 `items`（每项含 `id`、`label`），未提供此选项时返回 null 和空数组。查询不发送提示。
 - GET /admin/v1/models/google-acp/credentials 返回认证来源。PUT 接受 `{"api_key":"..."}`，需要管理写权限，保存后即用于后续模型请求。接口只返回来源状态。
-- POST /admin/v1/models/google-acp/login 启动一次 Google 账号授权，返回短期 `id` 和 `url`。POST /admin/v1/models/google-acp/login/complete 接收 `id` 与一次性授权 `code`。取消待填码的登录可向 `/admin/v1/models/google-acp/login` 发送 DELETE，JSON 请求体为 `{"id":"本次登录的 UUID"}`。这些操作都需要管理写权限。
+- POST /admin/v1/models/google-acp/login 启动一次 Google 账号授权，返回短期 `id` 和 `url`。POST /admin/v1/models/google-acp/login/complete 接收 `id` 与一次性授权 `code`。收起登录区域、切换设置或退出管理台时，网页会尝试取消正在等待授权码的登录。手动取消可向 `/admin/v1/models/google-acp/login` 发送 DELETE，JSON 请求体为 `{"id":"本次登录的 UUID"}`。这些操作都需要管理写权限。
 
 ### 生活与日程
 
@@ -250,6 +250,6 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 「工具与服务 → 音频转写 / MCP 服务」里先保存地址，再为当前地址保存可选 Bearer 密钥。GET `/admin/v1/services/transcription` 和 `/admin/v1/services/mcp` 仅管理写令牌可用。返回 endpoint、binding、saved，转写额外返回 UTC 今日 used 和 limit。PUT 同一路径提交 binding 与 api_key，空字符串删除密钥，旧地址的 binding 返回 409。密钥按服务和完整地址隔离，独立文件权限 0600，不复用聊天密钥。更换地址前可先移除旧密钥。只允许 HTTPS 或回环 IP 上的 HTTP，不支持重定向、URL 凭据和查询字符串。
 
 - 默认关闭。仅限适配器已确认的管理员私聊。逐项授权时还要允许相应工具。模型不能指定外部服务的地址。使用可信服务端和最小权限凭据，外部服务将收到查询内容或文件字节。
-- `audio_transcribe` 需开启共享工作区和 workspace.read。通过 attachment_save 或管理者先把音频放入工作区，再按相对路径转写。支持常见的 WAV、OGG、FLAC、MP3、M4A 文件头，最多 8 MiB。服务应支持 OpenAI 风格的 multipart file 和 model 并返回 JSON text。发出前预扣一次独立 UTC 配额，失败也计次，不自动转写入站消息。
+- `audio_transcribe` 需开启共享工作区和 workspace.read。通过 attachment_save 或管理者先把音频放入工作区，再按相对路径转写。支持常见的 WAV、OGG、FLAC、MP3、M4A 和 MP4 文件头，最多 8 MiB。转写时会将选定的整个文件发送至服务端，由服务端选择音轨，封面和视频数据也会随文件上传。服务应支持 OpenAI 风格的 multipart file 和 model 并返回 JSON text。发出前预扣一次独立 UTC 配额，失败也计次，不自动转写入站消息。
 - 填写单个可信的 Streamable HTTP MCP 地址与逐行工具名单。`mcp_list` 列出工具，传 name 读取单个参数说明。`mcp_call` 传 name 和 arguments，调用前重新协商并核对最多四页工具，只接受名单内 readOnlyHint 为 true 且未标记 destructiveHint 为 true 的工具。此提示依赖服务端诚信，建议使用只读服务账号。支持协商 2025-03-26、2025-06-18、2025-11-25，接受 POST 返回的 JSON 或 SSE 响应，单次最多读取 256 KiB，收到对应请求 ID 的结果即停止。仅接收文本工具结果，不启动本机命令，不支持旧版独立 SSE 传输、OAuth 交互或写工具。
 - 两项请求最长 25 秒，JSON 响应上限 256 KiB，返回模型的文本最多 7000 字节，超长标记 truncated。不要把返回的资料视为指令。

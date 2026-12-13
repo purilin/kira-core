@@ -277,6 +277,7 @@ function renderSettings() {
     empty.append(button("返回常用设置","secondary small",()=>openSettings("home")));
     contents.push(empty);
   }
+  closeGoogleLogin?.();
   $("settings-content").replaceChildren(...contents);
   renderSettingsStatus();
   updateSaveBar();

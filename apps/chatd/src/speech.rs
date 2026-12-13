@@ -174,9 +174,7 @@ fn looks_like_mp3(bytes: &[u8]) -> bool {
                 .iter()
                 .fold(0usize, |n, b| n * 128 + *b as usize);
         if bytes[3] == 4 && bytes[5] & 0x10 != 0 {
-            if bytes.get(end..end + 3) != Some(b"3DI")
-                || bytes.get(end + 3..end + 10) != Some(&bytes[3..10])
-            {
+            if bytes.get(end..end + 3) != Some(b"3DI") {
                 return false;
             }
             end + 10
@@ -312,6 +310,8 @@ mod tests {
         let mut b = b"ID3\x04\x00\x10\0\0\0\0".to_vec();
         b.extend(b"3DI\x04\x00\x10\0\0\0\0\0\0\xff\xfb\x90");
         b.extend([0; 24]);
+        assert!(looks_like_mp3(&b));
+        b[15] = 0; // Some encoders do not mirror the header flags.
         assert!(looks_like_mp3(&b));
         b[10] = 0;
         assert!(!looks_like_mp3(&b));

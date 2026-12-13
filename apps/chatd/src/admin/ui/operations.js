@@ -12,7 +12,11 @@ const labels = {
 };
 let modelCatalog, scopeRequest, activityQuery, overviewVersion, logsVersion, logTimer, logQuery;
 
+let closeGoogleLogin;
+window.addEventListener("pagehide", () => closeGoogleLogin?.());
+
 function resetOperations() {
+  closeGoogleLogin?.();
   modelCatalog = null;
   scopeRequest = null;
   activityQuery = { days: 1 };
@@ -135,7 +139,7 @@ function googleCredentials() {
   });
   save.disabled = true;
   input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
-  choices.append(label,googleAccountLogin(token, () => {
+  choices.append(label,googleAccountLogin(token, choices, () => {
     updating = true;
     modelCatalog = null;
     input.value="";
@@ -160,7 +164,7 @@ const agyLoginErrors = {
   invalid_agy_login_code: "请粘贴 Google 页面显示的授权码。",
 };
 
-function googleAccountLogin(token, updated) {
+function googleAccountLogin(token, choices, updated) {
   const path = "/models/google-acp/login";
   const content = el("div", "account-login");
   const flow = el("div", "account-login");
@@ -171,26 +175,30 @@ function googleAccountLogin(token, updated) {
     status.textContent = "正在向 agy 请求授权链接…";
     try {
       const { data } = await request(path, { method: "POST", body: {}, token });
-      const cancel = () => request(path,{method:"DELETE",body:{id:data.id},token});
-      if (state.token !== token || !content.isConnected) {
+      const cancel = () => request(path,{method:"DELETE",body:{id:data.id},token,keepalive:true});
+      if (state.token !== token || !content.isConnected || !choices.open || state.view!=="settings") {
         await cancel();
+        start.disabled=false;
+        status.textContent="";
         return;
       }
-      const removed = new MutationObserver(() => {
-        if (content.isConnected) return;
-        removed.disconnect();
-        cancel().catch(() => {});
-      });
-      removed.observe(document.body, { childList:true, subtree:true });
-      const stop = button("取消登录", "secondary small", async () => {
-        removed.disconnect();
+      function folded() { if (!choices.open) stopLogin(); }
+      function detach() {
+        choices.removeEventListener("toggle",folded);
+        closeGoogleLogin=undefined;
+      }
+      async function stopLogin() {
+        detach();
         flow.replaceChildren();
         try {
           const result=await cancel();
           status.textContent = result.data.cancelled ? "已取消登录，可以重新获取链接。" : "本次登录已结束或正在退出，请稍后重试。";
         } catch(error) { status.textContent = error.message; }
         start.disabled=false;
-      });
+      }
+      closeGoogleLogin=stopLogin;
+      choices.addEventListener("toggle",folded);
+      const stop = button("取消登录", "secondary small", stopLogin);
       const link = el("a", "button secondary small", "打开 Google 授权页");
       link.href = data.url;
       link.target = "_blank";
@@ -204,7 +212,7 @@ function googleAccountLogin(token, updated) {
         const code = input.value.trim();
         if (!code) return;
         input.value = "";
-        removed.disconnect();
+        detach();
         stop.disabled = input.disabled = finish.disabled = true;
         status.textContent = "正在向 Google 验证授权码…";
         try {

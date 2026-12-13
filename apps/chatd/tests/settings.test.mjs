@@ -101,3 +101,36 @@ test("contact guidance follows the selected pace and warns about a disabled budg
   }
   assert.match(settingAdvice("主动联系",()=>0)[0],/不会主动问候/);
 });
+
+test("Google login cancels only the pending flow on fold, navigation or sign-out",async()=>{
+  const state={token:"admin",view:"settings"};
+  const window=new EventTarget(), choices=new EventTarget(), calls=[];
+  const element=()=>Object.assign(new EventTarget(),{
+    isConnected:true,append(){},replaceChildren(){},setAttribute(){}
+  });
+  const controls=new Map();
+  const login=runInNewContext(read("ui/operations.js")+
+    "\n({googleAccountLogin,resetOperations,leave:()=>closeGoogleLogin?.()})",{
+    window,state,clearInterval,el:element,labeledControl:element,
+    button(label,style,click){ controls.set(label,click);return element(); },
+    async request(path,{method,body}){
+      calls.push([method,body.id]);
+      return {data:{id:String(calls.length),url:"https://accounts.google.com/",cancelled:true}};
+    }
+  });
+  const start=async()=>{
+    choices.open=true;
+    login.googleAccountLogin(state.token,choices,()=>{});
+    await controls.get("使用 Google 账号登录")();
+  };
+  await start();
+  choices.open=false;
+  choices.dispatchEvent(new Event("toggle"));
+  await login.leave();
+  await start();
+  await login.leave();
+  await start();
+  login.resetOperations();
+  window.dispatchEvent(new Event("pagehide"));
+  assert.deepEqual(calls.filter(([method])=>method==="DELETE").map(([,id])=>id),["1","3","5"]);
+});
