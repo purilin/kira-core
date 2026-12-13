@@ -35,26 +35,14 @@ impl Inbox {
     ) -> Result<Option<(i64, String)>, sqlx::Error> {
         sqlx::query_as(
             "SELECT t.source_seq, t.thought FROM contact_thoughts t
-             JOIN events e ON e.seq = t.source_seq
+             JOIN searchable_memory_events e ON e.seq = t.source_seq
              WHERE t.person_key = ? AND t.consumed = 0 AND t.expires_ms > ?
                AND e.client_id = ? AND e.account = ? AND json_extract(e.payload, '$.conversation') = ?
                AND e.payload ->> '$.conversation_kind' = 'direct'
-               AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq = t.source_seq)
              ORDER BY t.source_seq DESC LIMIT 1",
         )
         .bind(person).bind(now_ms).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)
         .fetch_optional(conn).await
-    }
-
-    pub(crate) async fn consume_contact_thought(
-        conn: &mut SqliteConnection,
-        seq: i64,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE contact_thoughts SET consumed = 1 WHERE source_seq = ?")
-            .bind(seq)
-            .execute(conn)
-            .await?;
-        Ok(())
     }
 
     pub(crate) async fn save_contact_thought(

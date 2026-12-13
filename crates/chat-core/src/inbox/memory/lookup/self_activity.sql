@@ -7,12 +7,12 @@ scoped AS (
         substr(coalesce(source.payload ->> '$.actor_name',source.payload ->> '$.actor'),1,64) AS actor,
         CASE WHEN source.payload ->> '$.kind'='interaction'
              THEN coalesce(substr(source.payload ->> '$.content.label',1,64),'interaction') END AS interaction
-    FROM visible_self_activity a
+    FROM experience_activity a
     JOIN events current ON current.seq=?1
     JOIN events origin ON origin.seq=a.turn_id
     LEFT JOIN events source ON source.seq=a.source_seq
     LEFT JOIN clients c ON c.id=a.client_id
-    WHERE a.at_ms>=?2 AND (?3 IS NULL OR a.at_ms<?3) AND a.at_ms<=?4
+    WHERE (?15 OR a.id>0) AND a.at_ms>=?2 AND (?3 IS NULL OR a.at_ms<?3) AND a.at_ms<=?4
       AND (?5 IS NULL OR a.client_id=?5 OR c.label=?5)
       AND (?6 IS NULL OR a.account=?6) AND (?7 IS NULL OR a.conversation=?7)
       AND (NOT ?8 OR (a.client_id,a.account,a.conversation)
@@ -54,7 +54,7 @@ SELECT
         'reactions',count(*) FILTER (WHERE kind='reacted')
     ) FROM hits),
     (SELECT json_group_array(json_object(
-        'id',p.id,'kind',p.kind,'at_ms',p.at_ms,'platform',p.platform,'account',p.account,
+        'id',p.id,'origin',p.turn_id,'kind',p.kind,'at_ms',p.at_ms,'platform',p.platform,'account',p.account,
         'conversation',p.conversation,'title',p.title,'actor',p.actor,'interaction',p.interaction,
         'matches',p.matches,
         'messages',CASE WHEN p.kind='viewed' THEN (

@@ -29,12 +29,17 @@ pub(super) async fn get(
         .life_day(date, today)
         .await
         .map_err(ApiError::internal)?;
+    let timeline = state
+        .inbox
+        .life_timeline(date, &zone, now_ms())
+        .await
+        .map_err(ApiError::internal)?;
     let current_slot = day
         .as_ref()
         .filter(|_| routine.enabled && date == today)
         .map(|d| d.current_slot(&clock));
     Ok(Json(
-        json!({"zone":zone,"today":today.to_string(),"clock":clock,"selected":date.to_string(),"day":day,"current_slot":current_slot,"revision":revision,"routine":routine,"defaults":Routine::default()}),
+        json!({"timeline":timeline,"zone":zone,"today":today.to_string(),"clock":clock,"selected":date.to_string(),"day":day,"current_slot":current_slot,"revision":revision,"routine":routine,"defaults":Routine::default()}),
     ))
 }
 fn saved(changed: bool) -> ApiResponse {

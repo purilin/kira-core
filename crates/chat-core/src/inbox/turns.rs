@@ -127,6 +127,7 @@ impl Inbox {
             Self::record_memory_dependencies(&mut txn, seq, memory_dependencies).await?;
         }
         let memory_invalid = if !memory_dependencies.observations.is_empty()
+            || !memory_dependencies.global_events.is_empty()
             || !memory_dependencies.self_activity.is_empty()
             || memory_dependencies.guidance.is_some()
             || !memory_dependencies.facts.is_empty()
@@ -147,7 +148,14 @@ impl Inbox {
         let refresh = stale && !memory_invalid;
         let continue_turn = refresh || (!stale && continue_turn && !memory_invalid);
         if let Some(thought) = presented_thought.filter(|_| !memory_invalid && !stale) {
-            Self::consume_contact_thought(&mut txn, thought).await?;
+            sqlx::query(
+                "INSERT INTO turn_experience(turn_id,reason,thought_seq) VALUES (?,'thought',?)
+                ON CONFLICT(turn_id) DO UPDATE SET thought_seq=excluded.thought_seq",
+            )
+            .bind(seq)
+            .bind(thought)
+            .execute(&mut *txn)
+            .await?;
         }
         let now_ms = jiff::Timestamp::now().as_millisecond();
         for (ordinal, decision) in decisions.iter().enumerate() {

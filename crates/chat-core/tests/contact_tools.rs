@@ -42,7 +42,7 @@ impl ModelDriver for Script {
             .iter()
             .filter(|item| item.role == "private_thought")
             .collect();
-        if id == "return" {
+        if matches!(id, "return" | "later") {
             assert_eq!(thoughts.len(), 1);
             assert_eq!(thoughts[0].content["thought"], "Ask how the pottery went");
         } else {
@@ -82,7 +82,7 @@ impl ModelDriver for Script {
 }
 
 #[tokio::test]
-async fn same_chat_writes_and_recalls_once_within_ordinary_calls() {
+async fn silent_turn_preserves_thought_for_next_private_reply() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.sqlite");
     let inbox = Inbox::open(&path).await.unwrap();

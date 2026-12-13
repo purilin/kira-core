@@ -187,11 +187,35 @@ impl Inbox {
             .fetch_optional(&self.0).await.map(Option::flatten)
     }
 
-    pub(crate) async fn recent_observations(
+    pub(crate) async fn matching_observations(
+        &self,
+        scope: &Scope,
+        seq: i64,
+        now: i64,
+        query: &str,
+        deps: &mut MemoryDependencies,
+    ) -> Result<Vec<HistoryItem>, sqlx::Error> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.observations(scope, seq, now, Some(query), deps).await
+    }
+    #[cfg(test)]
+    async fn recent_observations(
+        &self,
+        scope: &Scope,
+        seq: i64,
+        now: i64,
+        deps: &mut MemoryDependencies,
+    ) -> Result<Vec<HistoryItem>, sqlx::Error> {
+        self.observations(scope, seq, now, None, deps).await
+    }
+    async fn observations(
         &self,
         scope: &Scope,
         before_seq: i64,
         now_ms: i64,
+        query: Option<&str>,
         dependencies: &mut MemoryDependencies,
     ) -> Result<Vec<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String, i64)> = sqlx::query_as(
@@ -272,7 +296,10 @@ impl Inbox {
         }
         if let Some((topic, sources)) = candidates
             .into_iter()
-            .filter(|(_, v)| v.len() >= 2)
+            .filter(|(topic, v)| {
+                v.len() >= 2
+                    && query.is_none_or(|q| q.to_lowercase().contains(&topic.to_lowercase()))
+            })
             .max_by_key(|(_, v)| {
                 v.iter()
                     .map(|(_, time)| THREAD_MS - (now_ms - time))
@@ -288,6 +315,14 @@ impl Inbox {
                 .extend(sources.iter().map(|(seq, _)| seq));
         }
         for (seq, item) in excerpts {
+            if query.is_some_and(|q| {
+                !super::lookup::experience::related(
+                    q,
+                    item.content["excerpt"].as_str().unwrap_or_default(),
+                )
+            }) {
+                continue;
+            }
             if !dependencies.observations.contains(&seq) {
                 context.push(item);
                 dependencies.observations.push(seq);

@@ -51,7 +51,13 @@ pub async fn run_contact_with_media(
         ..Default::default()
     };
     let mut memory = inbox
-        .recent_observations(&scope, trigger.seq, now, &mut dependencies)
+        .matching_observations(
+            &scope,
+            trigger.seq,
+            now,
+            claim.thought.as_deref().unwrap_or_default(),
+            &mut dependencies,
+        )
         .await
         .map_err(|error| error.to_string())?;
     if let Some(actor) = inbox

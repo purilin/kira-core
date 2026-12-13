@@ -735,7 +735,13 @@ where
     let now = jiff::Timestamp::now().as_millisecond();
     recent.extend(
         inbox
-            .recent_observations(&origin, pending.seq, now, &mut memory_dependencies)
+            .matching_observations(
+                &origin,
+                pending.seq,
+                now,
+                &tools::reply_topic(&unread),
+                &mut memory_dependencies,
+            )
             .await
             .map_err(|e| e.to_string())?,
     );
@@ -859,6 +865,7 @@ where
             content: json!({"thought":text, "usage":"Something you previously wanted to bring up. Only mention it if it fits what the person is saying now."}),
         });
     }
+    let mut linked_thought = None;
     let mut catalog = catalog_for.for_turn(&origin, &unread).await?;
     if private_context
         && !proactive
@@ -873,12 +880,27 @@ where
                 .await
                 .map_err(|e| e.to_string())?,
         );
-        recent.extend(
-            inbox
-                .recent_own_activity(&pending, now, &timezone, &mut memory_dependencies)
-                .await
-                .map_err(|err| err.to_string())?,
-        );
+        if let Some(recall) = inbox
+            .recall_experience(
+                &pending,
+                &tools::reply_topic(&unread),
+                now,
+                &timezone,
+                &mut memory_dependencies,
+            )
+            .await
+            .map_err(|err| err.to_string())?
+        {
+            linked_thought = recall.thought;
+            recent.push(recall.item);
+        } else {
+            recent.extend(
+                inbox
+                    .recent_own_activity(&pending, now, &timezone, &mut memory_dependencies)
+                    .await
+                    .map_err(|err| err.to_string())?,
+            );
+        }
     }
     let allow_send = catalog_for
         .permits_builtin(&origin, &unread, "message_send")
@@ -1422,8 +1444,9 @@ where
                     contact_person: contact_person.as_deref(),
                     presented_thought: thought
                         .as_ref()
-                        .filter(|_| step_no == 0 && !step.incomplete)
-                        .map(|(id, _)| *id),
+                        .map(|(id, _)| *id)
+                        .or(linked_thought)
+                        .filter(|_| step_no == 0 && !step.incomplete),
                     image_sources: &source_dependencies,
                     memory_dependencies: &memory_dependencies,
                 },

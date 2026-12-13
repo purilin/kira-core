@@ -12,6 +12,7 @@ const RETENTION_MS: i64 = 30 * 86_400_000;
 #[derive(serde::Deserialize)]
 struct ActivityRow {
     id: i64,
+    origin: i64,
     kind: String,
     at_ms: i64,
     platform: String,
@@ -196,6 +197,10 @@ impl Inbox {
             .bind(bounds.before.map(|p| p.time))
             .bind(bounds.before.map(|p| p.record_id))
             .bind((limit + 1) as i64)
+            .bind(matches!(
+                filters.kind,
+                Some(super::MemoryLookupKind::Experience)
+            ))
             .fetch_one(&mut *conn)
             .await?;
         let decode = |error| sqlx::Error::Decode(Box::new(error));
@@ -205,11 +210,22 @@ impl Inbox {
         let mut entries = Vec::with_capacity(limit);
         let mut cursor = None;
         for row in rows.into_iter().take(limit) {
-            sqlx::query("INSERT OR IGNORE INTO turn_self_activity_sources VALUES (?,?)")
+            if row.id > 0 {
+                sqlx::query("INSERT OR IGNORE INTO turn_self_activity_sources VALUES (?,?)")
+                    .bind(turn)
+                    .bind(row.id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            if row.id < 0 || filters.include_context {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO turn_global_memory_sources VALUES (?,'event',?)",
+                )
                 .bind(turn)
-                .bind(row.id)
+                .bind(row.origin)
                 .execute(&mut *conn)
                 .await?;
+            }
             let responded = row.actor.is_some() && row.kind == "sent";
             entries.push(json!({
                 "kind": if row.interaction.is_some() && responded { "responded_to_interaction" }
@@ -220,6 +236,11 @@ impl Inbox {
                 "recipient": row.actor, "interaction": row.interaction,
                 "event_count": row.messages, "delivery": row.delivery
             }));
+            if filters.include_context
+                && let Some(detail) = Self::experience_detail(conn, row.id).await?
+            {
+                entries.last_mut().unwrap()["context"] = detail;
+            }
             cursor = Some(
                 Position {
                     matches: row.matches,
@@ -290,7 +311,16 @@ mod tests {
                     .history
                     .iter()
                     .find(|item| item.role == "recent_own_activity");
-                assert_eq!(entry.is_some(), self.activity);
+                let recalled = request
+                    .context
+                    .history
+                    .iter()
+                    .find(|i| i.role == "experience_recall");
+                assert_eq!(entry.is_some(), self.activity && !self.search);
+                assert_eq!(recalled.is_some(), self.activity && self.search);
+                if let Some(r) = recalled {
+                    assert_eq!(r.content["sample"][0]["action"], "viewed");
+                }
                 if let Some(entry) = entry {
                     assert_eq!(entry.content.as_array().unwrap().len(), 1);
                     assert_eq!(entry.content[0]["action"], "viewed");

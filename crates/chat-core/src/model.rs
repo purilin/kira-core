@@ -218,6 +218,7 @@ pub fn render_context(mut data: Value) -> String {
                 Some("participant" | "assistant" | "tool") => conversation.push(item),
                 Some(
                     "self_state"
+                    | "experience_recall"
                     | "daily_schedule"
                     | "recent_own_activity"
                     | "recent_thread"

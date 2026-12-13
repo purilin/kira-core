@@ -163,7 +163,6 @@ impl Inbox {
             .execute(&mut *txn)
             .await?;
             outcome = "action_recorded";
-            sqlx::query("UPDATE contact_thoughts SET consumed=1 WHERE source_seq=(SELECT thought_seq FROM contact_claims WHERE event_seq=?)").bind(trigger.seq).execute(&mut *txn).await?;
             recorded = true;
         }
         sqlx::query(

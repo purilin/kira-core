@@ -88,6 +88,8 @@ pub(crate) struct MemoryDependencies {
     pub(crate) guidance: Option<i64>,
     pub(crate) observations: Vec<i64>,
     pub(crate) self_activity: Vec<i64>,
+    pub(crate) global_events: Vec<i64>,
+    pub(crate) recall_reason: Option<&'static str>,
     pub(crate) facts: Vec<i64>,
     pub(crate) summary: Option<(i64, i64)>,
     pub(crate) episodes: Vec<i64>,
@@ -831,6 +833,20 @@ impl Inbox {
                 .execute(&mut *conn)
                 .await?;
         }
+        for source in &dependencies.global_events {
+            sqlx::query("INSERT OR IGNORE INTO turn_global_memory_sources VALUES (?,'event',?)")
+                .bind(turn_id)
+                .bind(source)
+                .execute(&mut *conn)
+                .await?;
+        }
+        if let Some(reason) = dependencies.recall_reason {
+            sqlx::query("INSERT OR IGNORE INTO turn_experience(turn_id,reason) VALUES (?,?)")
+                .bind(turn_id)
+                .bind(reason)
+                .execute(&mut *conn)
+                .await?;
+        }
         for activity in &dependencies.self_activity {
             sqlx::query("INSERT OR IGNORE INTO turn_self_activity_sources VALUES (?,?)")
                 .bind(turn_id)
@@ -981,6 +997,8 @@ mod tests {
                 guidance: None,
                 observations: Vec::new(),
                 self_activity: Vec::new(),
+                global_events: Vec::new(),
+                recall_reason: None,
                 facts: vec![cross[0].fact_id],
                 summary: None,
                 episodes: Vec::new(),

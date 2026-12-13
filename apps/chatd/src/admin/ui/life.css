@@ -13,6 +13,7 @@
 .life-item.live span {color:inherit;font-weight:700}
 .life-edit {grid-template-columns:136px 90px minmax(0,1fr) auto}
 .life-card :is(select,input,strong){min-width:0;max-width:100%;overflow-wrap:anywhere}
+.life-item.experience{grid-template-columns:54px 78px minmax(0,1fr) auto;overflow-wrap:anywhere}
 @media(max-width:680px){
   .life-item {grid-template-columns:46px 32px minmax(0,1fr) auto;padding:9px 0;gap:5px}
   .life-edit {grid-template-columns:minmax(0,1fr) 84px auto;padding:12px 0}

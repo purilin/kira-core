@@ -196,3 +196,11 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 - PUT `/admin/v1/life` 提交 `{revision,routine}`。模板含 enabled、autonomous、jitter（0–30 分钟）、slots（按时间递增的 1–24 项，从 00:00 开始）。每项含 start、mode（sleep、meal、free、focus）、activities（1–8 个候选，每项最多 48 字）。
 - PATCH 同一路径提交 `{day,revision,slot,choice}`。使用 day 对象的日期和版本，时段与候选从 0 编号，-1 恢复。两种写入均需写令牌，过期版本返回 409。
 - 聊天用 schedule_read 查看。schedule_plan 可改今天尚未结束或明天的时段，activity_change 只改当前时段。后两者需在 roles 模式授权且仅限私聊，建议仅授权管理员。约定仍使用 memory_manage 的 schedule。
+
+### 经历与联想
+
+日程响应的 timeline 单独列出那天最近 50 条经历、回忆的原因和当前未完成的挂念及约定数量。仅保留时间、平台和行为类型等展示信息。群聊阅读与确认发送来自已有活动记录，搜索、打开网页和画图从成功的工具回执按需投影，不复制参数、结果和聊天内容。按近 30 天查询。
+
+打开「记忆与预算 → 跨会话记忆查询」后，私聊中问起自身活动可带入最多两种近期行为。明确绑定的其他私聊可按续聊线索或连续四字的重合从近 7 天已读消息里带入一段短摘录，普通续聊线索默认回看 2 小时。来源失效会重新检查。关闭开关后不做这种联想。平台明确标记 share_memory 的短时观察仍独立工作，只在话题相关时带入。挂念在相应会话确认发送后消费，不把沉默或失败算成已发送。
+
+模型可调用 memory_search，kind=experience，按需设置 include_context=true 查看相关回合的短摘录。时间边界接受带偏移的 RFC 3339 或 today、yesterday、tomorrow，按生效时区的零点解释，起点包含，终点不包含。显式搜索保持原来的跨平台开放范围，启用前请确认所有接入会话都可信。

@@ -2,6 +2,7 @@
 
 use super::Inbox;
 
+pub(super) mod experience;
 mod self_activity;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -14,6 +15,7 @@ pub const GLOBAL_MEMORY_TARGET: &str = "host:memory";
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GlobalMemoryQuery {
+    pub include_context: bool,
     pub query: Option<String>,
     pub platform: Option<String>,
     pub account: Option<String>,
@@ -35,6 +37,7 @@ pub enum MemoryLookupKind {
     History,
     Memory,
     SelfActivity,
+    Experience,
 }
 
 type LookupRow = (
@@ -75,7 +78,7 @@ impl Position {
             && values.next().is_none()
             && (0..=32).contains(&matches)
             && (1..=5).contains(&record_type)
-            && record_id > 0
+            && (record_id > 0 || (record_type == 5 && record_id < 0))
             && Timestamp::from_millisecond(time).is_ok()
             && Timestamp::from_millisecond(as_of).is_ok()
         {
@@ -115,9 +118,27 @@ impl GlobalMemoryQuery {
             .collect()
     }
 
-    fn bounds(&self) -> Result<SearchBounds, &'static str> {
+    fn bounds(&self, zone: &str) -> Result<SearchBounds, &'static str> {
+        let before = self.before_id.as_deref().map(Position::parse).transpose()?;
+        let anchor = before.map_or_else(Timestamp::now, |p| {
+            Timestamp::from_millisecond(p.as_of).unwrap()
+        });
         let parse_date = |date: Option<&str>| -> Result<Option<i64>, jiff::Error> {
             date.map(|value| {
+                if matches!(value, "today" | "yesterday" | "tomorrow") {
+                    let tz = crate::model::resolve_timezone(zone);
+                    let today = anchor.to_zoned(tz.clone()).date();
+                    let date = match value {
+                        "yesterday" => today.yesterday()?,
+                        "tomorrow" => today.tomorrow()?,
+                        _ => today,
+                    };
+                    return Ok(date
+                        .at(0, 0, 0, 0)
+                        .to_zoned(tz)?
+                        .timestamp()
+                        .as_millisecond());
+                }
                 value
                     .parse::<Timestamp>()
                     .map(|stamp| stamp.as_millisecond())
@@ -135,13 +156,22 @@ impl GlobalMemoryQuery {
         Ok(SearchBounds {
             since,
             until,
-            before: self.before_id.as_deref().map(Position::parse).transpose()?,
+            before,
         })
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        let bounds = self.bounds()?;
-        let activity = matches!(self.kind, Some(MemoryLookupKind::SelfActivity));
+        self.validate_in_timezone("system")
+    }
+    pub fn validate_in_timezone(&self, zone: &str) -> Result<(), &'static str> {
+        self.validated_bounds(zone).map(|_| ())
+    }
+    fn validated_bounds(&self, zone: &str) -> Result<SearchBounds, &'static str> {
+        let bounds = self.bounds(zone)?;
+        let activity = matches!(
+            self.kind,
+            Some(MemoryLookupKind::SelfActivity | MemoryLookupKind::Experience)
+        );
         if bounds
             .before
             .is_some_and(|position| (position.record_type == 5) != activity)
@@ -154,7 +184,10 @@ impl GlobalMemoryQuery {
         if self.terms().len() > 32 {
             return Err("query");
         }
-        Ok(())
+        if self.include_context && !activity {
+            return Err("include_context");
+        }
+        Ok(bounds)
     }
 }
 
@@ -174,11 +207,8 @@ impl Inbox {
         filters: &GlobalMemoryQuery,
         timezone: &str,
     ) -> Result<Value, sqlx::Error> {
-        filters
-            .validate()
-            .map_err(|field| sqlx::Error::Protocol(format!("invalid memory search {field}")))?;
         let bounds = filters
-            .bounds()
+            .validated_bounds(timezone)
             .map_err(|field| sqlx::Error::Protocol(format!("invalid memory search {field}")))?;
         let terms = filters.terms();
         let as_of = bounds.before.map_or_else(
@@ -197,7 +227,10 @@ impl Inbox {
         .bind(action_id)
         .fetch_one(&mut *tx)
         .await?;
-        if matches!(filters.kind, Some(MemoryLookupKind::SelfActivity)) {
+        if matches!(
+            filters.kind,
+            Some(MemoryLookupKind::SelfActivity | MemoryLookupKind::Experience)
+        ) {
             let result =
                 Self::search_self_activity(&mut tx, turn, filters, bounds, timezone).await?;
             tx.commit().await?;

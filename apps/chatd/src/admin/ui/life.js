@@ -122,7 +122,19 @@ const lifePanel = (() => {
       card.append(row);
     });
     card.append(el("p","","时段切换自动生效。睡眠暂停自发问候和群巡检，专注时减少群巡检。明确唤醒、即时互动和已约定的提醒照常处理。"));
-    root.replaceChildren(editor(data),card);
+    const timeline = el("div","life-card");
+    const log = data.timeline;
+    const names = {sent:"发送消息",viewed:"阅读群聊",published:"发布动态",commented:"发表评论",reacted:"互动",web_fetch:"阅读网页",web_search:"搜索网页",image_generate:"生成图片"};
+    const reasons = {own_activity:"回想自身经历",linked_resume:"接续关联私聊",linked_topic:"联想到相同话题",thought:"带入挂念"};
+    timeline.append(el("h3","","当天经历"),el("p","", "当前还有 " + log.thoughts + " 条挂念、" + log.follow_ups + " 个约定。这里仅显示已阅读的群聊和成功动作，附上当轮回忆的原因。"));
+    if (!log.items.length) timeline.append(el("p","","这天还没有记录。"));
+    for (const item of log.items) {
+      const row = el("div","life-item experience");
+      row.append(el("time","",item.clock),el("strong","",names[item.kind] || item.kind),el("span","",item.platform),el("span","",reasons[item.recall] || ""));
+      timeline.append(row);
+    }
+    if (log.more) timeline.append(el("p","","仅列出这天最近的 50 项。"));
+    root.replaceChildren(editor(data),card,timeline);
   }
   async function load(next = date, saved = false) {
     if (!saved && !canLeave()) return;
