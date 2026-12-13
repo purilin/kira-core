@@ -134,13 +134,22 @@ impl CatalogProvider for ToolRuntime {
                 config.social_contact.uses_relationships(),
             )
         };
-        if person.starts_with("followup:") {
+        if let Some(suffix) = person.strip_prefix("followup:") {
             let now_ms =
                 (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-            return matches!(
+            if !matches!(
                 self.inbox.follow_up_available(person, scope, now_ms).await,
                 Ok(true)
-            ) && self.platforms.can_send_message(scope).await;
+            ) || !self.platforms.can_send_message(scope).await
+            {
+                return false;
+            }
+            let Ok(id) = suffix.parse() else { return false };
+            return match self.inbox.follow_up_read_check(id).await {
+                Ok(None) => true,
+                Ok(Some(mut check)) => self.authorize_action(&mut check).await,
+                Err(_) => false,
+            };
         }
         if !configured
             && (!automatic

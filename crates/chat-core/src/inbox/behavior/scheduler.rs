@@ -98,6 +98,25 @@ impl Inbox {
         Ok(available)
     }
 
+    /// Build a permission check for the original actor. Ordinary social
+    /// follow-ups have no background data and require no additional role.
+    pub async fn follow_up_read_check(&self, id: i64) -> Result<Option<Action>, Error> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT CASE WHEN f.intent_id IS NULL THEN NULL ELSE
+          coalesce((SELECT json_set(a.payload,'$.action_id',a.action_id,'$.tool','intent_read',
+                                    '$.arguments',json_object('id',i.id),'$.effect','read')
+          FROM current_intentions i JOIN actions a ON a.action_id=i.action_id
+          WHERE i.id=f.intent_id AND i.source_seq=f.source_seq AND i.notify=1 AND i.status='done'
+          AND a.status='succeeded' AND a.payload ->> '$.client_id'='host:intent'), '') END
+          FROM direct_follow_ups f WHERE f.id=?",
+        )
+        .bind(id)
+        .fetch_one(&self.0)
+        .await?;
+        raw.map(|json| serde_json::from_str(&json).map_err(|e| Error::Decode(Box::new(e))))
+            .transpose()
+    }
+
     pub async fn finish_intent(&self, job: &Job, step: Progress, now: i64) -> Result<bool, Error> {
         let mut attempts = job.attempts;
         let mut fingerprint = job.fingerprint.clone();
@@ -150,8 +169,8 @@ impl Inbox {
         if applied && status == "done" {
             // Ask the existing follow-up pipeline to decide whether to get in touch.
             // It owns quiet hours, the recipient check, budgets, and delivery.
-            sqlx::query("INSERT OR IGNORE INTO direct_follow_ups(source_seq,topic,due_ms,expires_ms)
-          SELECT source_seq,'后台任务已完成，简要告知对方，详情可在原私聊用 intent_read 查看。任务编号 '||id||'，主题 '||substr(title,1,80),?,?
+            sqlx::query("INSERT OR IGNORE INTO direct_follow_ups(source_seq,topic,due_ms,expires_ms,intent_id)
+          SELECT source_seq,'约定完成后通知对方，任务编号 '||id||'，主题 '||substr(title,1,80),?,?,id
           FROM intentions WHERE id=? AND notify=1 AND source_seq IS NOT NULL").bind(now).bind(now+DAY).bind(job.id).execute(&mut *tx).await?;
         }
         tx.commit().await?;

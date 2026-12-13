@@ -302,7 +302,13 @@ impl ToolRuntime {
         let query = |operation: &str| Check {
             origin: origin.clone(),
             actors: actors.clone(),
-            target: actual_target.clone(),
+            // A host tool has no platform destination. The adapter can only
+            // attest to the actors in the original platform conversation.
+            target: if internal {
+                origin.clone()
+            } else {
+                actual_target.clone()
+            },
             operation: operation.into(),
             arguments: if action.tool.is_none() && (action.voice || action.sticker_id.is_some()) {
                 Some(serde_json::json!({"voice":action.voice,"sticker_id":action.sticker_id}))
@@ -759,6 +765,8 @@ mod tests {
         let respond = tokio::spawn(async move {
             while let Some(query) = queries.recv().await {
                 assert_eq!(query.check.operation, "core.role");
+                assert_eq!(query.check.target, query.check.origin);
+                assert!(query.check.arguments.is_none());
                 assert_eq!(query.check.actors, ["speaker"]);
                 let _ = query.reply.send(Decision {
                     role: Role::User,
@@ -900,6 +908,8 @@ mod tests {
         let answer = async {
             let query = queries.recv().await.unwrap();
             assert_eq!(query.check.operation, "core.role");
+            assert_eq!(query.check.target, query.check.origin);
+            assert!(query.check.arguments.is_none());
             assert_eq!(query.check.actors, ["speaker"]);
             assert!(
                 query
@@ -933,6 +943,8 @@ mod tests {
         let refresh = async {
             let query = queries.recv().await.unwrap();
             assert_eq!(query.check.operation, "core.role");
+            assert_eq!(query.check.target, query.check.origin);
+            assert!(query.check.arguments.is_none());
             assert_eq!(query.check.origin, origin);
             assert_eq!(query.check.actors, ["speaker"]);
             assert!(

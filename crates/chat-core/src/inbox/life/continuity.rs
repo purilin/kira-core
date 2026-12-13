@@ -34,9 +34,13 @@ impl Inbox {
         // Only successful actions with a safe, fixed description. Do not treat
         // ordinary sends as interruptions or every conversation becomes "chatting".
         let row: Option<(i64, i64, i64, String)> = sqlx::query_as(
-            "SELECT id,turn_id,at_ms,kind FROM experience_activity WHERE at_ms>? AND at_ms<=?
+            "SELECT id,turn_id,at_ms,kind FROM experience_activity WHERE at_ms>?1 AND at_ms<=?2
            AND kind IN ('web_search','web_fetch','image_generate','published','commented')
-           ORDER BY at_ms DESC,id DESC LIMIT 1",
+           UNION ALL
+           SELECT 0,coalesce(source_seq,0),updated_ms,kind FROM current_intentions
+           WHERE updated_ms>?1 AND updated_ms<=?2 AND status='done' AND reason='completed'
+           AND kind IN ('create','task','research')
+           ORDER BY 3 DESC,1 DESC LIMIT 1",
         )
         .bind(ms - WINDOW)
         .bind(ms)
@@ -50,6 +54,9 @@ impl Inbox {
             return Ok(None);
         }
         let activity = match kind.as_str() {
+            "research" => "刚整理完研究资料",
+            "task" => "刚整理完一些文字",
+            "create" => "刚写完一份文稿",
             "web_search" => "刚查过资料",
             "web_fetch" => "刚看过网页",
             "image_generate" => "刚画完图",
@@ -60,7 +67,9 @@ impl Inbox {
         if id > 0 {
             deps.self_activity.push(id)
         }
-        deps.global_events.push(turn);
+        if turn > 0 {
+            deps.global_events.push(turn);
+        }
         Ok(Some(
             json!({"activity":activity,"time":time,"minutes_ago":(ms-at)/60_000}),
         ))
@@ -192,6 +201,42 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        db.change_intent(
+            None,
+            &crate::inbox::behavior::Change {
+                op: "add".into(),
+                kind: "create".into(),
+                title: "private task".into(),
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let job = db.claim_intent(now).await.unwrap().unwrap();
+        db.finish_intent(
+            &job,
+            crate::inbox::behavior::Progress::Complete("private result".into()),
+            now,
+        )
+        .await
+        .unwrap();
+        let hint = db
+            .schedule_activity(&day, now, "UTC")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hint["activity"], "刚写完一份文稿");
+        assert!(!hint.to_string().contains("private"));
+        assert!(
+            db.life_context(now, "UTC", false, &mut deps)
+                .await
+                .unwrap()
+                .content
+                .get("recent_activity")
+                .is_none()
+        );
+        db.trim_intents(now + 61 * 86400000).await.unwrap();
         let plan = db
             .claim_planning(
                 now,

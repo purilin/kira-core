@@ -249,6 +249,81 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn requested_result_is_delivered_only_as_scoped_follow_up_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&tmp.path().join("db")).await.unwrap();
+        let event=serde_json::from_value(json!({"kind":"message","actor":"a","external_event_id":"one","conversation_kind":"direct","account":"bot","conversation":"dm","content":{"text":"写完告诉我"}})).unwrap();
+        let seq = db.publish("client", &event).await.unwrap().seq;
+        sqlx::query("DELETE FROM pending_events")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES(?,'silent')")
+            .bind(seq)
+            .execute(&db.0)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO turn_events(turn_id,event_seq) VALUES(?,?)")
+            .bind(seq)
+            .bind(seq)
+            .execute(&db.0)
+            .await
+            .unwrap();
+        let payload = json!({"tool":"intent_manage","client_id":TARGET,"account":"bot","conversation":"dm","origin":{"client_id":"client","account":"bot","conversation":"dm"}});
+        sqlx::query("INSERT INTO actions(action_id,event_seq,step_no,ordinal,payload,status) VALUES(1,?,0,0,?,'in_flight')").bind(seq).bind(payload.to_string()).execute(&db.0).await.unwrap();
+        db.change_intent(
+            Some(1),
+            &Change {
+                notify: true,
+                ..add("create")
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE actions SET status='succeeded'")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        let job = db.claim_intent(2).await.unwrap().unwrap();
+        db.finish_intent(
+            &job,
+            Progress::Complete(format!("已写好{}正文末尾", "字".repeat(610))),
+            3,
+        )
+        .await
+        .unwrap();
+        let follow = db.due_follow_ups(4).await.unwrap().pop().unwrap();
+        assert!(!follow.topic.contains("已写好"));
+        let check = db.follow_up_read_check(follow.id).await.unwrap().unwrap();
+        assert_eq!(check.tool.as_deref(), Some("intent_read"));
+        assert_eq!(check.origin.unwrap().client_id, "client");
+        let budget = Budget {
+            total_cloud_calls_per_day: 3,
+            proactive_cloud_calls_per_day: 2,
+        };
+        let claim = db
+            .claim_follow_up(follow.id, 4, "day", &budget)
+            .await
+            .unwrap()
+            .unwrap();
+        let thought = claim.thought.as_ref().unwrap();
+        assert!(thought.contains("已写好") && !thought.contains("正文末尾"));
+        assert!(
+            db.claim_follow_up(follow.id, 5, "day", &budget)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sqlx::query("INSERT INTO blocked_conversations VALUES('client','bot','dm')")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        assert!(db.follow_up_read_check(follow.id).await.is_err());
+        assert!(db.turn_memory_invalidated(claim.turn_id()).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn task_results_remain_bound_to_actor_and_retraction() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Inbox::open(&tmp.path().join("db")).await.unwrap();

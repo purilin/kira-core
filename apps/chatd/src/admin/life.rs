@@ -102,6 +102,7 @@ pub(super) async fn behavior(
     data["enabled"] = json!(cfg.0.tools.background_tasks);
     data["network"] = json!(cfg.0.tools.web_browse && cfg.0.tools.web_fetch_enabled);
     data["allowance"] = json!(cfg.0.budget.proactive_cloud_calls_per_day);
+    data["total_limit"] = json!(cfg.0.budget.total_cloud_calls_per_day);
     Ok(Json(data))
 }
 #[derive(Deserialize)]

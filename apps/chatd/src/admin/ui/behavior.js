@@ -79,10 +79,13 @@ function behaviorPanel(zone) {
     }
     if(tab==="待办"){
       if(write)create();
-      if(!data.network||data.allowance<2||!data.enabled){
-        const tip=el("p","",[!data.enabled?"请在工具与权限中开启后台任务。":"",data.allowance<2?"模型任务至少需要 2 次主动额度。":"",!data.network?"订阅与网页研究需要开启网页访问和自主浏览。":""].join(""));
-        tip.append(tiny("前往设置",()=>openSettings("tools","后台任务","tools.background_tasks")));body.append(tip);
-      }
+      const tip=(text,label,group,section,path)=>{
+        const line=el("p","",text+" ");
+        line.append(tiny(label,()=>openSettings(group,section,path)));body.append(line);
+      };
+      if(!data.enabled)tip("开启后会在空闲时间继续处理。","后台任务设置","tools","后台任务","tools.background_tasks");
+      if(data.allowance<2||data.total_limit<2)tip("文字整理、创作和研究的总额度与主动额度都需至少 2 次。","每日额度","memory","每日额度","budget.proactive_cloud_calls_per_day");
+      if(!data.network)tip("订阅和指定网址研究需要开启网页访问与自主浏览。","网页访问设置","tools","网页访问","tools.web_fetch_enabled");
     }
     if(tab==="待办"||tab==="已完成"){
       for(const t of data.tasks.filter(t=>(t.state==="done")===(tab==="已完成"))){

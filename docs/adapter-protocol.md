@@ -215,7 +215,7 @@ client = KiraClient(base_url, token, ["bot"], send_message, account_roles=roles)
 
 不同角色或授权修订的消息会分开合批。平台漏报或修订过期时，Core 尝试用当前连接的 `core.role` 复核工具可见性，无法确认时按访客处理。有效的访客声明不会被以往私聊的管理员角色覆盖。
 
-Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数组、目标、操作、参数和动作号。判断整组发言人，返回最低角色及交集许可。空发言人数组表示 Kira 主动执行。查询宿主工具角色使用操作 `core.role`。适配器回复 `{"type":"authz.result","request_id":"同一请求ID","role":"user","allowed":true,"revision":"r2"}`。角色模式的 `action.authorization` 带来源、主体和修订，适配器根据实际参数在执行前再次检查。宿主管理员可在 `[permissions.internal]` 启用 `mode="roles"`，通过 `min_role` 和 `trusted_role_ceiling` 两个子表管理本地工具。
+Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数组、目标、操作、参数和动作号。判断整组发言人，返回最低角色及交集许可。空发言人数组表示 Kira 主动执行。查询宿主工具角色使用操作 `core.role`。此时 target 与 origin 相同，不会传递内部工具参数或把 host: 服务当成平台目标。适配器回复 `{"type":"authz.result","request_id":"同一请求ID","role":"user","allowed":true,"revision":"r2"}`。角色模式的 `action.authorization` 带来源、主体和修订，适配器根据实际参数在执行前再次检查。宿主管理员可在 `[permissions.internal]` 启用 `mode="roles"`，通过 `min_role` 和 `trusted_role_ceiling` 两个子表管理本地工具。
 
 同一批消息的注意力、记忆和主动联系内置工具共用一次 `core.role` 查询。媒体、跨会话和出站操作各自复核。跨会话目录筛选最多并发四个操作，总等待上限三秒。适配器可按 `request_id` 乱序回复。超时或拒绝的操作不会进入本轮目录。
 
