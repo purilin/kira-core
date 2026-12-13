@@ -485,12 +485,13 @@ async fn check_contacts(
             continue;
         };
         if let Some(claim) = inbox
-            .claim_contact(
+            .claim_contact_with_pace(
                 &route.person,
                 &route.scope,
                 now_ms,
                 &now.date().to_string(),
                 &config.budget,
+                config.social_contact.pace,
             )
             .await
             .map_err(|e| e.to_string())?

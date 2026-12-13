@@ -390,3 +390,38 @@ async fn wake_only_group_reads_chatter_as_history_without_authority_or_extra_cal
     assert_eq!(usage["group_observation"]["used"], 0);
     assert_eq!(usage["proactive"]["used"], 0);
 }
+
+#[tokio::test]
+async fn adaptive_contact_honors_quiet_pace_and_backs_off_after_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("pace.db")).await.unwrap();
+    db.publish("ws", &event("first")).await.unwrap();
+    process(&db, &Mutex::new(Vec::new())).await;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let hour = 3_600_000;
+    assert!(claim(&db, now + hour, 10).await.is_none());
+    assert!(
+        db.claim_contact_with_pace(
+            "friend",
+            &scope(),
+            now + 3 * hour,
+            "social",
+            &Budget {
+                total_cloud_calls_per_day: 30,
+                proactive_cloud_calls_per_day: 10
+            },
+            chat_core::config::ContactPace::Quiet
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    for at in [2, 4] {
+        let request = claim(&db, now + at * hour, 10).await.unwrap();
+        run_contact(&db, &Fake { silent: true }, request)
+            .await
+            .unwrap();
+    }
+    assert!(claim(&db, now + 6 * hour, 10).await.is_none());
+    assert!(claim(&db, now + 10 * hour, 10).await.is_some());
+}

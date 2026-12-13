@@ -2,8 +2,40 @@ use super::{Inbox, PendingEvent};
 use crate::{catalog::Scope, config::Budget, turn::ContactPreference};
 use sqlx::SqliteConnection;
 
-const DAY_MS: i64 = 86_400_000;
-const WEEK_MS: i64 = 7 * DAY_MS;
+use crate::config::ContactPace;
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+
+#[derive(Debug, PartialEq)]
+struct Timing {
+    away: i64,
+    after_send: i64,
+    after_silence: i64,
+}
+
+fn timing(pace: ContactPace, thought: bool, regular: bool, skips: i64) -> Timing {
+    let (away, after_send) = match pace {
+        ContactPace::Quiet => (4 * HOUR, 7 * DAY),
+        ContactPace::Frequent => (45 * MINUTE, DAY),
+        ContactPace::Adaptive if thought => (45 * MINUTE, DAY),
+        ContactPace::Adaptive if regular => (75 * MINUTE, 30 * HOUR),
+        ContactPace::Adaptive => (2 * HOUR, 2 * DAY),
+    };
+    // Repeated decisions not to speak must not consume the proactive budget every hour.
+    let after_silence = match (pace, skips) {
+        (ContactPace::Quiet, _) => 6 * HOUR,
+        (_, 3..) => DAY,
+        (_, 2) => 6 * HOUR,
+        (ContactPace::Frequent, _) => HOUR,
+        _ => 2 * HOUR,
+    };
+    Timing {
+        away,
+        after_send,
+        after_silence,
+    }
+}
 
 pub struct ContactClaim {
     pub(crate) trigger: PendingEvent,
@@ -110,7 +142,56 @@ impl Inbox {
         utc_day: &str,
         budget: &Budget,
     ) -> Result<Option<ContactClaim>, sqlx::Error> {
+        self.claim_contact_with_pace(
+            person,
+            scope,
+            now_ms,
+            utc_day,
+            budget,
+            ContactPace::default(),
+        )
+        .await
+    }
+
+    pub async fn claim_contact_with_pace(
+        &self,
+        person: &str,
+        scope: &Scope,
+        now_ms: i64,
+        utc_day: &str,
+        budget: &Budget,
+        pace: ContactPace,
+    ) -> Result<Option<ContactClaim>, sqlx::Error> {
+        if budget.proactive_cloud_calls_per_day == 0 {
+            return Ok(None);
+        }
+        // Bound the scoring read. Eligibility, current contact preferences and
+        // outstanding deliveries are still checked atomically below.
+        let latest:Option<(i64,i64)>=sqlx::query_as("SELECT seq,received_ms FROM events WHERE client_id=? AND account=? AND json_extract(payload,'$.conversation')=?
+            AND payload ->> '$.kind'='message' ORDER BY seq DESC LIMIT 1")
+          .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).fetch_optional(&self.0).await?;
+        let Some((last, at)) = latest else {
+            return Ok(None);
+        };
+        if now_ms.saturating_sub(at) < 45 * MINUTE {
+            return Ok(None);
+        }
+        let regular = if pace == ContactPace::Adaptive {
+            sqlx::query_scalar("WITH recent AS MATERIALIZED (
+                SELECT seq,received_ms FROM events WHERE client_id=?1 AND account=?2 AND json_extract(payload,'$.conversation')=?3
+                ORDER BY seq DESC LIMIT 96)
+             SELECT count(DISTINCT d.utc_day)>=2 FROM recent r CROSS JOIN direct_reply_turns d ON d.seq=r.seq
+             WHERE r.received_ms>=?4 AND d.actor=(SELECT payload ->> '$.actor' FROM events WHERE seq=?5)")
+                .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(now_ms.saturating_sub(14*DAY)).bind(last).fetch_one(&self.0).await?
+        } else {
+            false
+        };
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let thought = Self::find_contact_thought(&mut txn, person, scope, now_ms).await?;
+        let skips=sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM contact_claims c JOIN turns t ON t.event_seq=c.event_seq
+            WHERE c.person_key=? AND c.inbound_seq=? AND t.outcome='silent' LIMIT 3)")
+            .bind(person).bind(last).fetch_one(&mut *txn).await?;
+        let timing = timing(pace, thought.is_some(), regular, skips);
         let inbound: Option<i64> = sqlx::query_scalar(
             "WITH room AS (
                 SELECT e.* FROM events e WHERE client_id = ?1 AND account = ?2
@@ -149,13 +230,13 @@ impl Inbox {
                    (c.claimed_ms + CASE
                         WHEN EXISTS(SELECT 1 FROM actions a WHERE a.event_seq=c.event_seq AND a.status IN ('pending','in_flight','succeeded','unknown'))
                             THEN ?7 * COALESCE(pref.interval_multiplier, 1)
-                        WHEN EXISTS(SELECT 1 FROM turns t WHERE t.event_seq=c.event_seq AND t.outcome='silent') THEN 21600000
+                        WHEN EXISTS(SELECT 1 FROM turns t WHERE t.event_seq=c.event_seq AND t.outcome='silent') THEN ?8
                         ELSE 1800000 END > ?5
                     OR (m.seq <= c.event_seq AND EXISTS (
                        SELECT 1 FROM actions a WHERE a.event_seq = c.event_seq
                        AND a.status IN ('pending','in_flight','succeeded','unknown')))))",
         ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(person).bind(now_ms)
-         .bind(now_ms.saturating_sub(3_600_000 * 4)).bind(WEEK_MS)
+         .bind(now_ms.saturating_sub(timing.away)).bind(timing.after_send).bind(timing.after_silence)
          .fetch_optional(&mut *txn).await?;
         let Some(inbound_seq) = inbound else {
             return Ok(None);
@@ -163,7 +244,6 @@ impl Inbox {
         if !Self::reserve_cloud_call_on(&mut txn, utc_day, true, budget).await? {
             return Ok(None);
         }
-        let thought = Self::find_contact_thought(&mut txn, person, scope, now_ms).await?;
         // The private claim row (and never the event's kind) authenticates this trigger.
         let (seq, payload): (i64, String) = sqlx::query_as(
             "INSERT INTO events(client_id, account, external_id, received_ms, payload)

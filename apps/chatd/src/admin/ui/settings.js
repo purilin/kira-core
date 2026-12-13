@@ -31,7 +31,7 @@ const groups = [
     ["群聊注意力", ["attention.group_observation_calls_per_day", "attention.group_sleep_minutes", "attention.wake_keywords"]],
     ["会话黑名单", []],
     ["回合限制", ["turn.parallel_conversations", "turn.max_model_calls", "turn.max_tool_calls", "turn.max_visible_tools"]],
-    ["主动联系", ["social_contact.relationship_mode", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
+    ["主动联系", ["social_contact.relationship_mode","social_contact.pace", "social_contact.quiet_start_hour", "social_contact.quiet_end_hour"]],
   ] },
   { id: "memory", title: "记忆与预算", icon: "stack", sections: [
     ["记忆", ["memory.cross_conversation_search", "memory.semantic_calls_per_day", "turn.history_items", "turn.history_bytes"]],
@@ -61,6 +61,7 @@ const settingAliases = {
   "attention.wake_keywords":"关键词唤醒 唤醒词 关键字",
   "attention.group_observation_calls_per_day":"巡群 群聊额度 潜水 关闭巡检",
   "attention.pace_replies":"秒回 打字间隔 回复延迟",
+  "social_contact.pace":"主动聊天 主动联系频率 主动问候冷却 挂念",
   "social_contact.relationship_mode":"主动问候 主动聊天 熟人 主动模式",
   "budget.proactive_cloud_calls_per_day":"私聊 主动消息 主动联系额度",
   "memory.cross_conversation_search":"跨平台 换号 记忆检索 经历 回忆 memory_search",
@@ -178,6 +179,7 @@ function renderSettings() {
         const heading=el("div","panel-heading");
         heading.append(el("h2","",title));
         if (filtering) heading.append(button(group.title+" →","secondary small",()=>openSettings(group.id,title,fields[0].path)));
+        if (title==="主动联系" && !filtering) heading.append(button("每日额度 "+draftValue("budget.proactive_cloud_calls_per_day")+" →","secondary small",()=>openSettings("memory","每日额度","budget.proactive_cloud_calls_per_day")));
         card.append(heading,...fields.map(e=>renderField(e.path)));
         contents.push(card);
       }

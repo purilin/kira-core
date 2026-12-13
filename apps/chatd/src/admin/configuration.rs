@@ -322,6 +322,11 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.budget.proactive_cloud_calls_per_day),
     },
     Field {
+        path: "social_contact.pace",
+        kind: ValueType::Text,
+        get: |c| json!(c.social_contact.pace),
+    },
+    Field {
         path: "social_contact.quiet_start_hour",
         kind: ValueType::Integer,
         get: |c| json!(c.social_contact.quiet_start_hour),

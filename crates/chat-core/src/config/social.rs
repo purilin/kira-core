@@ -4,11 +4,21 @@ use jiff::{Timestamp, tz::TimeZone};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
+#[derive(Debug, Copy, Clone, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactPace {
+    Quiet,
+    #[default]
+    Adaptive,
+    Frequent,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SocialContact {
     pub timezone: String,
     pub relationship_mode: Option<bool>,
+    pub pace: ContactPace,
     pub quiet_start_hour: u8,
     pub quiet_end_hour: u8,
     pub routes: Vec<ContactRoute>,
@@ -19,6 +29,7 @@ impl Default for SocialContact {
         Self {
             timezone: "system".into(),
             relationship_mode: None,
+            pace: ContactPace::default(),
             quiet_start_hour: 22,
             quiet_end_hour: 9,
             routes: Vec::new(),

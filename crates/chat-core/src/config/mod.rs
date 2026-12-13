@@ -5,7 +5,7 @@ mod schema;
 pub use image_generation::{ImageGeneration, ImageProvider};
 pub use schema::*;
 mod social;
-pub use social::{ContactRoute, SocialContact};
+pub use social::{ContactPace, ContactRoute, SocialContact};
 mod admin;
 pub use admin::Admin;
 
