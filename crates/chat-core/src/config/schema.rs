@@ -313,6 +313,25 @@ pub struct Memory {
     pub semantic_calls_per_day: u32,
 }
 
+#[test]
+fn loopback_services_and_namespaced_models() {
+    let local = r#"[tools]
+transcription_url="http://localhost:8000"
+mcp_url="http://localhost:8080/mcp"
+transcription_model="openai/whisper-large-v3"
+[tts]
+model="fish/s1"
+"#;
+    assert!(Config::parse(local).is_ok());
+    for bad in [
+        local.replace("localhost", "localhost.example"),
+        local.replace("fish/s1", "../s1"),
+        local.replace("openai/", "openai//"),
+    ] {
+        assert!(Config::parse(&bad).is_err());
+    }
+}
+
 impl Config {
     pub fn parse(source: &str) -> Result<Self, String> {
         let mut config: Self = toml::from_str(source).map_err(|error| {
@@ -354,6 +373,7 @@ impl Config {
                     let local = match url.host() {
                         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
                         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        Some(url::Host::Domain("localhost")) => true,
                         _ => false,
                     };
                     !url.has_host()
@@ -379,7 +399,13 @@ impl Config {
         if tools.mcp_tools.len() > 32 || tools.mcp_tools.iter().any(|n| !valid(n)) {
             return Err("tools.mcp_tools: up to 32 tool names (letters, digits, period, underscore, hyphen)".into());
         }
-        if !valid(&tools.transcription_model) || tools.transcription_daily_limit > 10000 {
+        if tools.transcription_model.len() > 128
+            || !tools
+                .transcription_model
+                .split('/')
+                .all(|part| valid(part) && !matches!(part, "." | ".."))
+            || tools.transcription_daily_limit > 10000
+        {
             return Err(
                 "tools.transcription_model or tools.transcription_daily_limit is invalid".into(),
             );

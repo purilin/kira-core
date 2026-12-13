@@ -1,17 +1,62 @@
-//! Read-only Streamable HTTP subset, JSON responses only. Every invocation
+//! Read-only Streamable HTTP subset, bounded JSON or SSE responses. Every invocation
 //! discovers the live schema in a fresh session. Never spawn server processes.
 use super::*;
 use reqwest::header::HeaderValue;
 
 const VERSION: &str = "2025-06-18";
 
+// Stop at the matching response. Servers can keep an SSE connection open
+// indefinitely and interleave progress updates or keepalive comments.
+async fn stream_response(mut response: reqwest::Response, id: u32) -> Result<Value> {
+    if !response.status().is_success() {
+        return Err("service_rejected");
+    }
+    let mut line = Vec::new();
+    let mut data = Vec::new();
+    let mut remaining = 256 * 1024usize;
+    let mut cr = false;
+    while let Some(chunk) = response.chunk().await.map_err(|_| "service_unavailable")? {
+        for byte in chunk {
+            remaining = remaining.checked_sub(1).ok_or("response_too_large")?;
+            let skip = cr && byte == b'\n';
+            cr = byte == b'\r';
+            if skip {
+                continue;
+            }
+            if !cr && byte != b'\n' {
+                line.push(byte);
+                continue;
+            }
+            if line.is_empty() && !data.is_empty() {
+                // MCP servers can prime a resumable stream with an empty event.
+                if data.iter().all(u8::is_ascii_whitespace) {
+                    data.clear();
+                    continue;
+                }
+                let frame: Value =
+                    serde_json::from_slice(&data).map_err(|_| "mcp_invalid_response")?;
+                if frame["id"] == id && frame.get("method").is_none() {
+                    return Ok(frame);
+                }
+                data.clear();
+            } else if let Some(value) = line.strip_prefix(b"data:") {
+                data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+                data.push(b'\n');
+            }
+            line.clear();
+        }
+    }
+    Err("mcp_invalid_response")
+}
+
 struct Session<'a> {
+    version: String,
     remote: &'a Remote<'a>,
     id: Option<HeaderValue>,
 }
 impl Session<'_> {
     fn headers(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let mut request = request.header("MCP-Protocol-Version", VERSION);
+        let mut request = request.header("MCP-Protocol-Version", &self.version);
         if let Some(id) = &self.id {
             request = request.header("Mcp-Session-Id", id)
         }
@@ -44,15 +89,21 @@ impl Session<'_> {
         if id == 1 {
             self.id = response.headers().get("Mcp-Session-Id").cloned();
         }
-        if response
+        let frame = if response
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/event-stream"))
-        {
-            return Err("mcp_requires_json");
-        }
-        let frame = bounded(response).await?;
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+            }) {
+            stream_response(response, id).await?
+        } else {
+            bounded(response).await?
+        };
         if frame["jsonrpc"] != "2.0"
             || frame["id"] != id
             || !frame["result"].is_object()
@@ -68,9 +119,14 @@ impl Session<'_> {
             return Err("mcp_not_allowed");
         }
         let init=self.rpc(1,"initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"chatd","version":env!("CARGO_PKG_VERSION")}})).await?;
-        if init["protocolVersion"] != VERSION || !init["capabilities"]["tools"].is_object() {
+        if !matches!(
+            init["protocolVersion"].as_str(),
+            Some(VERSION | "2025-03-26" | "2025-11-25")
+        ) || !init["capabilities"]["tools"].is_object()
+        {
             return Err("mcp_unsupported");
         }
+        self.version = init["protocolVersion"].as_str().unwrap().to_owned();
         self.rpc(0, "notifications/initialized", json!({})).await?;
         let mut params = json!({});
         let mut names = Vec::new();
@@ -135,7 +191,11 @@ impl Session<'_> {
 }
 
 pub(super) async fn run(remote: &Remote<'_>, t: &Tools, tool: &str, args: &Value) -> Result<Value> {
-    let mut session = Session { remote, id: None };
+    let mut session = Session {
+        remote,
+        id: None,
+        version: VERSION.into(),
+    };
     let result = session.perform(t, tool, args).await;
     if session.id.is_some() {
         let req = session.headers(remote.http.delete(remote.url));

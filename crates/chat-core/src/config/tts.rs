@@ -87,13 +87,17 @@ impl Tts {
                 "tts: speed must be 0.5..=2, daily_limit 0..=10000, timeout_secs 3..=60".into(),
             );
         }
-        for value in [&self.model, &self.voice].into_iter().flatten() {
+        for (field, allow_path) in [
+            (&self.model, true),
+            (&self.voice, self.provider != SpeechProvider::Elevenlabs),
+        ] {
+            let Some(value) = field else { continue };
             if value.is_empty()
                 || value.len() > 160
-                || !value
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
-                || matches!(value.as_str(), "." | "..")
+                || !value.bytes().all(|c| {
+                    c.is_ascii_alphanumeric() || b"_-.:".contains(&c) || (allow_path && c == b'/')
+                })
+                || value.split('/').any(|s| matches!(s, "" | "." | ".."))
             {
                 return Err("tts: invalid model or voice ID".into());
             }

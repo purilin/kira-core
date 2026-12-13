@@ -1,5 +1,67 @@
 use super::*;
 
+// isom/mp4 brands are shared with video. Inspect track handlers rather than
+// accepting an arbitrary ftyp marker or searching for "soun" inside payloads.
+fn boxes(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+        let kind = bytes.get(4..8)?;
+        let (header, end) = match size {
+            0 => (8, bytes.len()),
+            1 => (
+                16,
+                usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?,
+            ),
+            n => (8, n as usize),
+        };
+        let body = bytes.get(header..end)?;
+        bytes = &bytes[end..];
+        Some((kind, body))
+    })
+}
+fn audio_mp4(b: &[u8]) -> bool {
+    if b.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let mut audio = false;
+    for (kind, body) in boxes(b)
+        .filter(|(k, _)| *k == b"moov")
+        .flat_map(|(_, b)| boxes(b))
+        .filter(|(k, _)| *k == b"trak")
+        .flat_map(|(_, b)| boxes(b))
+        .filter(|(k, _)| *k == b"mdia")
+        .flat_map(|(_, b)| boxes(b))
+    {
+        if kind == b"hdlr" {
+            match body.get(8..12) {
+                Some(b"soun") => audio = true,
+                Some(b"vide") => return false,
+                _ => {}
+            }
+        }
+    }
+    audio
+}
+
+#[test]
+fn generic_mp4_brand_requires_audio_and_no_video() {
+    fn atom(kind: &[u8], data: &[u8]) -> Vec<u8> {
+        [&((8 + data.len()) as u32).to_be_bytes()[..], kind, data].concat()
+    }
+    let track = |kind: &[u8]| {
+        atom(
+            b"trak",
+            &atom(b"mdia", &atom(b"hdlr", &[&[0; 8][..], kind].concat())),
+        )
+    };
+    let mut file = atom(b"ftyp", b"isom");
+    assert!(audio(&file).is_err());
+    file.extend(atom(b"moov", &track(b"soun")));
+    assert_eq!(audio(&file).unwrap().0, "m4a");
+    file.extend(atom(b"moov", &track(b"vide")));
+    assert!(audio(&file).is_err());
+}
+
 fn audio(b: &[u8]) -> Result<(&'static str, &'static str)> {
     if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WAVE") {
         Ok(("wav", "audio/wav"))
@@ -9,7 +71,7 @@ fn audio(b: &[u8]) -> Result<(&'static str, &'static str)> {
         Ok(("flac", "audio/flac"))
     } else if b.starts_with(b"ID3") || (b.len() > 2 && b[0] == 0xff && b[1] & 0xe6 == 0xe2) {
         Ok(("mp3", "audio/mpeg"))
-    } else if b.get(4..12) == Some(b"ftypM4A ") {
+    } else if b.get(4..12) == Some(b"ftypM4A ") || audio_mp4(b) {
         Ok(("m4a", "audio/mp4"))
     } else {
         Err("unsupported_audio")

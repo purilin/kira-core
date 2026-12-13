@@ -112,6 +112,25 @@ pub(super) fn same_service(t: &Tools, a: &Action) -> bool {
                 .is_some_and(|args| t.mcp_tools.iter().any(|n| args["name"] == *n)))
 }
 
+fn http_client() -> Result<reqwest::Client> {
+    static CLIENT: std::sync::LazyLock<Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .resolve_to_addrs(
+                "localhost",
+                &[
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+                ],
+            )
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| "service_unavailable")
+    });
+    CLIENT.clone()
+}
+
 struct Remote<'a> {
     url: &'a str,
     key: Option<String>,
@@ -168,12 +187,7 @@ impl ToolRuntime {
                     .credentials
                     .service_key(&service.binding(&t))
                     .map_err(|_| "credentials_unreadable")?,
-                http: reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .build()
-                    .map_err(|_| "service_unavailable")?,
+                http: http_client()?,
             };
             match service {
                 Service::Transcription => transcription::run(self, &remote, &t, &args).await,
@@ -210,10 +224,10 @@ mod tests {
             let method=frame["method"].as_str().unwrap();
             if method!="initialize" {
                 assert_eq!(headers["mcp-session-id"],"session");
-                assert_eq!(headers["mcp-protocol-version"],"2025-06-18");
+                assert_eq!(headers["mcp-protocol-version"],"2025-11-25");
             }
             let result=match method {
-                "initialize"=>json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+                "initialize"=>json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
                 "notifications/initialized"=>json!({}),
                 "tools/list" if frame["params"]["cursor"].is_null()=>json!({"nextCursor":"page2","tools":[
                     {"name":"hidden","annotations":{"readOnlyHint":true}},
@@ -227,19 +241,25 @@ mod tests {
                 }
                 _=>panic!("unexpected request")
             };
-            ([("Mcp-Session-Id","session")],Json(json!({"jsonrpc":"2.0","id":frame["id"],"result":result})))
+            use axum::response::IntoResponse;
+            let msg=json!({"jsonrpc":"2.0","id":frame["id"],"result":result});
+            if method=="tools/call" {
+                return ([("Content-Type","text/event-stream; charset=utf-8")],
+                    format!(":ping\r\n\r\nid: start\r\ndata:\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}\r\n\r\nevent: message\r\ndata: {msg}\r\n\r\n")).into_response();
+            }
+            ([("Mcp-Session-Id","session")],Json(msg)).into_response()
         }).delete(move|headers:HeaderMap|async move{
             assert_eq!(headers["mcp-session-id"],"session");
             close.fetch_add(10,Ordering::SeqCst);
             StatusCode::NO_CONTENT
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let remote = Remote {
             url: &url,
             key: Some("test".into()),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: http_client().unwrap(),
         };
         let config = Tools {
             mcp_url: url.clone(),

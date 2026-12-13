@@ -169,13 +169,26 @@ fn looks_like_mp3(bytes: &[u8]) -> bool {
         if bytes[6..10].iter().any(|x| *x > 127) {
             return false;
         }
-        10 + bytes[6..10]
-            .iter()
-            .fold(0usize, |n, b| n * 128 + *b as usize)
+        let end = 10
+            + bytes[6..10]
+                .iter()
+                .fold(0usize, |n, b| n * 128 + *b as usize);
+        if bytes[3] == 4 && bytes[5] & 0x10 != 0 {
+            if bytes.get(end..end + 3) != Some(b"3DI")
+                || bytes.get(end + 3..end + 10) != Some(&bytes[3..10])
+            {
+                return false;
+            }
+            end + 10
+        } else {
+            end
+        }
     } else {
         0
     };
     bytes.get(start..).is_some_and(|b| {
+        let padding = b.iter().take(4096).take_while(|c| **c == 0).count();
+        let b = &b[padding..];
         b.len() >= 24
             && b[0] == 255
             && b[1] & 0xe6 == 0xe2
@@ -292,6 +305,16 @@ mod tests {
         assert_ne!(a.unwrap(), b.unwrap());
         assert_eq!(db.speech_used("first").await.unwrap(), 1);
         assert!(db.reserve_speech("next", 1).await.unwrap());
+    }
+
+    #[test]
+    fn id3_footer_and_zero_padding_precede_the_frame() {
+        let mut b = b"ID3\x04\x00\x10\0\0\0\0".to_vec();
+        b.extend(b"3DI\x04\x00\x10\0\0\0\0\0\0\xff\xfb\x90");
+        b.extend([0; 24]);
+        assert!(looks_like_mp3(&b));
+        b[10] = 0;
+        assert!(!looks_like_mp3(&b));
     }
 
     #[test]
