@@ -238,3 +238,41 @@ async fn conversation_scopes_backfill_once_and_follow_latest_events() {
         302
     );
 }
+
+#[tokio::test]
+async fn history_index_backfills_parts_and_tracks_confirmed_messages_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v43.sqlite");
+    let old = legacy_pool(&path, 43).await;
+    let payload = json!({"kind":"message","account":"b","conversation":"room","actor":"someone",
+        "content":{"parts":[{"type":"text","text":"陶艺"},{"type":"image","summary":"不进索引"},{"type":"text","text":"展览"}]}});
+    sqlx::query(
+        "INSERT INTO events(seq,client_id,account,external_id,payload) VALUES(1,'c','b','e',?)",
+    )
+    .bind(payload.to_string())
+    .execute(&old)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO actions(event_seq,step_no,ordinal,payload,status) VALUES (1,0,0,?,'succeeded'),(1,0,1,?,'pending'),(1,0,2,?,'succeeded')")
+        .bind(json!({"text":"已回复"}).to_string()).bind(json!({"text":"待发送"}).to_string()).bind(json!({"text":"工具参数","tool":"test"}).to_string()).execute(&old).await.unwrap();
+    old.close().await;
+    let db = Inbox::open(&path).await.unwrap();
+    let bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM history_fts ORDER BY rowid")
+        .fetch_all(&db.0)
+        .await
+        .unwrap();
+    assert_eq!(bodies, ["已回复", "陶艺 展览"]);
+    sqlx::query("UPDATE actions SET status='succeeded' WHERE ordinal=1")
+        .execute(&db.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM history_fts WHERE history_fts MATCH '待发送'"
+        )
+        .fetch_one(&db.0)
+        .await
+        .unwrap(),
+        1
+    );
+}

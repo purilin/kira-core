@@ -164,6 +164,7 @@ impl Inbox {
         filters: &GlobalMemoryQuery,
         bounds: SearchBounds,
         timezone: &str,
+        sources: &mut super::LookupSources,
     ) -> Result<Value, sqlx::Error> {
         let now = Timestamp::now().as_millisecond();
         let as_of = bounds.before.map_or(now, |position| position.as_of);
@@ -211,20 +212,10 @@ impl Inbox {
         let mut cursor = None;
         for row in rows.into_iter().take(limit) {
             if row.id > 0 {
-                sqlx::query("INSERT OR IGNORE INTO turn_self_activity_sources VALUES (?,?)")
-                    .bind(turn)
-                    .bind(row.id)
-                    .execute(&mut *conn)
-                    .await?;
+                sources.activities.push(row.id)
             }
             if row.id < 0 || filters.include_context {
-                sqlx::query(
-                    "INSERT OR IGNORE INTO turn_global_memory_sources VALUES (?,'event',?)",
-                )
-                .bind(turn)
-                .bind(row.origin)
-                .execute(&mut *conn)
-                .await?;
+                sources.global.push(("event".into(), row.origin));
             }
             let responded = row.actor.is_some() && row.kind == "sent";
             entries.push(json!({
@@ -251,12 +242,6 @@ impl Inbox {
                 }
                 .cursor(),
             );
-        }
-        if !entries.is_empty() {
-            let revision = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM memory_admin_edits")
-                .fetch_one(&mut *conn)
-                .await?;
-            Self::record_admin_memory_snapshot(conn, turn, revision).await?;
         }
         Ok(json!({"entries":entries,"summary":summary,"next_before_id":cursor.filter(|_| more)}))
     }

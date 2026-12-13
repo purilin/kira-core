@@ -40,6 +40,13 @@ pub enum MemoryLookupKind {
     Experience,
 }
 
+#[derive(Default)]
+struct LookupSources {
+    revision: i64,
+    global: Vec<(String, i64)>,
+    activities: Vec<i64>,
+}
+
 type LookupRow = (
     String,
     i64,
@@ -191,6 +198,61 @@ impl GlobalMemoryQuery {
     }
 }
 
+// FTS only narrows the candidate ids. The ordinary visibility, literal substring
+// and ranking predicates remain authoritative, including for quoted operators.
+fn history_statement(terms: &BTreeSet<String>) -> (&'static str, Option<String>) {
+    use std::sync::LazyLock;
+    const FULL: &str = include_str!("lookup/history.sql");
+    fn restrict(predicate: &str) -> String {
+        let candidates = format!(
+            "candidates AS MATERIALIZED (SELECT rowid AS id FROM history_fts WHERE ?1 AND {predicate}),"
+        );
+        FULL.replacen("WITH ", &format!("WITH {candidates} "), 1)
+            .replace(
+                "/*event_candidates*/",
+                "AND e.seq IN (SELECT id FROM candidates WHERE id>0)",
+            )
+            .replace(
+                "/*reply_candidates*/",
+                "AND a.action_id IN (SELECT -id FROM candidates WHERE id<0)",
+            )
+    }
+    static LONG: LazyLock<String> = LazyLock::new(|| restrict("history_fts MATCH ?20"));
+    static SHORT: LazyLock<String> =
+        LazyLock::new(|| restrict("EXISTS (SELECT 1 FROM terms WHERE instr(lower(body),term)>0)"));
+    if terms.is_empty() {
+        return (FULL, None);
+    }
+    if terms
+        .iter()
+        .any(|t| t.chars().count() < 3 || t.contains('\0'))
+    {
+        return (&SHORT, None);
+    }
+    // The compact index stores no positions. A bounded sample of trigrams
+    // is necessary for each term, the final instr() checks the entire phrase.
+    let escaped = terms
+        .iter()
+        .map(|term| {
+            let chars = term.chars().collect::<Vec<_>>();
+            let end = chars.len() - 3;
+            let grams = [0, end / 2, end]
+                .into_iter()
+                .map(|i| {
+                    let gram = chars[i..i + 3].iter().collect::<String>();
+                    format!("\"{}\"", gram.replace('"', "\"\""))
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!("({grams})")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    (&LONG, Some(escaped))
+}
+
 impl Inbox {
     pub async fn global_memory_search(
         &self,
@@ -219,7 +281,15 @@ impl Inbox {
             .recent_minutes
             .map(|minutes| as_of - i64::from(minutes.clamp(1, 120)) * 60_000);
         let limit = filters.limit.unwrap_or(6).clamp(1, 8) as usize;
-        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        // A long read holds a WAL snapshot, never the writer reservation.
+        let mut tx = self.0.begin().await?;
+        let revision = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM memory_admin_edits")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut sources = LookupSources {
+            revision,
+            ..Default::default()
+        };
         let turn: i64 = sqlx::query_scalar(
             "SELECT event_seq FROM actions WHERE action_id=? AND status='in_flight'
              AND payload ->> '$.client_id'='host:memory' AND payload ->> '$.tool'='memory_search'",
@@ -232,99 +302,43 @@ impl Inbox {
             Some(MemoryLookupKind::SelfActivity | MemoryLookupKind::Experience)
         ) {
             let result =
-                Self::search_self_activity(&mut tx, turn, filters, bounds, timezone).await?;
+                Self::search_self_activity(&mut tx, turn, filters, bounds, timezone, &mut sources)
+                    .await?;
             tx.commit().await?;
+            self.register_lookup(action_id, turn, sources).await?;
             return Ok(result);
         }
         let history = !matches!(filters.kind, Some(MemoryLookupKind::Memory));
         let memory = !matches!(filters.kind, Some(MemoryLookupKind::History));
-        let rows: Vec<LookupRow> = sqlx::query_as(
-            "WITH terms AS (SELECT value AS term FROM json_each(?3)),
-             incoming AS (
-                SELECT e.*, CASE WHEN json_type(e.payload,'$.sent_at_ms')='integer'
-                     AND e.payload ->> '$.sent_at_ms' BETWEEN 1 AND e.received_ms+300000
-                     THEN e.payload ->> '$.sent_at_ms' END AS sent_at
-                FROM searchable_memory_events e
-             ),
-             hits(kind,source_id,client_id,account,room,speaker,speaker_name,text,at,owner,time_source,record_type,record_id) AS (
-                SELECT 'event',e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
-                    e.payload ->> '$.actor',e.payload ->> '$.actor_name',
-                    COALESCE(CASE WHEN json_type(e.payload,'$.content.parts')='array' THEN (SELECT group_concat(CASE WHEN p.type='object' THEN
-                       CASE WHEN p.value ->> 'type'='text' THEN p.value ->> 'text' END END, ' ')
-                     FROM json_each(e.payload,'$.content.parts') p WHERE p.key<32) END,
-                     e.payload ->> '$.content.text',e.payload ->> '$.content.summary',''),
-                    coalesce(e.sent_at,e.received_ms),e.payload ->> '$.actor',
-                    CASE WHEN e.sent_at IS NULL THEN 'core_received' ELSE 'platform' END,1,e.seq
-                FROM incoming e
-                WHERE ?1 AND e.payload ->> '$.kind' IN ('message','message.edit','interaction')
-                UNION ALL
-                SELECT 'event',e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),'assistant',NULL,
-                    a.payload ->> '$.text',coalesce(a.completed_ms,e.received_ms),e.payload ->> '$.actor',
-                    CASE WHEN a.completed_ms IS NULL THEN 'turn_trigger' ELSE 'receipt' END,2,a.action_id
-                FROM actions a CROSS JOIN searchable_memory_events e ON a.event_seq=e.seq
-                WHERE ?1 AND a.status='succeeded' AND a.payload ->> '$.tool' IS NULL
-                  AND a.payload ->> '$.client_id'=e.client_id AND a.payload ->> '$.account'=e.account
-                  AND a.payload ->> '$.conversation'=json_extract(e.payload,'$.conversation')
-                UNION ALL
-                SELECT 'episode',e.id,j.client_id,j.account,j.conversation,e.actor,NULL,
-                    e.topic || ' — ' || e.summary,e.created_ms,e.actor,'memory_recorded',3,e.id
-                FROM live_memory_episodes e JOIN memory_jobs j USING(job_id) WHERE ?2 AND NOT e.relationship_only
-                UNION ALL
-                SELECT 'fact',f.fact_id,f.client_id,f.account,f.conversation,f.actor,NULL,
-                    f.topic || ' — ' || f.value,f.valid_from_ms,f.actor,'memory_recorded',4,f.fact_id
-                FROM memory_facts f CROSS JOIN searchable_memory_events e ON e.seq=f.source_seq
-                WHERE ?2 AND f.ended_ms IS NULL AND f.value<>''
-                  AND (f.valid_until_ms IS NULL OR f.valid_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))
-             ),
-             ranked AS (
-             SELECT h.*,coalesce(c.label,h.client_id) AS platform,
-                (SELECT count(*) FROM terms WHERE instr(lower(h.text),terms.term)>0) AS matches
-             FROM hits h LEFT JOIN clients c ON c.id=h.client_id
-             WHERE trim(h.text)<>''
-               AND (?4 IS NULL OR h.client_id=?4 OR c.label=?4)
-               AND (?5 IS NULL OR h.account=?5) AND (?6 IS NULL OR h.room=?6)
-             AND (?7 IS NULL OR h.speaker=?7 OR lower(h.speaker_name)=lower(?7))
-             AND (NOT ?9 OR NOT EXISTS (
-                SELECT 1 FROM events current
-                WHERE current.seq=?10 AND current.client_id=h.client_id AND current.account=h.account
-                    AND current.payload ->> '$.conversation'=h.room
-             ))
-             AND (?11 IS NULL OR h.at BETWEEN ?11 AND ?19)
-             AND (?13 IS NULL OR h.at>=?13) AND (?14 IS NULL OR h.at<?14)
-             AND (NOT ?12 OR EXISTS (
-                SELECT 1 FROM events current
-                JOIN memory_identities origin ON origin.client_id=current.client_id AND origin.account=current.account
-                    AND origin.conversation=current.payload ->> '$.conversation' AND origin.actor=current.payload ->> '$.actor'
-                JOIN memory_identities linked USING(person_id)
-                WHERE current.seq=?10 AND current.payload ->> '$.conversation_kind'='direct'
-                    AND linked.client_id=h.client_id AND linked.account=h.account
-                    AND linked.conversation=h.room AND linked.actor=h.owner
-             )))
-             SELECT kind,source_id,platform,account,room,speaker,speaker_name,text,at,
-                time_source,matches,record_type,record_id
-             FROM ranked
-             WHERE (matches>0 OR NOT EXISTS (SELECT 1 FROM terms))
-               AND (?15 IS NULL OR (matches,at,record_type,record_id)<(?15,?16,?17,?18))
-             ORDER BY matches DESC,at DESC,record_type DESC,record_id DESC LIMIT ?8"
-        ).bind(history).bind(memory).bind(json!(terms).to_string())
-          .bind(&filters.platform).bind(&filters.account).bind(&filters.conversation).bind(&filters.actor)
-          .bind((limit + 1) as u32)
-          .bind(filters.other_conversations).bind(turn)
-          .bind(recent_start)
-          .bind(filters.linked_identity_only)
-          .bind(bounds.since).bind(bounds.until)
-          .bind(bounds.before.map(|position| position.matches)).bind(bounds.before.map(|position| position.time))
-          .bind(bounds.before.map(|position| position.record_type)).bind(bounds.before.map(|position| position.record_id))
-          .bind(as_of)
-          .fetch_all(&mut *tx).await?;
+        let (statement, pattern) = history_statement(&terms);
+        let mut query = sqlx::query_as(statement)
+            .bind(history)
+            .bind(memory)
+            .bind(json!(terms).to_string())
+            .bind(&filters.platform)
+            .bind(&filters.account)
+            .bind(&filters.conversation)
+            .bind(&filters.actor)
+            .bind((limit + 1) as u32)
+            .bind(filters.other_conversations)
+            .bind(turn)
+            .bind(recent_start)
+            .bind(filters.linked_identity_only)
+            .bind(bounds.since)
+            .bind(bounds.until)
+            .bind(bounds.before.map(|position| position.matches))
+            .bind(bounds.before.map(|position| position.time))
+            .bind(bounds.before.map(|position| position.record_type))
+            .bind(bounds.before.map(|position| position.record_id))
+            .bind(as_of);
+        if let Some(pattern) = pattern {
+            query = query.bind(pattern);
+        }
+        let rows: Vec<LookupRow> = query.fetch_all(&mut *tx).await?;
         let mut entries = Vec::new();
         let mut remaining = 12 * 1024;
         let mut cursor = None;
         let mut more = false;
-        let revision: i64 =
-            sqlx::query_scalar("SELECT coalesce(max(id),0) FROM memory_admin_edits")
-                .fetch_one(&mut *tx)
-                .await?;
         for (
             kind,
             id,
@@ -356,12 +370,7 @@ impl Inbox {
                 break;
             }
             remaining -= bytes;
-            sqlx::query("INSERT OR IGNORE INTO turn_global_memory_sources VALUES (?,?,?)")
-                .bind(turn)
-                .bind(&kind)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            sources.global.push((kind, id));
             entries.push(entry);
             cursor = Some(
                 Position {
@@ -374,11 +383,48 @@ impl Inbox {
                 .cursor(),
             );
         }
-        if !entries.is_empty() {
-            Self::record_admin_memory_snapshot(&mut tx, turn, revision).await?;
-        }
         tx.commit().await?;
+        self.register_lookup(action_id, turn, sources).await?;
         Ok(json!({"entries":entries,"next_before_id":cursor.filter(|_| more)}))
+    }
+
+    async fn register_lookup(
+        &self,
+        action: i64,
+        turn: i64,
+        sources: LookupSources,
+    ) -> Result<(), sqlx::Error> {
+        if sources.global.is_empty() && sources.activities.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM actions WHERE action_id=? AND event_seq=? AND status='in_flight'
+        AND payload ->> '$.client_id'='host:memory' AND payload ->> '$.tool'='memory_search')")
+          .bind(action).bind(turn).fetch_one(&mut *tx).await?;
+        if !active {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        for (kind, id) in sources.global {
+            sqlx::query("INSERT OR IGNORE INTO turn_global_memory_sources VALUES (?,?,?)")
+                .bind(turn)
+                .bind(kind)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for id in sources.activities {
+            sqlx::query("INSERT OR IGNORE INTO turn_self_activity_sources VALUES (?,?)")
+                .bind(turn)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Self::record_admin_memory_snapshot(&mut tx, turn, sources.revision).await?;
+        // Recheck under the writer lock, also covering edits during the read.
+        if Self::has_invalid_memory(&mut tx, turn).await? {
+            return Err(sqlx::Error::Protocol("memory changed during lookup".into()));
+        }
+        tx.commit().await
     }
 
     pub async fn action_uses_global_memory(&self, action_id: i64) -> Result<bool, sqlx::Error> {
@@ -481,6 +527,49 @@ mod tests {
             db.global_memory_search(action, &filters).await.unwrap()["entries"],
             json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn literal_index_and_interleaved_retraction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&tmp.path().join("test")).await.unwrap();
+        let source = publish(&db, "other", "one", "测试中文关键词 a\"bc-123").await;
+        let turn = publish(&db, "local", "q", "找一找").await;
+        sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES (?, 'action_recorded')")
+            .bind(turn)
+            .execute(&db.0)
+            .await
+            .unwrap();
+        let id=sqlx::query_scalar("INSERT INTO actions(event_seq,step_no,ordinal,payload,status) VALUES (?,0,0,?,'in_flight') RETURNING action_id")
+         .bind(turn).bind(json!({"client_id":GLOBAL_MEMORY_TARGET,"tool":GLOBAL_MEMORY_TOOL}).to_string()).fetch_one(&db.0).await.unwrap();
+        for (term, hits) in [
+            ("中文关键词", 1),
+            ("a\"bc-123", 1),
+            ("中文 a\"bc", 1),
+            ("中文关问题键词", 0),
+            ("NEAR(*)", 0),
+        ] {
+            let filters = GlobalMemoryQuery {
+                query: Some(term.into()),
+                ..Default::default()
+            };
+            let found = db.global_memory_search(id, &filters).await.unwrap();
+            assert_eq!(found["entries"].as_array().unwrap().len(), hits, "{term}");
+        }
+        // Simulate the interval between finishing a read and recording its sources.
+        let snapshot = LookupSources {
+            global: vec![("event".into(), source)],
+            ..Default::default()
+        };
+        let mut read = db.0.begin().await.unwrap();
+        sqlx::query("SELECT count(*) FROM events")
+            .fetch_one(&mut *read)
+            .await
+            .unwrap();
+        let retract=serde_json::from_value(json!({"account":"account","conversation":"room","actor":"member","external_event_id":"del","kind":"message.retract","relates_to":"one","content":{}})).unwrap();
+        db.publish("other", &retract).await.unwrap();
+        read.commit().await.unwrap();
+        assert!(db.register_lookup(id, turn, snapshot).await.is_err());
     }
 
     #[tokio::test]
