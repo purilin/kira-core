@@ -130,6 +130,35 @@ pub(super) async fn start(State(state): State<AdminState>) -> ApiResponse {
 }
 
 #[derive(Deserialize)]
+pub(super) struct Cancel {
+    id: String,
+}
+
+pub(super) async fn cancel(
+    State(state): State<AdminState>,
+    Json(input): Json<Cancel>,
+) -> ApiResponse {
+    let id = uuid::Uuid::parse_str(&input.id).map_err(|_| login_error("agy_login_expired"))?;
+    Ok(Json(
+        json!({"cancelled":state.google_login.cancel(id).await}),
+    ))
+}
+
+impl GoogleLogin {
+    async fn cancel(&self, id: uuid::Uuid) -> bool {
+        let Some(attempt) = self.slot.lock().await.take_if(|a| a.id == id) else {
+            return false;
+        };
+        // Closing the code channel stops this exact child. Wait for the permit
+        // to be released so an immediate new login can acquire it.
+        drop(attempt.code);
+        timeout(Duration::from_secs(3), attempt.result)
+            .await
+            .is_ok()
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct Complete {
     id: String,
     code: String,
@@ -319,6 +348,25 @@ async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_matching_pending_login_can_be_cancelled() {
+        let login = GoogleLogin::default();
+        let id = uuid::Uuid::new_v4();
+        let permit = login.available.clone().try_acquire_owned().unwrap();
+        let (code, receive) = oneshot::channel();
+        let (done, result) = oneshot::channel();
+        *login.slot.lock().await = Some(Attempt { id, code, result });
+        tokio::spawn(async move {
+            assert!(receive.await.is_err());
+            drop(permit);
+            let _ = done.send(Err("agy_login_expired"));
+        });
+        assert!(!login.cancel(uuid::Uuid::new_v4()).await);
+        assert!(login.available.try_acquire().is_err());
+        assert!(login.cancel(id).await);
+        assert!(login.available.try_acquire().is_ok());
+    }
 
     #[tokio::test]
     async fn terminal_auth_only_exposes_a_google_link_and_accepts_one_code() {

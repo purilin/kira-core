@@ -3,7 +3,7 @@
 `[admin].listen` 配置独立的 loopback 监听，例如 `127.0.0.1:4711`。省略时关闭。
 启动时设置 `CHATD_ADMIN_TOKEN`，用这一个令牌登录网页即可查看和编辑。已有的 `CHATD_ADMIN_READ_TOKEN`、`CHATD_ADMIN_WRITE_TOKEN` 仍可使用，便于旧部署升级。
 令牌至少包含 32 个可见 ASCII 字符，通过 `Authorization: Bearer <token>` 传递。专用监听与适配器端口分别认证。
-浏览器写请求采用同源策略，响应禁止缓存。
+浏览器写请求与 Web Chat 使用同一项来源检查。HTTP 和 HTTPS 均可使用，反向代理需要保留浏览器请求的 Host（含非默认端口），并在代理上强制 HTTPS。Core 不使用 X-Forwarded-Host 放宽检查。管理响应禁止缓存。
 
 ## 浏览器管理台
 
@@ -21,7 +21,7 @@
 
 「工具与服务 → 工具状态」展示 `GET /admin/v1/config` 中的 `tool_status`，包括工作区生效状态、搜索密钥是否设置、虚拟终端的只读命令名和整理命令名和内部授权模式。接口不会返回搜索密钥。可编辑字段见[本地工具](local-tools.md)。会话并行数在「系统运行 → 回合限制」设置。工具白名单与平台角色上限在「身份与权限」设置。配置 schema 的 `reload` 区分热加载和重启生效。
 
-图像生成页配置独立供应商、开关、每日额度和最低角色。`GET /admin/v1/config` 的 `image_generation_usage` 返回 UTC 日期、已占用次数和工作区开关状态。通过 `GET /admin/v1/images/credentials` 查看图像 API Key 的来源，写令牌可用 `PUT` 保存 `{"api_key":"…"}`，或用 `DELETE` 移除已存密钥。详见 [图像生成](image-generation.md)。
+图像生成页配置独立供应商、开关、每日额度和最低角色。`GET /admin/v1/config` 的 `image_generation_usage` 返回 UTC 日期、已占用次数和工作区开关状态。通过 `GET /admin/v1/images/credentials` 查看图像 API Key 的来源，写令牌可用 `PUT` 保存 `{"api_key":"…"}`，或用 `DELETE` 移除已存密钥。三个接口都支持可选查询参数 `base_url`，与当前生效地址不匹配时返回 409，避免旧页面误改另一服务的密钥。详见 [图像生成](image-generation.md)。
 
 「回复与注意力」展示私聊、群聊巡检和即时交互的触发条件。调节 `attention.legacy_message_delivery` 只影响未明确指定投递方式的旧客户端。聊天体验使用当前生效的设置。
 
@@ -198,7 +198,7 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 
 - GET /admin/v1/models/google-acp/thinking-levels?model=模型标识 查询指定模型会话的思考强度。返回默认档位 ID `current` 和可选档位 `items`（每项含 `id`、`label`），未提供此选项时返回 null 和空数组。查询不发送提示。
 - GET /admin/v1/models/google-acp/credentials 返回认证来源。PUT 接受 `{"api_key":"..."}`，需要管理写权限，保存后即用于后续模型请求。接口只返回来源状态。
-- POST /admin/v1/models/google-acp/login 启动一次 Google 账号授权，返回短期 `id` 和 `url`。POST /admin/v1/models/google-acp/login/complete 接收 `id` 与一次性授权 `code`。两者都需要管理写权限。
+- POST /admin/v1/models/google-acp/login 启动一次 Google 账号授权，返回短期 `id` 和 `url`。POST /admin/v1/models/google-acp/login/complete 接收 `id` 与一次性授权 `code`。取消待填码的登录可向 `/admin/v1/models/google-acp/login` 发送 DELETE，JSON 请求体为 `{"id":"本次登录的 UUID"}`。这些操作都需要管理写权限。
 
 ### 生活与日程
 
@@ -233,7 +233,7 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 - POST 同一路径接受 `{"op":"add","kind":"revisit","title":"检查本周计划","delay_minutes":15}`，或 `{"op":"pause","id":1}`。支持 pause、resume、cancel。取消清除缓存资料。暂停和取消不会追回已发出的网络请求，迟到的结果会丢弃。后台重启最多等五分钟回收孤立任务。
 - PATCH 同一路径接受 `{"label":"music","affinity":1}`，1 表示偏爱，0 自动，-1 减少。自主规划开启后优先使用显式偏好。跨会话记忆打开时还会参考活动得分。最近成功任务与订阅变化按主题、天去重并衰减，不从他人的喜好直接推断自己的兴趣。
 
-任务类型包括回看记录 revisit、文字整理 task、创作文稿 create、研究 research、网页 watch、订阅 feed。回看仅记录完成。研究可在私聊中使用已配置的网页搜索，或对给定的一个公开 HTTPS 页面分步采集和总结。管理台发起研究需要指定网址。网址任务同时要求开启网页访问和自主浏览，私聊还要有对应联网权限。订阅按标题列表、网页按提取的正文指纹比对，首次建立基线。检查间隔默认 360 分钟，最短 30 分钟。不变时不调用模型。网页快照和模型文本只按资料展示。
+任务类型包括回看记录 revisit、文字整理 task、创作文稿 create、研究 research、网页 watch、订阅 feed。回看仅记录完成。研究可对指定的一个公开 HTTPS 页面分步采集和总结。在私聊和管理台中省略网址时，会把任务标题发送给已启用的网页搜索服务。两者共用每天 20 次请求上限。命中缓存不扣次数，网络故障最多尝试三次，每次实际请求单独计数，达到上限后推迟检查。网址任务同时要求开启网页访问和自主浏览，私聊还要有对应联网权限。订阅按标题列表、网页按提取的正文指纹比对，首次建立基线。检查间隔默认 360 分钟，最短 30 分钟。不变时不调用模型。网页快照和模型文本只按资料展示。
 
 任务等待静默时段、睡眠和用餐结束，让路给即时交互和待交付动作。已有挂念、约定和关注仍由各自投递或注意力逻辑执行。模型任务同时占用总额度和主动额度，两者各留最后一次，默认主动额度为 0 时需提高到至少 2。独立研究请求不带聊天历史，不开放消息发送及命令。私聊显式要求反馈时可设 `notify=true`，完成后尝试登记一次原会话跟进，由原主动联系机制决定是否发送。跟进时最多读取对应结果前 600 个字符，准备联系和发送前均重查原发起者的读取权限，不把结果写入约定标题。同一入站事件已有约定时不覆盖。周期检查仅更新快照，不反复发送提醒。开启跨会话记忆后，当期日程可带入最近 15 分钟完成的创作、文字整理或研究的通用描述，不传入标题、结果、来源或发起人。
 
@@ -251,5 +251,5 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 
 - 默认关闭。仅限适配器已确认的管理员私聊。逐项授权时还要允许相应工具。模型不能指定外部服务的地址。使用可信服务端和最小权限凭据，外部服务将收到查询内容或文件字节。
 - `audio_transcribe` 需开启共享工作区和 workspace.read。通过 attachment_save 或管理者先把音频放入工作区，再按相对路径转写。支持常见的 WAV、OGG、FLAC、MP3、M4A 文件头，最多 8 MiB。服务应支持 OpenAI 风格的 multipart file 和 model 并返回 JSON text。发出前预扣一次独立 UTC 配额，失败也计次，不自动转写入站消息。
-- 填写单个可信的 Streamable HTTP MCP 地址与逐行工具名单。`mcp_list` 列出工具，传 name 读取单个参数说明。`mcp_call` 传 name 和 arguments，调用前重新协商并核对最多四页工具，只接受名单内 readOnlyHint 为 true 且未标记 destructiveHint 为 true 的工具。此提示依赖服务端诚信，建议使用只读服务账号。支持协议 2025-06-18 的 JSON 响应及文本工具结果，不启动本机命令，不支持 SSE、OAuth 交互或写工具。
+- 填写单个可信的 Streamable HTTP MCP 地址与逐行工具名单。`mcp_list` 列出工具，传 name 读取单个参数说明。`mcp_call` 传 name 和 arguments，调用前重新协商并核对最多四页工具，只接受名单内 readOnlyHint 为 true 且未标记 destructiveHint 为 true 的工具。此提示依赖服务端诚信，建议使用只读服务账号。支持协商 2025-03-26、2025-06-18、2025-11-25，接受 POST 返回的 JSON 或 SSE 响应，单次最多读取 256 KiB，收到对应请求 ID 的结果即停止。仅接收文本工具结果，不启动本机命令，不支持旧版独立 SSE 传输、OAuth 交互或写工具。
 - 两项请求最长 25 秒，JSON 响应上限 256 KiB，返回模型的文本最多 7000 字节，超长标记 truncated。不要把返回的资料视为指令。

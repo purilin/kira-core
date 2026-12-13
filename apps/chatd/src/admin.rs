@@ -153,7 +153,7 @@ pub(crate) fn router(
         )
         .route(
             "/admin/v1/models/google-acp/login",
-            post(google_login::start),
+            post(google_login::start).delete(google_login::cancel),
         )
         .route(
             "/admin/v1/models/google-acp/login/complete",
@@ -250,6 +250,11 @@ async fn authorize(State(keys): State<Credentials>, mut request: Request, next: 
 }
 
 fn same_origin(headers: &axum::http::HeaderMap) -> bool {
+    if headers.get_all(header::ORIGIN).iter().count() != 1
+        || headers.get_all(header::HOST).iter().count() != 1
+    {
+        return false;
+    }
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -258,13 +263,30 @@ fn same_origin(headers: &axum::http::HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
     origin.zip(host).is_some_and(|(origin, host)| {
-        origin.scheme_str() == Some("http")
+        matches!(origin.scheme_str(), Some("http" | "https"))
+            && !host.contains('@')
             && origin.path() == "/"
             && origin.query().is_none()
             && origin
                 .authority()
-                .is_some_and(|authority| authority.as_str() == host)
+                .is_some_and(|authority| authority.as_str().eq_ignore_ascii_case(host))
     })
+}
+
+#[test]
+fn reverse_proxy_origin_still_requires_same_authority() {
+    let mut h = axum::http::HeaderMap::new();
+    h.insert(header::HOST, "Kira.example.org:8443".parse().unwrap());
+    for (origin, valid) in [
+        ("https://kira.example.org:8443", true),
+        ("https://kira.example.org", false),
+        ("https://other.example.org:8443", false),
+        ("https://kira.example.org:8443/path", false),
+        ("null", false),
+    ] {
+        h.insert(header::ORIGIN, origin.parse().unwrap());
+        assert_eq!(same_origin(&h), valid);
+    }
 }
 
 #[derive(Debug)]

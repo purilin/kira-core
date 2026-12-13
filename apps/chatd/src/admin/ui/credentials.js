@@ -7,6 +7,9 @@ function credentialBadge(source) {
     environment_key:["good","使用环境变量"],
     stored_account:["good","已保存 Google 登录"],
     account_directory:["neutral","使用外部登录目录"],
+    unbound_key:["warn","旧密钥待更新"],
+    endpoint_mismatch:["warn","地址不匹配"],
+    unreadable:["warn","读取失败"],
     missing:["warn","未配置密钥"]
   };
   const [tone,text]=labels[source] || ["neutral","状态未知"];

@@ -6,6 +6,8 @@
 
 在 `hello` 增加 `"adapter_config":{"version":1,"scopes":["instance","account"]}`，协商成功后处理 `config.get`、`config.patch` 并回复 `config.result`，即可在管理台「平台接入 → 配置」编辑适配器设置。详见[适配器配置面板 v1](design/adapter-config-v1.md)和 [Python 示例](../examples/adapter/config_demo.py)。
 
+连接建立后 Core 每 15 秒发送 WebSocket Ping。适配器应持续读取连接并响应 Pong，常见 WebSocket 库可以自动处理。连续 60 秒没有收到任何帧，或单次写入超过 5 秒，Core 会断开连接。动作发送还受该动作的剩余期限限制。断线时请先按 `action_id` 核对执行结果，避免重复发送。
+
 ## 接收和会话节奏
 
 现有握手和动作格式继续可用：

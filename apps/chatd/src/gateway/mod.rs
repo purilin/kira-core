@@ -219,10 +219,14 @@ async fn connect(
 }
 
 async fn send(socket: &mut WebSocket, payload: Value) -> bool {
-    socket
-        .send(Message::Text(payload.to_string().into()))
-        .await
-        .is_ok()
+    write_frame(socket, Message::Text(payload.to_string().into())).await
+}
+
+async fn write_frame(socket: &mut WebSocket, frame: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await,
+        Ok(Ok(()))
+    )
 }
 
 #[derive(Default, Deserialize, serde::Serialize)]
@@ -439,6 +443,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             tokio::time::Instant::now() + Duration::from_secs(15),
             Duration::from_secs(15),
         );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_rx = tokio::time::Instant::now();
         loop {
             config_results.retain(|_, tx| !tx.is_closed());
             checks.retain(|_, sender| !sender.is_closed());
@@ -457,8 +463,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     }
                 }
                 _ = timer.tick() => {
-                    if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
-                        || socket.send(Message::Ping(Default::default())).await.is_err() {
+                    if last_rx.elapsed() >= Duration::from_secs(60)
+                        || !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(_)))
+                        || !write_frame(&mut socket,Message::Ping(Default::default())).await {
                         break;
                     }
                 }
@@ -470,7 +477,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     if !matches!(gateway.inbox.authenticate(&digest).await, Ok(Some(id)) if id == client)
                         || gateway.platforms.current(&client,session).await.is_none() {break;}
                     if query.response.is_closed() {continue;}
-                    if !matches!(tokio::time::timeout(Duration::from_secs(5), send(&mut socket,query.frame)).await,Ok(true)) {break;}
+                    if !send(&mut socket,query.frame).await {break;}
                     config_results.insert(query.id,query.response);
                 }
                 request = authorization_rx.recv(), if roles => {
@@ -560,7 +567,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         }
                         frame["authorization"] = json!(authority);
                     }
-                    if !send(&mut socket, frame).await {
+                    if completion.is_closed() || deadline <= tokio::time::Instant::now() { continue; }
+                    if !matches!(tokio::time::timeout_at(deadline,send(&mut socket,frame)).await,Ok(true)) {
                         break;
                     }
                     tracing::info!(event = "action.dispatched", action_id = id, tool);
@@ -595,7 +603,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         }
                     }
                 }
-                frame = socket.recv() => match frame {
+                frame = socket.recv() => { last_rx=tokio::time::Instant::now(); match frame {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str(&text) {
                             Ok(Frame::Result { action_id, ok, data, error }) => {
@@ -680,7 +688,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     }
                     None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
                     _ => {}
-                },
+                }},
             }
         }
     }

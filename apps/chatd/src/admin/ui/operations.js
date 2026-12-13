@@ -23,7 +23,9 @@ function resetOperations() {
 }
 
 function imageCredentials() {
-  const path = "/images/credentials";
+  const endpoint = value => (value || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const current = endpoint(state.config.effective["image_generation.base_url"]);
+  const path = "/images/credentials?base_url=" + encodeURIComponent(current);
   const token = state.token;
   const root = el("div", "model-credentials");
   const status = el("p", "operation-status", "正在读取认证状态…");
@@ -36,29 +38,33 @@ function imageCredentials() {
   const clear = button("移除已保存密钥", "secondary small", () => update("DELETE"));
   clear.hidden = true;
   save.disabled = true;
-  const sources = { stored_key: "图像服务密钥已隐藏，无需重复填写。", environment_key: "来自 KIRA_IMAGE_API_KEY。", missing: "请填写图像服务的密钥。" };
+  const sources = { stored_key: "图像服务密钥已隐藏，无需重复填写。", environment_key: "来自 KIRA_IMAGE_API_KEY。", unbound_key: "旧密钥未绑定服务地址，请核对地址后重新保存密钥。", endpoint_mismatch:"环境密钥绑定了其他地址，请为当前地址单独保存密钥。", unreadable:"密钥文件读取失败，请检查权限或重新保存。", missing: "请填写图像服务的密钥。" };
   function show(data) {
     if (!root.isConnected || state.token !== token) return;
     status.replaceChildren(credentialBadge(data.source)," "+(sources[data.source] || sources.missing));
-    input.placeholder=data.source==="missing" ? "输入图像 API Key" : "仅更换时填写新密钥";
-    clear.hidden = data.source !== "stored_key";
+    input.placeholder=!["stored_key","environment_key"].includes(data.source) ? "输入图像 API Key" : "仅更换时填写新密钥";
+    clear.hidden = !["stored_key","unbound_key"].includes(data.source);
   }
   async function update(method, body) {
-    if (method==="DELETE" && !confirm("移除本机保存的图像密钥？如果设置了 KIRA_IMAGE_API_KEY，将恢复使用该环境变量。")) return;
+    if (endpoint(draftValue("image_generation.base_url")) !== current) {
+      status.textContent = "请先保存图像服务地址，等新配置生效后再管理密钥。";
+      return;
+    }
+    if (method==="DELETE" && !confirm("移除 "+current+" 的本机密钥？如有匹配的环境密钥，将恢复使用。")) return;
     save.disabled = clear.disabled = input.disabled = true;
     try {
       const { data } = await request(path, { method, body, token });
       input.value = "";
       show(data);
     } catch (error) {
-      status.textContent = error.message;
+      status.textContent = error.code==="image_endpoint_changed" ? "地址已变化，请刷新配置再操作。" : error.message;
     } finally {
       input.disabled = clear.disabled = false;
       save.disabled = !input.value.trim();
     }
   }
   request(path, { token }).then(({ data }) => show(data)).catch(error => { status.textContent = error.message; });
-  root.append(status);
+  root.append(el("p","prompt-note","密钥仅用于已生效的地址 "+current),status);
   if (state.config.can_write) {
     input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
     root.append(labeledControl("图像 API Key", input), save, clear);
@@ -165,7 +171,26 @@ function googleAccountLogin(token, updated) {
     status.textContent = "正在向 agy 请求授权链接…";
     try {
       const { data } = await request(path, { method: "POST", body: {}, token });
-      if (state.token !== token || !content.isConnected) return;
+      const cancel = () => request(path,{method:"DELETE",body:{id:data.id},token});
+      if (state.token !== token || !content.isConnected) {
+        await cancel();
+        return;
+      }
+      const removed = new MutationObserver(() => {
+        if (content.isConnected) return;
+        removed.disconnect();
+        cancel().catch(() => {});
+      });
+      removed.observe(document.body, { childList:true, subtree:true });
+      const stop = button("取消登录", "secondary small", async () => {
+        removed.disconnect();
+        flow.replaceChildren();
+        try {
+          const result=await cancel();
+          status.textContent = result.data.cancelled ? "已取消登录，可以重新获取链接。" : "本次登录已结束或正在退出，请稍后重试。";
+        } catch(error) { status.textContent = error.message; }
+        start.disabled=false;
+      });
       const link = el("a", "button secondary small", "打开 Google 授权页");
       link.href = data.url;
       link.target = "_blank";
@@ -179,7 +204,8 @@ function googleAccountLogin(token, updated) {
         const code = input.value.trim();
         if (!code) return;
         input.value = "";
-        input.disabled = finish.disabled = true;
+        removed.disconnect();
+        stop.disabled = input.disabled = finish.disabled = true;
         status.textContent = "正在向 Google 验证授权码…";
         try {
           await request(path + "/complete", { method: "POST", body: { id: data.id, code }, token });
@@ -187,6 +213,7 @@ function googleAccountLogin(token, updated) {
           updated();
           status.textContent = "账号登录成功，可以刷新模型列表。";
         } catch (error) {
+          await cancel().catch(() => {});
           status.textContent = agyLoginErrors[error.code] || error.message;
         } finally {
           flow.replaceChildren();
@@ -195,7 +222,7 @@ function googleAccountLogin(token, updated) {
       });
       finish.disabled = true;
       input.addEventListener("input", () => { finish.disabled = !input.value.trim(); });
-      flow.append(link, labeledControl("Google 一次性授权码", input), finish);
+      flow.append(link, labeledControl("Google 一次性授权码", input), finish, stop);
       status.textContent = "在 Google 页面授权后，把显示的一次性授权码贴回来。链接五分钟内有效。";
     } catch (error) {
       status.textContent = agyLoginErrors[error.code] || error.message;
