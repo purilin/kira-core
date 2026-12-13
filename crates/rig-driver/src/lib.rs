@@ -309,7 +309,7 @@ impl RigDriver {
             Backend::GoogleAcp(agent) => return agent.complete(completion, plain_reply).await,
         };
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(90),
             model.call(self.sampling.apply(completion)),
         )
         .await

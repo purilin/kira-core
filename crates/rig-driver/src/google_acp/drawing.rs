@@ -1,4 +1,4 @@
-use super::{GoogleAcp, rpc, text_part};
+use super::{GoogleAcp, rpc};
 use chat_core::media::ImageMime;
 use std::{fs, io::Read, path::PathBuf};
 
@@ -122,7 +122,7 @@ impl GoogleImageGenerator {
         let result = rpc::Client::new(&mut child)?
             .draw(
                 cwd,
-                text_part(&prompt.to_string()),
+                prompt,
                 self.0.api_key.is_some(),
                 &self.0.model,
                 image_name,
@@ -156,30 +156,51 @@ impl GoogleImageGenerator {
                 roots.push((data_dir.join("conversations").join(&session), 2));
                 roots.push((data_dir.join("generated_images"), 0));
             }
-            read_artifact(roots, &name, limit)
+            read_artifact(roots, &home, &name, limit)
         })
         .await
         .map_err(|_| "Antigravity drawing result unavailable")?
     }
 }
 
-fn read_artifact(roots: Vec<(PathBuf, u8)>, name: &str, limit: usize) -> Result<Vec<u8>, String> {
+fn read_artifact(
+    roots: Vec<(PathBuf, u8)>,
+    home: &std::path::Path,
+    name: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let prefix = format!("{name}_");
-    let mut budget = 1024;
+    let mut exhausted = false;
+    let mut outside = false;
     for (root, depth) in roots {
-        if root.canonicalize().ok().is_none_or(|path| path != root) {
+        let Ok(real) = root.canonicalize() else {
+            continue;
+        };
+        if real != root && !real.starts_with(home) {
+            outside = true;
             continue;
         }
+        let mut budget = 16384;
+        let root = real;
         let mut directories = vec![(root, depth)];
-        while let Some((directory, depth)) = directories.pop() {
+        'scan: while let Some((directory, depth)) = directories.pop() {
             let Ok(entries) = fs::read_dir(&directory) else {
                 continue;
             };
             for entry in entries.flatten() {
                 if budget == 0 {
-                    return Err("Antigravity drawing artifact directory exceeded scan limit".into());
+                    exhausted = true;
+                    break 'scan;
                 }
                 budget -= 1;
+                if depth == 0
+                    && !entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(name.as_bytes())
+                {
+                    continue;
+                }
                 let Ok(kind) = entry.file_type() else {
                     continue;
                 };
@@ -194,10 +215,18 @@ fn read_artifact(roots: Vec<(PathBuf, u8)>, name: &str, limit: usize) -> Result<
                     .file_stem()
                     .and_then(|value| value.to_str())
                     .unwrap_or_default();
-                if !matches!(
-                    path.extension().and_then(|value| value.to_str()),
-                    Some("png" | "jpg" | "jpeg" | "webp")
-                ) || (stem != name && !stem.starts_with(&prefix))
+                if !path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(rpc::image_extension)
+                    || !(stem == name
+                        || stem.starts_with(&prefix)
+                        || stem
+                            .strip_prefix(name)
+                            .and_then(|s| s.strip_prefix('.'))
+                            .is_some_and(|s| {
+                                rpc::image_extension(s.split('_').next().unwrap_or_default())
+                            }))
                 {
                     continue;
                 }
@@ -217,6 +246,12 @@ fn read_artifact(roots: Vec<(PathBuf, u8)>, name: &str, limit: usize) -> Result<
             }
         }
     }
+    if exhausted {
+        return Err("Antigravity drawing artifact directory exceeded scan limit".into());
+    }
+    if outside {
+        return Err("Antigravity drawing directory resolves outside its home".into());
+    }
     Err("Antigravity completed without a matching image artifact".into())
 }
 
@@ -224,6 +259,26 @@ fn read_artifact(roots: Vec<(PathBuf, u8)>, name: &str, limit: usize) -> Result<
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn large_image_directory_allows_aliases_inside_home_only() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("images");
+        fs::create_dir(&dir).unwrap();
+        for n in 0..1030 {
+            fs::write(dir.join(n.to_string()), []).unwrap();
+        }
+        fs::write(dir.join("kira_test_321.PNG"), b"abc").unwrap();
+        let link = home.path().join("generated_images");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(
+            read_artifact(vec![(link.clone(), 0)], home.path(), "kira_test", 10).unwrap(),
+            b"abc"
+        );
+        assert!(
+            read_artifact(vec![(link, 0)], &home.path().join("other"), "kira_test", 10).is_err()
+        );
+    }
 
     #[tokio::test]
     async fn drawing_requires_a_completed_native_tool_and_its_matching_artifact() {
@@ -276,7 +331,12 @@ mkdir -p"#,
         let native = edit
             .replace("image_name", "ImageName")
             .replace("image_paths", "ImagePaths");
+        let permission=native.replace("mkdir -p",r#"printf '%s\n' '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"draw-session","toolCall":{"name":"generate_image","toolCallId":"draw","rawInput":{"Prompt":"a blue heron","AspectRatio":"16:9","ImageName":"kira_asset.png","ImagePaths":["input/reference.png"]}},"options":[{"kind":"allow_always","optionId":"persist"},{"kind":"allow_once","optionId":"once"}]}}'
+read -r approval
+case "$approval" in *'"optionId":"once"'*) ;; *) exit 1 ;; esac
+mkdir -p"#);
         for (mock, expected) in [
+            (permission.as_str(), None),
             (native.as_str(), None),
             (edit.as_str(), None),
             (script, Some("did not confirm")),

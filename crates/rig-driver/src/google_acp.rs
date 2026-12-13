@@ -115,6 +115,8 @@ impl GoogleAcp {
             "no_proxy",
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
+            "NODE_EXTRA_CA_CERTS",
+            "TMPDIR",
         ] {
             if let Some(value) = env::var_os(name) {
                 command.env(name, value);
@@ -321,14 +323,12 @@ fn text_part(text: &str) -> Value {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Step {
-    text: String,
-    calls: Vec<ToolCall>,
+    text: Option<String>,
+    calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ToolCall {
     name: String,
     arguments: Map<String, Value>,
@@ -337,9 +337,13 @@ struct ToolCall {
 fn decode_tools(mut reply: ModelStep, previous_calls: usize) -> Result<ModelStep, String> {
     let step: Step = serde_json::from_str(super::json_body(&reply.text))
         .map_err(|_| "Google ACP returned an invalid Kira tool response")?;
-    reply.text = step.text;
+    if step.text.is_none() && step.calls.is_none() {
+        return Err("Google ACP returned neither text nor calls".into());
+    }
+    reply.text = step.text.unwrap_or_default();
     reply.calls = step
         .calls
+        .unwrap_or_default()
         .into_iter()
         .enumerate()
         .map(|(index, call)| RequestedCall {
@@ -460,6 +464,32 @@ done
                 Some(count)
             );
         }
+    }
+
+    #[test]
+    fn optional_envelope_metadata_is_not_reply_text() {
+        let parse = |text: &str| {
+            decode_tools(
+                ModelStep {
+                    text: text.into(),
+                    ..ModelStep::default()
+                },
+                0,
+            )
+        };
+        assert_eq!(
+            parse(r#"{"text":"ok","thought":"private"}"#).unwrap().text,
+            "ok"
+        );
+        assert_eq!(
+            parse(r#"{"calls":[{"name":"read","arguments":{},"id":17}]}"#)
+                .unwrap()
+                .calls
+                .len(),
+            1
+        );
+        assert!(parse(r#"{"thought":"private"}"#).is_err());
+        assert!(parse(r#"{"calls":[{"name":"read"}]}"#).is_err());
     }
 
     #[test]

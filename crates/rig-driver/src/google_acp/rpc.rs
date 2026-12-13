@@ -20,7 +20,10 @@ pub(super) struct Client {
     image_tool: Option<ImageTool>,
 }
 
+#[derive(Clone)]
 struct ImageTool {
+    requested: Value,
+    permission_granted: bool,
     image_name: String,
     reference: Option<String>,
     reference_seen: bool,
@@ -28,8 +31,89 @@ struct ImageTool {
     completed: bool,
 }
 
+pub(super) fn image_extension(ext: &str) -> bool {
+    ["png", "jpeg", "jpg", "webp"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 impl ImageTool {
+    fn matches_name(&self, name: &str) -> bool {
+        name == self.image_name
+            || name
+                .rsplit_once('.')
+                .is_some_and(|(base, ext)| base == self.image_name && image_extension(ext))
+    }
+
+    fn matches_paths(&self, paths: &Value) -> bool {
+        let Some(expected) = &self.reference else {
+            return paths == &json!([]);
+        };
+        let Some([path]) = paths.as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        let Some(path) = path.as_str() else {
+            return false;
+        };
+        let relative = path.strip_prefix("./").unwrap_or(path);
+        path == expected
+            || (matches!(
+                relative,
+                "input/reference.png" | "input/reference.jpg" | "input/reference.webp"
+            ) && std::path::Path::new(expected).ends_with(relative))
+    }
+
+    // Permission is separate from proof of execution. Only the isolated drawing
+    // profile may approve an exact, single-use request for this invocation.
+    fn allow_once(&mut self, params: &Value) -> Option<Value> {
+        let call = &params["toolCall"];
+        if self.permission_granted
+            || self.completed
+            || call["name"] != "generate_image"
+            || !matches!(
+                call["status"].as_str(),
+                None | Some("pending" | "in_progress")
+            )
+        {
+            return None;
+        }
+        let mut check = self.clone();
+        check.observe(call).ok()?;
+        let mut found = false;
+        for args in [&call["rawInput"], &call["args"]] {
+            if args.is_null() {
+                continue;
+            }
+            let fields = args.as_object()?;
+            if fields.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "ImageName" | "ImagePaths" | "Prompt" | "AspectRatio"
+                )
+            }) || !self.matches_name(args["ImageName"].as_str()?)
+                || args["Prompt"] != self.requested["Prompt"]
+                || args["AspectRatio"] != self.requested["AspectRatio"]
+                || (self.reference.is_some() && !self.matches_paths(&args["ImagePaths"]))
+            {
+                return None;
+            }
+            found = true;
+        }
+        let options = params["options"].as_array()?;
+        let option = options.iter().find(|o| o["kind"] == "allow_once")?;
+        let id = option["optionId"].as_str()?;
+        if !found || id.is_empty() || options.iter().filter(|o| o["optionId"] == id).count() != 1 {
+            return None;
+        }
+        self.id = check.id;
+        self.permission_granted = true;
+        Some(json!({"outcome":"selected","optionId":id}))
+    }
+
     fn observe(&mut self, update: &Value) -> Result<(), String> {
+        if matches!(update["status"].as_str(), Some("failed" | "cancelled")) {
+            return Err("Antigravity image tool failed or was cancelled".into());
+        }
         let id = update["toolCallId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -51,7 +135,7 @@ impl ImageTool {
                 if args[key].is_null() {
                     continue;
                 }
-                if args[key].as_str() != Some(&self.image_name) {
+                if !args[key].as_str().is_some_and(|v| self.matches_name(v)) {
                     return Err("Antigravity image tool requested unexpected arguments".into());
                 }
                 named = true;
@@ -60,7 +144,7 @@ impl ImageTool {
                 if args[key].is_null() {
                     continue;
                 }
-                if args[key] != json!(self.reference.as_slice()) {
+                if !self.matches_paths(&args[key]) {
                     return Err("Antigravity image tool requested unexpected arguments".into());
                 }
                 confirmed = true;
@@ -83,6 +167,49 @@ impl ImageTool {
         }
         Ok(())
     }
+}
+
+// Convert known provider errors into the same backoff signals as Rig.
+// Never pass through raw ACP errors: they can include private prompt fragments.
+fn provider_status(error: &Value) -> Option<i64> {
+    for info in [&error["data"]["error"], &error["data"], error] {
+        if let Some(n @ (429 | 500..=599)) = info["code"].as_i64() {
+            return Some(n);
+        }
+        let message = info["message"].as_str().unwrap_or_default();
+        let status = info["status"].as_str().unwrap_or_default();
+        if status == "RESOURCE_EXHAUSTED"
+            || message.contains("RESOURCE_EXHAUSTED")
+            || message.contains("429 Too Many Requests")
+        {
+            return Some(429);
+        }
+        if matches!(status, "UNAVAILABLE" | "INTERNAL" | "DEADLINE_EXCEEDED") {
+            return Some(503);
+        }
+        for code in [429, 500, 502, 503, 504] {
+            if message.contains(&format!("HTTP {code}")) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn acp_provider_failure_signals() {
+    assert_eq!(
+        provider_status(&json!({"code":-32603,"message":"RESOURCE_EXHAUSTED"})),
+        Some(429)
+    );
+    assert_eq!(
+        provider_status(&json!({"data":{"error":{"code":503}}})),
+        Some(503)
+    );
+    assert_eq!(
+        provider_status(&json!({"code":-32602,"message":"invalid params"})),
+        None
+    );
 }
 
 impl Client {
@@ -109,19 +236,25 @@ impl Client {
     ) -> Result<String, String> {
         let (id, _) = self.model_session(cwd, has_api_key, false, model).await?;
         self.image_tool = Some(ImageTool {
+            requested: prompt.clone(),
+            permission_granted: false,
             image_name: image_name.into(),
             reference,
             reference_seen: false,
             id: None,
             completed: false,
         });
-        self.request(
-            "session/prompt",
-            json!({"sessionId":id,"prompt":[prompt]}),
-            Some(&id),
-            &mut ModelStep::default(),
-        )
-        .await?;
+        let stop = self
+            .request(
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[super::text_part(&prompt.to_string())]}),
+                Some(&id),
+                &mut ModelStep::default(),
+            )
+            .await?;
+        if stop["stopReason"] != "end_turn" {
+            return Err("Antigravity drawing stopped before completion".into());
+        }
         if !self.image_tool.as_ref().is_some_and(|tool| tool.completed) {
             return Err("Antigravity did not complete its image tool".into());
         }
@@ -305,6 +438,9 @@ impl Client {
                     if code == -32000 {
                         return Err(AUTH_REQUIRED.into());
                     }
+                    if let Some(status) = provider_status(error) {
+                        return Err(format!("Google ACP {method} failed (HTTP {status})"));
+                    }
                     return Err(format!("Google ACP {method} failed (RPC {code})"));
                 }
                 return message
@@ -324,7 +460,20 @@ impl Client {
     ) -> Result<(), String> {
         if let Some(id) = message.get("id") {
             let reply = if method == "session/request_permission" {
-                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+                let params = &message["params"];
+                let outcome = self
+                    .image_tool
+                    .as_mut()
+                    .filter(|_| session.is_some() && params["sessionId"].as_str() == session)
+                    .and_then(|tool| tool.allow_once(params))
+                    .unwrap_or_else(|| {
+                        tracing::warn!(
+                            event = "model.acp_permission_denied",
+                            drawing = self.image_tool.is_some()
+                        );
+                        json!({"outcome":"cancelled"})
+                    });
+                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
             } else {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method unavailable"}})
             };
@@ -428,6 +577,8 @@ mod tests {
     #[test]
     fn agy_reference_confirmation_checks_both_copies_and_partial_updates() {
         let tool = || ImageTool {
+            requested: json!({"Prompt":"edit","AspectRatio":"1:1"}),
+            permission_granted: false,
             image_name: "kira_test".into(),
             reference: Some("/input/reference.png".into()),
             reference_seen: false,
@@ -468,6 +619,25 @@ mod tests {
                 .observe(&json!({"toolCallId":"other","status":"completed"}))
                 .is_err()
         );
+        let mut permission = json!({"toolCall":{"toolCallId":"draw","name":"generate_image",
+             "rawInput":{"ImageName":"kira_test.PNG","ImagePaths":["./input/reference.png"],"Prompt":"edit","AspectRatio":"1:1"}},
+             "options":[{"kind":"allow_once","optionId":"yes"}]});
+        let mut grant = tool();
+        assert_eq!(grant.allow_once(&permission).unwrap()["optionId"], "yes");
+        assert!(!grant.reference_seen);
+        assert!(grant.allow_once(&permission).is_none());
+        grant.observe(&permission["toolCall"]).unwrap();
+        assert!(grant.reference_seen);
+        assert!(
+            grant
+                .observe(&json!({"toolCallId":"draw","status":"failed"}))
+                .is_err()
+        );
+        permission["toolCall"]["name"] = json!("shell");
+        assert!(tool().allow_once(&permission).is_none());
+        permission["toolCall"]["name"] = json!("generate_image");
+        permission["toolCall"]["rawInput"]["ImagePaths"] = json!(["../input/reference.png"]);
+        assert!(tool().allow_once(&permission).is_none());
         let mut other = update;
         other["name"] = json!("different_tool");
         assert!(tool().observe(&other).is_err());
