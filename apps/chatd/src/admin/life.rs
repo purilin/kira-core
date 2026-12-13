@@ -20,7 +20,8 @@ pub(super) async fn get(
     Query(q): Query<DateQuery>,
 ) -> ApiResponse {
     let zone = zone(&state);
-    let (today, clock) = local(now_ms(), &zone);
+    let now = now_ms();
+    let (today, clock) = local(now, &zone);
     let date = target_date(q.day.as_deref().unwrap_or("today"), today)
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "bad_date"))?;
     let (revision, routine) = state.inbox.routine().await.map_err(ApiError::internal)?;
@@ -38,8 +39,18 @@ pub(super) async fn get(
         .as_ref()
         .filter(|_| routine.enabled && date == today)
         .map(|d| d.current_slot(&clock));
+    let global = state.active.borrow().0.memory.cross_conversation_search;
+    let recent = if let Some(d) = day.as_ref().filter(|_| global && current_slot.is_some()) {
+        state
+            .inbox
+            .schedule_activity(d, now, &zone)
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        None
+    };
     Ok(Json(
-        json!({"timeline":timeline,"zone":zone,"today":today.to_string(),"clock":clock,"selected":date.to_string(),"day":day,"current_slot":current_slot,"revision":revision,"routine":routine,"defaults":Routine::default()}),
+        json!({"recent_activity":recent,"timeline":timeline,"zone":zone,"today":today.to_string(),"clock":clock,"selected":date.to_string(),"day":day,"current_slot":current_slot,"revision":revision,"routine":routine,"defaults":Routine::default()}),
     ))
 }
 fn saved(changed: bool) -> ApiResponse {

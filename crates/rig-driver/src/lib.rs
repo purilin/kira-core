@@ -229,7 +229,7 @@ impl RigDriver {
         input: &rig_core::serde_json::Value,
     ) -> Result<Vec<(usize, usize)>, String> {
         let prompt = format!(
-            "{}\n选择符合人格、适当延续昨天兴趣又有变化的今日虚拟活动。只从 candidates 的 choices 中挑选。只输出 JSON 数组 [[slot,从0开始的选项下标],...]，不要工具、文字或其他人的信息。",
+            "{}\n选择符合人格、适当延续昨天兴趣又有变化的今日虚拟活动。若有 signals，related_choices 是近期活动或反复出现的话题对应的 [时段,选项]，可自然延续。commitment_slots 有约定，宜留出空闲。只从 candidates 的 choices 中挑选。只输出 JSON 数组 [[slot,从0开始的选项下标],...]，不要工具、文字或其他人的信息。",
             self.persona
         );
         let request = rig_core::completion::CompletionRequest::new(

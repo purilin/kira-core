@@ -1,4 +1,5 @@
 //! A shared fictional routine. Calendar entries never count as successful actions.
+mod continuity;
 mod planner;
 use super::Inbox;
 use crate::{context::HistoryItem, model::resolve_timezone};
@@ -332,11 +333,29 @@ impl Inbox {
         Ok(self.life_day(date, date).await?.map(|d| (d, clock)))
     }
 
-    pub(crate) async fn life_context(&self, ms: i64, zone: &str) -> Option<HistoryItem> {
+    pub(crate) async fn life_context(
+        &self,
+        ms: i64,
+        zone: &str,
+        global: bool,
+        deps: &mut super::MemoryDependencies,
+    ) -> Option<HistoryItem> {
         match self.life_now(ms, zone).await {
             Ok(Some((day, clock))) => Some(HistoryItem {
                 role: "daily_schedule",
-                content: day.brief(&clock),
+                content: {
+                    let mut value = day.brief(&clock);
+                    if global {
+                        match self.activity_context(&day, ms, zone, deps).await {
+                            Ok(Some(hint)) => value["recent_activity"] = hint,
+                            Ok(None) => (),
+                            Err(err) => {
+                                tracing::warn!(event="schedule.activity_unavailable",error=%err)
+                            }
+                        }
+                    }
+                    value
+                },
             }),
             Ok(None) => None,
             Err(e) => {

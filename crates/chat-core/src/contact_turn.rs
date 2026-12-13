@@ -31,6 +31,16 @@ pub async fn run_contact_with_media(
     claim: ContactClaim,
     caps: ReplyCapabilities,
 ) -> Result<TurnOutcome, String> {
+    run_contact_with_context(inbox, driver, claim, caps, false).await
+}
+
+pub async fn run_contact_with_context(
+    inbox: &Inbox,
+    driver: &impl ModelDriver,
+    claim: ContactClaim,
+    caps: ReplyCapabilities,
+    global_memory: bool,
+) -> Result<TurnOutcome, String> {
     let trigger = &claim.trigger;
     let scope = Scope {
         client_id: trigger.client_id.clone(),
@@ -72,7 +82,11 @@ pub async fn run_contact_with_media(
                 .map_err(|error| error.to_string())?,
         );
     }
-    memory.extend(inbox.life_context(now, driver.timezone()).await);
+    memory.extend(
+        inbox
+            .life_context(now, driver.timezone(), global_memory, &mut dependencies)
+            .await,
+    );
     let topic = claim
         .thought
         .as_deref()

@@ -103,11 +103,17 @@ async fn maintain_once(
                 .is_ok_and(|(_, r)| r.enabled && r.autonomous)
             && let Ok(driver) =
                 RigDriver::from_settings_with_google_auth(&config.model, auth.clone())
-            && let Some(request) = inbox
+            && let Some(mut request) = inbox
                 .claim_planning(now_ms, zone, &now.date().to_string(), &config.budget)
                 .await
                 .map_err(|e| e.to_string())?
         {
+            if config.memory.cross_conversation_search {
+                match inbox.planning_signals(&request, now_ms, zone).await {
+                    Ok(signals) => request.input["signals"] = signals,
+                    Err(e) => tracing::warn!(event="schedule.signals_unavailable",error=%e),
+                }
+            }
             let choices = driver
                 .with_persona(&config.persona.system_prompt)
                 .plan_day(&request.input)
@@ -451,8 +457,14 @@ async fn check_contacts(
                     turn_id = claim.turn_id()
                 );
                 let caps = tools.reply_capabilities(&follow.scope, &[]).await;
-                return chat_core::contact_turn::run_contact_with_media(inbox, driver, claim, caps)
-                    .await;
+                return chat_core::contact_turn::run_contact_with_context(
+                    inbox,
+                    driver,
+                    claim,
+                    caps,
+                    config.memory.cross_conversation_search,
+                )
+                .await;
             }
         }
     }
@@ -498,8 +510,14 @@ async fn check_contacts(
         {
             tracing::info!(event = "contact.claimed", turn_id = claim.turn_id());
             let caps = tools.reply_capabilities(&route.scope, &[]).await;
-            return chat_core::contact_turn::run_contact_with_media(inbox, driver, claim, caps)
-                .await;
+            return chat_core::contact_turn::run_contact_with_context(
+                inbox,
+                driver,
+                claim,
+                caps,
+                config.memory.cross_conversation_search,
+            )
+            .await;
         }
     }
     Ok(outcome)

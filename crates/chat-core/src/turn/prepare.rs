@@ -249,13 +249,11 @@ pub(super) async fn build(
     }
     let mut linked_thought = None;
     let mut catalog = catalog_for.for_turn(&origin, &unread).await?;
-    if private_context
-        && !proactive
-        && catalog.tools.iter().any(|tool| {
-            tool.target.client_id == crate::inbox::GLOBAL_MEMORY_TARGET
-                && tool.spec.id == crate::inbox::GLOBAL_MEMORY_TOOL
-        })
-    {
+    let global_memory = catalog.tools.iter().any(|tool| {
+        tool.target.client_id == crate::inbox::GLOBAL_MEMORY_TARGET
+            && tool.spec.id == crate::inbox::GLOBAL_MEMORY_TOOL
+    });
+    if private_context && !proactive && global_memory {
         recent.extend(
             inbox
                 .current_self_state(pending.seq, now, &timezone, &mut memory_dependencies)
@@ -302,7 +300,9 @@ pub(super) async fn build(
         replies.context(&mut recent);
     }
     let life = if catalog_for.daily_life() {
-        inbox.life_context(now, &timezone).await
+        inbox
+            .life_context(now, &timezone, global_memory, &mut memory_dependencies)
+            .await
     } else {
         None
     };

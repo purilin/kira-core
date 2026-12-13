@@ -1,0 +1,203 @@
+//! Ephemeral continuity, derived at read time. No platform, user, prompt or URL
+//! is copied into a calendar entry or the planner's input.
+use super::*;
+use crate::inbox::MemoryDependencies;
+
+const WINDOW: i64 = 15 * 60_000;
+
+impl Inbox {
+    pub async fn schedule_activity(
+        &self,
+        day: &Day,
+        ms: i64,
+        zone: &str,
+    ) -> Result<Option<Value>, Error> {
+        self.activity_context(day, ms, zone, &mut MemoryDependencies::default())
+            .await
+    }
+
+    pub(super) async fn activity_context(
+        &self,
+        day: &Day,
+        ms: i64,
+        zone: &str,
+        deps: &mut MemoryDependencies,
+    ) -> Result<Option<Value>, Error> {
+        let (date, clock) = local(ms, zone);
+        let entry = &day.plan[day.index(&clock)];
+        if day.day != date.to_string()
+            || entry.edited
+            || matches!(entry.slot.mode, Mode::Sleep | Mode::Meal)
+        {
+            return Ok(None);
+        }
+        // Only successful actions with a safe, fixed description. Do not treat
+        // ordinary sends as interruptions or every conversation becomes "chatting".
+        let row: Option<(i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT id,turn_id,at_ms,kind FROM experience_activity WHERE at_ms>? AND at_ms<=?
+           AND kind IN ('web_search','web_fetch','image_generate','published','commented')
+           ORDER BY at_ms DESC,id DESC LIMIT 1",
+        )
+        .bind(ms - WINDOW)
+        .bind(ms)
+        .fetch_optional(&self.0)
+        .await?;
+        let Some((id, turn, at, kind)) = row else {
+            return Ok(None);
+        };
+        let (when, time) = local(at, zone);
+        if when != date || time < entry.slot.start {
+            return Ok(None);
+        }
+        let activity = match kind.as_str() {
+            "web_search" => "刚查过资料",
+            "web_fetch" => "刚看过网页",
+            "image_generate" => "刚画完图",
+            "published" => "刚发过动态",
+            "commented" => "刚回过评论",
+            _ => return Ok(None),
+        };
+        if id > 0 {
+            deps.self_activity.push(id)
+        }
+        deps.global_events.push(turn);
+        Ok(Some(
+            json!({"activity":activity,"time":time,"minutes_ago":(ms-at)/60_000}),
+        ))
+    }
+
+    // Optional, once per planning round. Only indexes into the already approved
+    // menu are returned, including for topics mentioned in shareable messages.
+    pub async fn planning_signals(
+        &self,
+        request: &Planning,
+        ms: i64,
+        zone: &str,
+    ) -> Result<Value, Error> {
+        let since = ms - 86_400_000;
+        let mut topics = self.recent_activity_terms(since, ms).await?;
+        let tools: Vec<String> = sqlx::query_scalar(
+            "SELECT kind FROM experience_activity
+             WHERE at_ms BETWEEN ? AND ? AND kind IN ('image_generate','web_fetch','web_search')
+             ORDER BY at_ms DESC,id DESC LIMIT 12",
+        )
+        .bind(since)
+        .bind(ms)
+        .fetch_all(&self.0)
+        .await?;
+        for tool in tools {
+            let words: &[&str] = if tool == "image_generate" {
+                &["画画", "绘画", "插画", "画稿", "灵感"]
+            } else {
+                &["阅读", "查资料", "读书", "学点"]
+            };
+            topics.extend(words.iter().map(|v| v.to_string()));
+        }
+        let due:Vec<i64>=sqlx::query_scalar("SELECT f.due_ms FROM direct_follow_ups f
+           JOIN searchable_memory_events e ON e.seq=f.source_seq
+           WHERE f.state='open' AND f.due_ms BETWEEN ? AND ? AND f.expires_ms>? ORDER BY f.due_ms LIMIT 16")
+           .bind(ms).bind(ms+86_400_000).bind(ms).fetch_all(&self.0).await?;
+        let mut reserved = std::collections::BTreeSet::new();
+        for time in due {
+            let (date, clock) = local(time, zone);
+            if date.to_string() == request.day.day {
+                reserved.insert(request.day.index(&clock));
+            }
+        }
+        let mut related = Vec::new();
+        for slot in request.input["candidates"].as_array().into_iter().flatten() {
+            for (i, text) in slot["choices"].as_array().into_iter().flatten().enumerate() {
+                let choice = text.as_str().unwrap_or_default().to_lowercase();
+                if topics.iter().any(|term| choice.contains(term)) {
+                    related.push(json!([slot["slot"], i]))
+                }
+            }
+        }
+        Ok(json!({"related_choices":related,"commitment_slots":reserved}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Budget;
+    #[tokio::test]
+    async fn receipts_summarize_without_parameters_and_expire_or_disappear_on_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&tmp.path().join("db")).await.unwrap();
+        let now =
+            Timestamp::now().as_millisecond().div_euclid(86_400_000) * 86_400_000 + 9 * 3_600_000;
+        let (today, clock) = local(now, "UTC");
+        let (rev, mut settings) = db.routine().await.unwrap();
+        settings.autonomous = true;
+        settings.jitter = 0;
+        assert!(
+            db.save_routine(rev, &settings, today, &clock)
+                .await
+                .unwrap()
+        );
+        let event=serde_json::from_value(json!({"kind":"message","account":"bot","conversation":"dm","actor":"someone","external_event_id":"1","conversation_kind":"direct","content":{"text":"private"}})).unwrap();
+        let seq = db.publish("test", &event).await.unwrap().seq;
+        sqlx::query("INSERT INTO actions(event_seq,step_no,ordinal,payload,status,completed_ms) VALUES (?,0,0,?,'succeeded',?),(?,0,1,?,'unknown',?)")
+            .bind(seq).bind(json!({"client_id":"host:image_generation","tool":"image_generate","arguments":{"prompt":"private"}}).to_string()).bind(now-1)
+            .bind(seq).bind(json!({"client_id":"host:web","tool":"web_fetch"}).to_string()).bind(now).execute(&db.0).await.unwrap();
+        let mut deps = MemoryDependencies::default();
+        let base = db
+            .life_context(now, "UTC", false, &mut deps)
+            .await
+            .unwrap()
+            .content;
+        assert!(base.get("recent_activity").is_none());
+        assert!(deps.global_events.is_empty());
+        let data = db
+            .life_context(now, "UTC", true, &mut deps)
+            .await
+            .unwrap()
+            .content;
+        assert_eq!(data["recent_activity"]["activity"], "刚画完图");
+        assert!(!data.to_string().contains("private"));
+        assert_eq!(deps.global_events, [seq]);
+        let day = db.life_now(now, "UTC").await.unwrap().unwrap().0;
+        assert!(
+            db.schedule_activity(&day, now + WINDOW, "UTC")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let plan = db
+            .claim_planning(
+                now,
+                "UTC",
+                "day",
+                &Budget {
+                    total_cloud_calls_per_day: 5,
+                    proactive_cloud_calls_per_day: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let signals = db.planning_signals(&plan, now, "UTC").await.unwrap();
+        assert!(
+            signals["related_choices"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([3, 0]))
+        );
+        assert!(!signals.to_string().contains("private"));
+        sqlx::query("INSERT INTO blocked_conversations VALUES ('test','bot','dm')")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        assert!(
+            db.schedule_activity(&day, now, "UTC")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.planning_signals(&plan, now, "UTC").await.unwrap()["related_choices"],
+            json!([])
+        );
+    }
+}

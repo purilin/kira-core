@@ -91,7 +91,7 @@ const lifePanel = (() => {
       }
       save("PUT",{revision:data.revision,routine:{enabled:enabled.checked,autonomous:autonomous.checked,jitter:Number(jitter.value),slots}});
     };
-    form.append(options,el("p","","自主规划每日最多用一次普通模型额度，只挑选后续活动。用 | 分隔候选，按起始时间自动排序。修改模板会更新今天和明天的安排。"),rows,actions);
+    form.append(options,el("p","","自主规划每日最多用一次普通模型额度，只挑选后续活动。开启跨会话记忆后，会参考近期兴趣和约定所在的时段。用 | 分隔候选，按起始时间自动排序。修改模板会更新今天和明天的安排。"),rows,actions);
     panel.append(form);
     return panel;
   }
@@ -108,6 +108,10 @@ const lifePanel = (() => {
     const label = {local:"本地安排",model:"自主规划",fallback:"保留本地安排"};
     card.append(controls,el("p","",data.zone + " · 现在 " + data.clock + " · " +
       (data.routine.enabled ? label[day?.planner] || "暂无日程" : "作息已停用")));
+    if (data.recent_activity) {
+      const {time,activity} = data.recent_activity;
+      card.append(el("p","",time+" · "+activity+"。仅影响当前时段的近况，最多保留 15 分钟。"));
+    }
     day?.plan.forEach((entry,i)=>{
       const active = i === data.current_slot;
       const row = el("div","life-item" + (active ? " live" : ""));

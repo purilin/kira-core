@@ -2,7 +2,7 @@ use super::*;
 use crate::config::Budget;
 
 pub struct Planning {
-    day: Day,
+    pub(super) day: Day,
     pub input: Value,
 }
 

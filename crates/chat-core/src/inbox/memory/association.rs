@@ -167,3 +167,44 @@ fn keywords(text: &str) -> std::collections::HashSet<String> {
         })
         .collect()
 }
+
+impl Inbox {
+    pub(in crate::inbox) async fn recent_activity_terms(
+        &self,
+        since: i64,
+        now: i64,
+    ) -> Result<HashSet<String>, sqlx::Error> {
+        let messages:Vec<String>=sqlx::query_scalar("WITH sample AS MATERIALIZED (
+           SELECT seq FROM events WHERE received_ms BETWEEN ? AND ? ORDER BY received_ms DESC LIMIT 96)
+           SELECT e.payload -> '$.content' FROM sample s CROSS JOIN shareable_recent_observations e ON e.seq=s.seq
+           WHERE e.payload -> '$.content' IS NOT NULL LIMIT 32")
+           .bind(since).bind(now).fetch_all(&self.0).await?;
+        if messages.len() < 2 {
+            return Ok(HashSet::new());
+        }
+        let labels = self.association_labels().await?;
+        let mut counts = std::collections::HashMap::new();
+        for raw in messages {
+            let Some(text) = serde_json::from_str(&raw)
+                .ok()
+                .and_then(|v| super::evidence_text(&v))
+            else {
+                continue;
+            };
+            let sample = text.chars().take(192).collect::<String>().to_lowercase();
+            let hits = labels
+                .iter()
+                .filter(|(_, a)| sample.contains(a))
+                .map(|(l, _)| l)
+                .collect::<HashSet<_>>();
+            for label in hits {
+                *counts.entry(label).or_insert(0) += 1;
+            }
+        }
+        Ok(labels
+            .iter()
+            .filter(|(l, _)| counts.get(l).is_some_and(|n| *n >= 2))
+            .map(|(_, a)| a.clone())
+            .collect())
+    }
+}
