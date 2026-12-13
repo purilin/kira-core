@@ -551,3 +551,25 @@ async fn local_read_grants_never_cross_a_conversation_or_authorize_writes() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn concurrent_first_use_of_search_index_keeps_all_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("first-use.db")).await.unwrap();
+    let mut jobs = tokio::task::JoinSet::new();
+    for n in 0..6 {
+        let db = db.clone();
+        jobs.spawn(async move {
+            let mut msg = event("bot");
+            for i in 0..16 {
+                msg.external_event_id = format!("m-{n}-{i}");
+                db.publish("client", &msg).await?;
+            }
+            Ok::<_, sqlx::Error>(())
+        });
+    }
+    while let Some(job) = jobs.join_next().await {
+        job.unwrap().unwrap();
+    }
+    assert_eq!(db.pending(100).await.unwrap().len(), 96);
+}

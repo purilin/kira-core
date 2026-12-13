@@ -233,7 +233,8 @@ impl Chatd {
 
     fn publish(&mut self, event: Value) {
         send_json(&mut self.socket, event);
-        assert_eq!(read_json(&mut self.socket)["type"], "receipt");
+        let ack = read_json(&mut self.socket);
+        assert_eq!(ack["type"], "receipt", "unexpected event response: {ack}");
     }
 
     fn media_requests(&mut self, count: usize) -> Vec<Value> {

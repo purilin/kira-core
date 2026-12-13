@@ -423,7 +423,9 @@ impl Inbox {
     pub async fn publish(&self, client_id: &str, event: &Event) -> Result<Receipt, sqlx::Error> {
         let payload =
             serde_json::to_string(event).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
-        let mut transaction = self.0.begin().await?;
+        // FTS5 can read its schema while preparing the first INSERT on a pooled
+        // connection. Reserve the writer first to avoid SQLITE_BUSY_SNAPSHOT.
+        let mut transaction = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let inserted = sqlx::query_scalar::<_, i64>(
             "INSERT INTO events(client_id, account, external_id, payload, received_ms) VALUES (?, ?, ?, ?, CAST(unixepoch('subsec') * 1000 AS INTEGER))              ON CONFLICT(client_id, account, external_id) DO NOTHING RETURNING seq",
         )

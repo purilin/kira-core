@@ -846,7 +846,10 @@ async fn handle_event(
         Ok(receipt) => {
             json!({"type":"receipt","seq":receipt.seq,"external_event_id":event.external_event_id})
         }
-        Err(_) => event_error("storage_unavailable", Some(&event.external_event_id)),
+        Err(error) => {
+            tracing::warn!(event="gateway.publish_failed",client_id=%client,%error);
+            event_error("storage_unavailable", Some(&event.external_event_id))
+        }
     }
 }
 
