@@ -383,11 +383,9 @@ impl Drawing {
             "2:3" => "1024x1536",
             _ => "1024x1024",
         };
-        let request = self
-            .http
-            .as_ref()
-            .ok_or("image_provider_not_configured")?
-            .post(url)
+        let client = self.http.as_ref().ok_or("image_provider_not_configured")?;
+        let request = client
+            .post(url.clone())
             .header(reqwest::header::AUTHORIZATION, key);
         let edit = reference.is_some();
         let request = if let Some(reference) = reference {
@@ -438,14 +436,11 @@ impl Drawing {
             body.extend_from_slice(&chunk);
         }
         let body: Value = serde_json::from_slice(&body).map_err(|_| "image_output_invalid")?;
-        if body["data"][0]["b64_json"].is_null()
-            && let Some(url) = body["data"][0]["url"].as_str()
-        {
-            return crate::web_fetch::generated_image(url, MAX_IMAGE_BYTES).await;
-        }
-        let encoded = body["data"][0]["b64_json"]
-            .as_str()
-            .ok_or("image_output_invalid")?;
+        let image = &body["data"][0];
+        let Some(encoded) = image["b64_json"].as_str().filter(|v| !v.is_empty()) else {
+            let link = image["url"].as_str().ok_or("image_output_invalid")?;
+            return download_image(client, &url, link).await;
+        };
         if encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
             return Err("image_output_too_large");
         }
@@ -459,9 +454,121 @@ impl Drawing {
     }
 }
 
+// Trust the configured origin only. A new GET carries no bearer key, and
+// the drawing client never follows redirects. Other hosts must be public.
+async fn download_image(
+    client: &reqwest::Client,
+    provider: &reqwest::Url,
+    link: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let url = if link.starts_with('/') && !link.starts_with("//") {
+        provider.join(link)
+    } else {
+        reqwest::Url::parse(link)
+    }
+    .map_err(|_| "image_url_denied")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("image_url_denied");
+    }
+    let mut response = if url.origin() == provider.origin() {
+        client
+            .get(url)
+            .header("Accept", "image/png,image/jpeg,image/webp")
+            .send()
+            .await
+            .map_err(|_| "image_download_failed")?
+    } else {
+        crate::web_fetch::public_image(link).await?
+    };
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("image_download_failed");
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_IMAGE_BYTES as u64)
+    {
+        return Err("image_output_too_large");
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "image_download_failed")?
+    {
+        if chunk.len() > MAX_IMAGE_BYTES - data.len() {
+            return Err("image_output_too_large");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn local_provider_can_return_absolute_or_relative_images_without_leaking_auth() {
+        use axum::{
+            Router,
+            http::{HeaderMap, header},
+            response::Redirect,
+            routing::{get, post},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let api = reqwest::Url::parse(&format!("{origin}/v1/images/generations")).unwrap();
+        let app = Router::new()
+            .route(
+                "/v1/images/generations",
+                post(
+                    |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                        assert_eq!(headers[header::AUTHORIZATION], "Bearer private");
+                        axum::Json(json!({"data":[{"url":body["prompt"],"b64_json":""}]}))
+                    },
+                ),
+            )
+            .route(
+                "/result",
+                get(|headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(header::AUTHORIZATION));
+                    "image bytes"
+                }),
+            )
+            .route(
+                "/redirect",
+                get(|| async { Redirect::temporary("/result") }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let drawing = Drawing::new(Arc::new(ModelCredentials::load(&dir.path().join("db"))));
+        for (link, expected) in [
+            (
+                format!("{origin}/result?sig=abc"),
+                Ok(b"image bytes".to_vec()),
+            ),
+            ("/result".into(), Ok(b"image bytes".to_vec())),
+            ("/redirect".into(), Err("image_download_failed")),
+            ("http://127.0.0.1:1/result".into(), Err("image_url_denied")),
+            (
+                origin.replace("http://", "http://user:pass@"),
+                Err("image_url_denied"),
+            ),
+        ] {
+            let result = drawing
+                .openai(
+                    api.clone(),
+                    "Bearer private".parse().unwrap(),
+                    "gpt-image-1",
+                    &link,
+                    "1:1",
+                    None,
+                )
+                .await;
+            assert_eq!(result, expected);
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn dalle_requests_base64_and_rejects_private_result_urls() {
         let app = axum::Router::new().route(

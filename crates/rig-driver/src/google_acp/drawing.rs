@@ -106,6 +106,20 @@ impl GoogleImageGenerator {
         } else {
             None
         };
+        let home = self
+            .0
+            .home
+            .clone()
+            .unwrap_or_else(|| path.clone())
+            .canonicalize()
+            .map_err(|_| "Antigravity drawing data directory unavailable")?;
+        // Resolve only existing, operator-configured output directories before
+        // spawning AGY. A link created by the child gets no extra access.
+        let dirs = ["antigravity-cli", "antigravity"].map(|app| {
+            let data = home.join(".gemini").join(app);
+            let output = output_directory(&data);
+            (data, output)
+        });
         let mut child = self
             .0
             .command(&path)
@@ -139,28 +153,25 @@ impl GoogleImageGenerator {
         {
             return Err("Invalid Antigravity drawing session ID".into());
         }
-        let home = self
-            .0
-            .home
-            .clone()
-            .unwrap_or_else(|| path.clone())
-            .canonicalize()
-            .map_err(|_| "Antigravity drawing data directory unavailable")?;
         let name = image_name.to_owned();
         tokio::task::spawn_blocking(move || {
             let _workspace = workspace;
             let mut roots = vec![(path, 0)];
-            for app in ["antigravity-cli", "antigravity"] {
-                let data_dir = home.join(".gemini").join(app);
+            for (data_dir, output) in dirs {
                 roots.push((data_dir.join("brain").join(&session), 2));
                 roots.push((data_dir.join("conversations").join(&session), 2));
-                roots.push((data_dir.join("generated_images"), 0));
+                roots.push((output, 0));
             }
             read_artifact(roots, &home, &name, limit)
         })
         .await
         .map_err(|_| "Antigravity drawing result unavailable")?
     }
+}
+
+fn output_directory(data_dir: &std::path::Path) -> PathBuf {
+    let output = data_dir.join("generated_images");
+    output.canonicalize().unwrap_or(output)
 }
 
 fn read_artifact(
@@ -261,6 +272,24 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn external_output_is_bound_before_the_agent_runs() {
+        use std::os::unix::fs::symlink;
+        let data = tempfile::tempdir().unwrap();
+        let card = tempfile::tempdir().unwrap();
+        let root = output_directory(data.path());
+        symlink(card.path(), &root).unwrap();
+        fs::write(card.path().join("kira_test.png"), b"external").unwrap();
+        let read = |root| read_artifact(vec![(root, 0)], data.path(), "kira_test", 10);
+        assert!(read(root.clone()).is_err());
+        let pinned = output_directory(data.path());
+        assert_eq!(read(pinned.clone()).unwrap(), b"external");
+        fs::remove_file(root).unwrap();
+        fs::remove_file(pinned.join("kira_test.png")).unwrap();
+        symlink("/dev/null", pinned.join("kira_test.png")).unwrap();
+        assert!(read(pinned).is_err());
+    }
+
+    #[test]
     fn large_image_directory_allows_aliases_inside_home_only() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("images");
@@ -331,7 +360,7 @@ mkdir -p"#,
         let native = edit
             .replace("image_name", "ImageName")
             .replace("image_paths", "ImagePaths");
-        let permission=native.replace("mkdir -p",r#"printf '%s\n' '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"draw-session","toolCall":{"name":"generate_image","toolCallId":"draw","rawInput":{"Prompt":"a blue heron","AspectRatio":"16:9","ImageName":"kira_asset.png","ImagePaths":["input/reference.png"]}},"options":[{"kind":"allow_always","optionId":"persist"},{"kind":"allow_once","optionId":"once"}]}}'
+        let permission=native.replace("mkdir -p",r#"printf '%s\n' '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"draw-session","toolCall":{"title":"Generating image","toolCallId":"draw","rawInput":{"prompt":"A blue heron, soft light.","style":"natural","image_name":"kira_asset.png","image_paths":["input/reference.png"]}},"options":[{"kind":"allow_always","optionId":"persist"},{"kind":"allow_once","optionId":"once"}]}}'
 read -r approval
 case "$approval" in *'"optionId":"once"'*) ;; *) exit 1 ;; esac
 mkdir -p"#);

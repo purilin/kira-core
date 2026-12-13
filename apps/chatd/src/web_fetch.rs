@@ -226,34 +226,16 @@ async fn request(url: &Url, accept: &str) -> Result<reqwest::Response, &'static 
         .map_err(|_| "request_failed")
 }
 
-// Provider URLs may contain temporary signatures. Use the same public DNS
-// policy as web fetch, without credentials, redirects or logging the URL.
-pub(crate) async fn generated_image(input: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+// Cross-origin image links use the same pinned DNS and no-redirect policy
+// as web pages. Never log the URL, which may contain a temporary signature.
+pub(crate) async fn public_image(input: &str) -> Result<reqwest::Response, &'static str> {
     if !input.starts_with("https://") {
         return Err("image_url_denied");
     }
     let url = parse(input).map_err(|_| "image_url_denied")?;
-    let mut response = request(&url, "image/png,image/jpeg,image/webp")
+    request(&url, "image/png,image/jpeg,image/webp")
         .await
-        .map_err(|_| "image_download_failed")?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err("image_download_failed");
-    }
-    if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err("image_output_too_large");
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "image_download_failed")?
-    {
-        if chunk.len() > limit - data.len() {
-            return Err("image_output_too_large");
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
+        .map_err(|_| "image_download_failed")
 }
 
 #[tokio::test]
@@ -264,10 +246,7 @@ async fn provider_urls_never_degrade_to_local_requests() {
         "https://host.local/file",
         "https://a:b@host.test/file",
     ] {
-        assert_eq!(
-            generated_image(url, 1024).await.unwrap_err(),
-            "image_url_denied"
-        );
+        assert_eq!(public_image(url).await.unwrap_err(), "image_url_denied");
     }
 }
 

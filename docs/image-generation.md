@@ -35,9 +35,11 @@ Core 的 `image_generate` 仍只要求 `prompt`。不带参考图时按原来的
 
 AGY 使用隔离的临时目录，调用 `generate_image` 时用 AGY 原生参数 `Prompt`、`ImageName`、`AspectRatio` 和可选的 `ImagePaths`。Core 核对 ACP 回传的 `rawInput` 和 `args`，也兼容 `image_paths`、`imagePaths`。改图时必须确认唯一的参考图路径，参数冲突或缺少确认时不保存结果。
 
-参考图路径允许使用临时目录中的 `input/reference.png` 等等价写法。绘图会话只在工具名称、调用 ID、提示、比例、图名与参考图均能核对时选择一次性授权。其他权限仍拒绝。结果目录允许指向 AGY 专用 HOME 内的软链接，文件软链接会跳过。每个候选目录单独限制为 16384 项。
+参考图路径允许使用临时目录中的 `input/reference.png` 等等价写法。一次性授权核对绘图工具、调用 ID、图名和参考图。AGY 润色提示词、调整画幅或添加风格字段不会导致拒绝。若授权请求省略了参数，Core 可沿用同一调用 ID 已核对过的绘图请求。其他工具和长期授权仍会被拒绝。
 
-OpenAI 兼容服务改图需支持 multipart 表单的 `image` 文件字段。DALL·E 2 和 3 优先请求 `b64_json`。只提供网址时，Core 仅从公网 HTTPS 域名的 443 端口下载，不跟随跳转，不发送 API Key，下载后仍校验图片大小、格式与像素。编辑失败时 Core 不会自动重试文生图。
+空间紧张时，可以在发起绘图前将 AGY 专用 HOME 下的 `.gemini/antigravity-cli/generated_images` 或 `.gemini/antigravity/generated_images` 链接到已挂载的 TF 卡目录。Core 在启动绘图子进程前确定该目录的实际位置，跳过图片文件本身的软链接。每个候选目录最多扫描 16384 项。
+
+OpenAI 兼容服务改图需支持 multipart 表单的 `image` 文件字段。DALL·E 2 和 3 优先请求 `b64_json`。只提供网址时，允许从与绘图 API 同协议、同主机和同端口的地址取图，也支持以 `/` 开头的站内路径。例如 `base_url = "http://192.168.1.20:3000/v1"` 可返回 `/images/result.png` 或 `http://192.168.1.20:3000/images/result.png`。其他来源仍须使用公网 HTTPS 域名的 443 端口。下载不跟随跳转，不发送 API Key，收到图片后仍校验大小、格式与像素。编辑失败时 Core 不会自动重试文生图。
 
 ## 权限与额度
 
