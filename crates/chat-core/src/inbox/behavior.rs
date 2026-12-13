@@ -84,10 +84,7 @@ impl Inbox {
         change: &Change,
         now: i64,
     ) -> Result<Value, Error> {
-        if !change.valid()
-            || (action.is_none()
-                && (change.notify || (change.kind == "research" && change.url.is_none())))
-        {
+        if !change.valid() || (action.is_none() && change.notify) {
             return Err(Error::Protocol("invalid_intent".into()));
         }
         let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
@@ -181,6 +178,32 @@ mod tests {
             ..Default::default()
         }
     }
+    #[tokio::test]
+    async fn research_retries_charge_once_per_lease_and_share_the_daily_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&tmp.path().join("db")).await.unwrap();
+        db.change_intent(None, &add("research"), 1).await.unwrap();
+        let first = db.claim_intent(2).await.unwrap().unwrap();
+        assert!(db.reserve_intent_search(&first, "day").await.unwrap());
+        assert!(!db.reserve_intent_search(&first, "day").await.unwrap());
+        db.finish_intent(&first, Progress::Retry("search_failed"), 3)
+            .await
+            .unwrap();
+        let next = db.claim_intent(6 * MINUTE).await.unwrap().unwrap();
+        assert!(!db.reserve_intent_search(&first, "later").await.unwrap());
+        assert!(db.reserve_intent_search(&next, "day").await.unwrap());
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<18)
+            INSERT INTO web_search_usage(intent_id,revision,utc_day) SELECT 100+i,1,'day' FROM n",
+        )
+        .execute(&db.0)
+        .await
+        .unwrap();
+        let last = db.claim_intent(12 * MINUTE).await.unwrap().unwrap();
+        assert!(!db.reserve_intent_search(&last, "day").await.unwrap());
+        assert!(db.reserve_intent_search(&last, "later").await.unwrap());
+    }
+
     #[tokio::test]
     async fn restart_resume_race_budget_and_interest_decay() {
         let tmp = tempfile::tempdir().unwrap();
@@ -281,6 +304,23 @@ mod tests {
         )
         .await
         .unwrap();
+        // An earlier intention awaiting its receipt must not block unrelated work.
+        db.change_intent(
+            None,
+            &Change {
+                title: "another task".into(),
+                ..add("create")
+            },
+            2,
+        )
+        .await
+        .unwrap();
+        let ready = db.claim_intent(2).await.unwrap().unwrap();
+        assert_eq!(ready.title, "another task");
+        db.finish_intent(&ready, Progress::Complete("done".into()), 2)
+            .await
+            .unwrap();
+        assert!(db.claim_intent(2).await.unwrap().is_none());
         sqlx::query("UPDATE actions SET status='succeeded'")
             .execute(&db.0)
             .await

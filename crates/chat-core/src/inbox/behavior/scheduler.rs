@@ -30,19 +30,26 @@ pub enum Progress {
 impl Inbox {
     /// One short lease, never a write transaction across external I/O.
     pub async fn claim_intent(&self, now: i64) -> Result<Option<Job>, Error> {
-        let eligible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM intentions WHERE status IN ('waiting','running') AND due_ms<=?)")
-        .bind(now).fetch_one(&self.0).await?;
-        if !eligible {
+        // An intent can be visible before its originating tool receipt commits.
+        // Skip unfinished receipts both on the cheap read and under the lease lock.
+        const NEXT: &str = "SELECT i.id FROM intentions i
+            WHERE i.status IN ('waiting','running') AND i.due_ms<=?
+            AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.action_id=i.action_id
+                            AND a.status IN ('pending','in_flight'))
+            ORDER BY i.due_ms,i.id LIMIT 1";
+        if sqlx::query_scalar::<_, i64>(NEXT)
+            .bind(now)
+            .fetch_optional(&self.0)
+            .await?
+            .is_none()
+        {
             return Ok(None);
         }
         let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
-        let row: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM intentions WHERE status IN ('waiting','running') AND due_ms<=?1
-      ORDER BY due_ms,id LIMIT 1",
-        )
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row: Option<i64> = sqlx::query_scalar(NEXT)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(id) = row else { return Ok(None) };
         let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM current_intentions i WHERE i.id=? AND
        (i.action_id IS NULL OR EXISTS(SELECT 1 FROM actions a WHERE a.action_id=i.action_id AND a.status='succeeded')))")
@@ -70,6 +77,17 @@ impl Inbox {
         let job = serde_json::from_str(&raw).map_err(|e| Error::Decode(Box::new(e)))?;
         tx.commit().await?;
         Ok(Some(job))
+    }
+
+    pub async fn reserve_intent_search(&self, job: &Job, day: &str) -> Result<bool, Error> {
+        let result=sqlx::query("INSERT INTO web_search_usage(intent_id,revision,utc_day)
+            SELECT i.id,i.revision,?3 FROM current_intentions i
+            WHERE i.id=?1 AND i.revision=?2 AND i.status='running' AND i.kind='research'
+            AND i.url IS NULL AND i.evidence IS NULL
+            AND (i.action_id IS NULL OR EXISTS(SELECT 1 FROM actions a WHERE a.action_id=i.action_id AND a.status='succeeded'))
+            AND (SELECT count(*) FROM web_search_usage WHERE utc_day=?3)<20
+            ON CONFLICT DO NOTHING").bind(job.id).bind(job.revision).bind(day).execute(&self.0).await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn reserve_intent_call(

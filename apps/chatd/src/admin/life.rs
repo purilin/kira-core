@@ -100,6 +100,7 @@ pub(super) async fn behavior(
     .map_err(ApiError::internal)?;
     let cfg = state.active.borrow();
     data["enabled"] = json!(cfg.0.tools.background_tasks);
+    data["search"] = json!(cfg.0.tools.web_search_enabled && state.models.search().is_some());
     data["network"] = json!(cfg.0.tools.web_browse && cfg.0.tools.web_fetch_enabled);
     data["allowance"] = json!(cfg.0.budget.proactive_cloud_calls_per_day);
     data["total_limit"] = json!(cfg.0.budget.total_cloud_calls_per_day);

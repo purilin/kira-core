@@ -9,7 +9,7 @@ function behaviorPanel(zone) {
   const why={created:"已加入",started:"获得空闲时间",recovered:"中断后恢复",completed:"已完成",pause:"手动暂停",resume:"恢复执行",cancel:"手动取消",
     authorization:"需要重新授权或平台上线",budget:"为交谈保留额度，稍后再试",declined:"模型选择暂不处理",timeout:"等待超时",busy:"优先处理对话",
     collected:"资料已保存",baseline:"首次快照",unchanged:"没有变化",changed:"发现更新",web_disabled:"需要开启网页访问和自主浏览",
-    fetch_failed:"无法读取来源",search_failed:"搜索失败或额度不足",model_unavailable:"模型尚未配置",model_failed:"模型请求失败",search_disabled:"需要配置搜索"};
+    fetch_failed:"无法读取来源",search_failed:"搜索暂时失败，最多尝试三次",search_limit:"今日搜索额度已用完，稍后再检查",search_unauthorized:"请检查搜索服务密钥",model_unavailable:"模型尚未配置",model_failed:"模型请求失败",search_disabled:"需要配置搜索"};
   const clock=ms=>new Date(ms).toLocaleString("zh-CN",{timeZone:zone==="system"?undefined:zone,month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});
   const write=state.config?.can_write;
   const tiny=(name,fn)=>button(name,"secondary small",fn);
@@ -52,17 +52,22 @@ function behaviorPanel(zone) {
     url.type="url";url.placeholder="https://";url.maxLength=1024;url.pattern="https://.+";
     field("方式",type);field("主题",name);field("延后分钟",delay);
     const source=field("公共网址",url),repeat=field("检查间隔（分钟）",interval);
+    const researchNote=el("p","prompt-note",data.search
+      ? "网址可选。留空时，主题会发送给网页搜索服务，计入每日搜索额度。"
+      : "当前无法搜索。请指定网址，或先在网页访问设置里开启搜索并保存密钥。");
+    form.append(researchNote);
     type.onchange=()=>{
+      researchNote.hidden=type.value!=="research";
       repeat.hidden=interval.disabled=!["watch","feed"].includes(type.value);
       source.hidden=url.disabled=repeat.hidden && type.value!=="research";
-      url.required=!url.disabled;
+      url.required=!url.disabled && (type.value!=="research" || !data.search);
     };type.onchange();
     const save=el("button","button primary small","添加计划");
     form.append(save);
     form.onsubmit=e=>{
       e.preventDefault();
       const item={op:"add",kind:type.value,title:name.value.trim(),delay_minutes:Number(delay.value)};
-      if(!url.disabled)item.url=url.value.trim();
+      if(!url.disabled && url.value.trim())item.url=url.value.trim();
       if(!interval.disabled)item.interval_minutes=Number(interval.value);
       change(item);
     };

@@ -36,6 +36,11 @@ struct Hit {
     description: Option<String>,
 }
 
+pub enum SearchSource<'a> {
+    Action(i64),
+    Research(&'a chat_core::inbox::behavior::Job),
+}
+
 impl WebSearch {
     pub(crate) fn new(saved: Option<String>) -> Option<Self> {
         let stored = saved.is_some();
@@ -62,7 +67,12 @@ impl WebSearch {
         })
     }
 
-    pub async fn run(&self, inbox: &chat_core::inbox::Inbox, id: i64, query: &str) -> ActionStatus {
+    pub async fn run(
+        &self,
+        inbox: &chat_core::inbox::Inbox,
+        source: SearchSource<'_>,
+        query: &str,
+    ) -> ActionStatus {
         let reject = |code| ActionStatus::RejectedWith(json!({"code":code}));
         if let Some((_, data)) = self
             .cache
@@ -77,7 +87,11 @@ impl WebSearch {
             return reject("search_unavailable");
         }
         let day = time::OffsetDateTime::now_utc().date().to_string();
-        match inbox.reserve_search(id, &day).await {
+        let reservation = match source {
+            SearchSource::Action(id) => inbox.reserve_search(id, &day).await,
+            SearchSource::Research(job) => inbox.reserve_intent_search(job, &day).await,
+        };
+        match reservation {
             Ok(true) => {}
             Ok(false) => return reject("search_limit"),
             Err(_) => return reject("search_storage"),

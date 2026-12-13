@@ -30,6 +30,31 @@ pub(super) async fn legacy_pool(path: &Path, version: usize) -> SqlitePool {
     pool
 }
 
+#[tokio::test]
+async fn v48_search_charge_survives_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v48.db");
+    let old = legacy_pool(&path, 48).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO events(seq,client_id,account,external_id,payload)
+      VALUES(1,'client','bot','msg','{"conversation":"dm","kind":"message"}');
+      INSERT INTO actions(action_id,event_seq,step_no,ordinal,payload,status)
+      VALUES(1,1,1,0,'{"tool":"web_search"}','succeeded');
+      INSERT INTO web_search_usage VALUES(1,'2026-12-13');"#,
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+    let inbox = Inbox::open(&path).await.unwrap();
+    let row: (i64, String) =
+        sqlx::query_as("SELECT action_id,utc_day FROM web_search_usage WHERE intent_id IS NULL")
+            .fetch_one(&inbox.0)
+            .await
+            .unwrap();
+    assert_eq!(row, (1, "2026-12-13".into()));
+}
+
 async fn invalid_sources(pool: &SqlitePool) -> Vec<i64> {
     sqlx::query_scalar("SELECT seq FROM invalidated_image_sources ORDER BY seq")
         .fetch_all(pool)

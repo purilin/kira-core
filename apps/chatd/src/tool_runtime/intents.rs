@@ -156,12 +156,28 @@ impl ToolRuntime {
         }
         let day = time::OffsetDateTime::now_utc().date().to_string();
         if job.kind == "research" && job.evidence.is_none() {
-            let (Some(search), Some(action)) = (self.credentials.search(), &job.action) else {
+            if !cfg.tools.web_search_enabled {
+                return Progress::Pause("search_disabled");
+            }
+            let Some(search) = self.credentials.search() else {
                 return Progress::Pause("search_disabled");
             };
-            return match search.run(&self.inbox, action.action_id, &job.title).await {
+            return match search
+                .run(
+                    &self.inbox,
+                    crate::web_search::SearchSource::Research(job),
+                    &job.title,
+                )
+                .await
+            {
                 ActionStatus::SucceededWith(data) => Progress::Evidence(data.to_string()),
-                _ => Progress::Pause("search_failed"),
+                ActionStatus::RejectedWith(data) if data["code"] == "search_limit" => {
+                    Progress::Defer("search_limit")
+                }
+                ActionStatus::RejectedWith(data) if data["code"] == "search_unauthorized" => {
+                    Progress::Pause("search_unauthorized")
+                }
+                _ => Progress::Retry("search_failed"),
             };
         }
         let Some(driver) = active.driver.as_deref() else {

@@ -99,7 +99,13 @@ impl ToolRuntime {
             if query.is_empty() {
                 return ActionStatus::Rejected;
             }
-            search.run(&self.inbox, action.action_id, query).await
+            search
+                .run(
+                    &self.inbox,
+                    crate::web_search::SearchSource::Action(action.action_id),
+                    query,
+                )
+                .await
         } else if action.client_id == "host:status" {
             if action.effect != Some(EffectKind::Read)
                 || action.tool.as_deref() != Some("runtime_status")
