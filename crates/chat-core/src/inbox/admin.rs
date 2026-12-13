@@ -131,26 +131,50 @@ impl Inbox {
         time: [Option<i64>; 2],
     ) -> Result<Value, sqlx::Error> {
         let limit = limit.clamp(1, 100) as usize;
-        let rows: Vec<TurnSummaryRow> = sqlx::query_as(
+        // Keep optional predicates out of the SQL when absent. In particular,
+        // SQLite cannot seek events_scope through an (? IS NULL OR ...) guard.
+        let mut filters = String::new();
+        for (present, predicate) in [
+            (before.is_some(), " AND t.event_seq < ?1"),
+            (
+                platform.is_some(),
+                " AND (instr(lower(coalesce(c.label,e.client_id)),lower(?2))>0 OR e.client_id=?2)",
+            ),
+            (
+                conversation.is_some(),
+                " AND instr(lower(json_extract(e.payload,'$.conversation')),lower(?3))>0",
+            ),
+            (scope[0].is_some(), " AND e.client_id=?4"),
+            (scope[1].is_some(), " AND e.account=?5"),
+            (
+                scope[2].is_some(),
+                " AND json_extract(e.payload,'$.conversation')=?6",
+            ),
+            (time[0].is_some(), " AND e.received_ms>=?7"),
+            (time[1].is_some(), " AND e.received_ms<?8"),
+        ] {
+            if present {
+                filters.push_str(predicate);
+            }
+        }
+        let order = if scope.iter().all(Option::is_some) {
+            "e.seq"
+        } else {
+            "t.event_seq"
+        };
+        let rows: Vec<TurnSummaryRow> = sqlx::query_as(&format!(
             "SELECT t.event_seq,e.received_ms,t.outcome,t.input_tokens,t.output_tokens,
                     coalesce(c.label,e.client_id),e.account,coalesce(json_extract(e.payload,'$.conversation'),''),
                     e.payload ->> '$.conversation_title', first.read_reason, first.delivery
              FROM turns t JOIN events e ON e.seq=t.event_seq LEFT JOIN clients c ON c.id=e.client_id
              LEFT JOIN turn_attempts first ON first.turn_id=t.event_seq AND first.attempt=1
-             WHERE (?1 IS NULL OR t.event_seq < ?1)
-               AND (?3 IS NULL OR instr(lower(coalesce(c.label,e.client_id)),lower(?3))>0
-                    OR e.client_id=?3)
-               AND (?4 IS NULL OR instr(lower(json_extract(e.payload,'$.conversation')),lower(?4))>0)
-               AND (?5 IS NULL OR e.client_id=?5) AND (?6 IS NULL OR e.account=?6)
-               AND (?7 IS NULL OR e.payload ->> '$.conversation'=?7)
-               AND (?8 IS NULL OR e.received_ms>=?8) AND (?9 IS NULL OR e.received_ms<?9)
-             ORDER BY t.event_seq DESC LIMIT ?2",
-        )
+             WHERE 1 {filters} ORDER BY {order} DESC LIMIT ?9",
+        ))
         .bind(before)
-        .bind((limit + 1) as i64)
         .bind(platform)
         .bind(conversation)
         .bind(scope[0]).bind(scope[1]).bind(scope[2]).bind(time[0]).bind(time[1])
+        .bind((limit + 1) as i64)
         .fetch_all(&self.0)
         .await?;
         let more = rows.len() > limit;

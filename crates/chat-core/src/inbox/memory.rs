@@ -388,7 +388,7 @@ impl Inbox {
         let count = sqlx::query(
             "INSERT INTO memory_identities(client_id,account,conversation,actor,person_id)
              SELECT ?1,?2,?3,?4,?5 WHERE EXISTS (
-               SELECT 1 FROM events e WHERE client_id=?1 AND account=?2 AND e.payload ->> '$.conversation'=?3
+               SELECT 1 FROM events e WHERE client_id=?1 AND account=?2 AND json_extract(e.payload,'$.conversation')=?3
                 AND e.payload ->> '$.actor'=?4 AND e.payload ->> '$.conversation_kind' IN ('direct','group')
                 AND e.payload ->> '$.kind'='message'
                 AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq))

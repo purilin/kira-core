@@ -145,10 +145,10 @@ impl Inbox {
         }
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM (SELECT 1 FROM events
-             WHERE client_id=?1 AND account=?2 AND payload ->> '$.conversation'=?3
+             WHERE client_id=?1 AND account=?2 AND json_extract(payload,'$.conversation')=?3
                 AND received_ms>?4 AND payload ->> '$.kind'='message'
                 AND payload ->> '$.hint'='background'
-                AND payload ->> '$.delivery' IS NOT 'immediate' LIMIT 30)",
+                AND payload ->> '$.delivery' IS NOT 'immediate' ORDER BY seq DESC LIMIT 30)",
         )
         .bind(client)
         .bind(account)

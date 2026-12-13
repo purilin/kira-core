@@ -189,11 +189,11 @@ impl Inbox {
         let (kind, source) = match filter.kind {
             AdminLibraryKind::Episode => ("episode",
                 "SELECT l.id,j.client_id,j.account,j.conversation,l.actor,l.topic,l.summary,l.created_ms,
-                    l.source_seqs,l.operator_revision,l.importance
+                    l.source_seqs,l.operator_revision,l.importance,NULL
                  FROM live_memory_episodes l JOIN memory_jobs j USING(job_id)"),
             AdminLibraryKind::Fact => ("fact",
                 "SELECT f.fact_id,f.client_id,f.account,f.conversation,f.actor,f.topic,f.value,
-                    f.valid_from_ms,json_array(f.source_seq),f.operator_revision,NULL
+                    f.valid_from_ms,json_array(f.source_seq),f.operator_revision,NULL,NULL
                  FROM memory_facts f CROSS JOIN searchable_memory_events e ON e.seq=f.source_seq
                  WHERE f.value<>'' AND f.ended_ms IS NULL
                    AND (f.valid_until_ms IS NULL OR f.valid_until_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))"),
@@ -205,13 +205,38 @@ impl Inbox {
                         CASE WHEN part.value ->> 'type'='text' THEN part.value ->> 'text' END END,' ')
                         FROM json_each(e.payload,'$.content.parts') part WHERE part.key<32) END,
                         e.payload ->> '$.content.text',e.payload ->> '$.content.summary',''),
-                    e.received_ms,json_array(e.seq),0,NULL
+                    e.received_ms,json_array(e.seq),0,NULL,e.payload
                  FROM searchable_memory_events e
                  WHERE e.payload ->> '$.kind' IN ('message','message.edit','interaction')"),
         };
+        let mut predicates = String::new();
+        // The library searches "kind body". An exact phrase without a space
+        // must occur wholly in the body unless it matches a kind itself.
+        let mut pattern = None;
+        if matches!(filter.kind, AdminLibraryKind::History)
+            && let Some(term) = filter.query.as_deref()
+            && !term.contains(' ')
+            && !term.is_empty()
+        {
+            let lower = term.to_ascii_lowercase();
+            if !["message.edit", "interaction"]
+                .iter()
+                .any(|kind| kind.contains(&lower))
+            {
+                pattern = super::lookup::trigrams(&lower);
+                if pattern.is_some() {
+                    predicates.push_str(" AND e.id IN (SELECT rowid FROM history_fts WHERE rowid>0 AND history_fts MATCH ?6)");
+                } else {
+                    // Avoid materializing all matches for common 1–2 character
+                    // terms. Escaped JSON still needs the decoded comparison.
+                    predicates.push_str(
+                        " AND (instr(lower(e.raw),lower(?5))>0 OR instr(e.raw,char(92))>0)",
+                    );
+                }
+            }
+        }
         // Keep the expression index usable. Both client IDs and display labels
         // are accepted by this endpoint, including non-unique display labels.
-        let mut predicates = String::new();
         for (present, clause) in [
             (filter.cursor.is_some(), " AND e.id<?1"),
             (
@@ -230,14 +255,14 @@ impl Inbox {
             }
         }
         let rows: Vec<LibraryRow> = sqlx::query_as(&format!(
-            "WITH entries(id,client,account,room,actor,topic,body,at,sources,revision,importance) AS ({source})
+            "WITH entries(id,client,account,room,actor,topic,body,at,sources,revision,importance,raw) AS ({source})
              SELECT e.id,coalesce(c.label,e.client),e.account,e.room,e.actor,e.topic,substr(e.body,1,1400),
                     e.at,e.sources,e.revision,e.importance
              FROM entries e LEFT JOIN clients c ON c.id=e.client
-             WHERE trim(e.body)<>'' {predicates}
-             ORDER BY e.id DESC LIMIT ?6"
+             WHERE 1 {predicates} AND trim(e.body)<>''
+             ORDER BY e.id DESC LIMIT ?7"
         )).bind(filter.cursor).bind(&filter.platform).bind(&filter.account).bind(&filter.conversation)
-            .bind(&filter.query).bind(filter.limit()+1).fetch_all(&self.0).await?;
+            .bind(&filter.query).bind(pattern).bind(filter.limit()+1).fetch_all(&self.0).await?;
         let limit = filter.limit() as usize;
         let next = (rows.len() > limit).then(|| rows[limit - 1].0);
         let mut items = Vec::new();
@@ -596,6 +621,48 @@ fn relationship_fields<'a>(
 mod tests {
     use super::*;
     use crate::{event::Event, inbox::MemoryDependencies};
+
+    #[tokio::test]
+    async fn history_index_is_only_a_candidate_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&temp.path().join("db")).await.unwrap();
+        for (id, room) in [("one", "visible"), ("two", "hidden")] {
+            let event:Event=serde_json::from_value(json!({
+                "account":"bot","conversation":room,"actor":"user","external_event_id":id,
+                "kind":"message","content":{"parts":[{"type":"text","text":"中文短词"},{"type":"text","text":"AbC \"quoted\""}]}
+            })).unwrap();
+            db.publish("client", &event).await.unwrap();
+        }
+        sqlx::query("INSERT INTO blocked_conversations VALUES('client','bot','hidden')")
+            .execute(&db.0)
+            .await
+            .unwrap();
+        for term in [
+            "中文",
+            "中文短词",
+            "abc",
+            "短词 AbC",
+            "message 中文",
+            "MESSAGE",
+            "\"quoted\"",
+            "NEAR(*)",
+            "missing",
+        ] {
+            let filter = AdminMemoryFilter {
+                kind: AdminLibraryKind::History,
+                query: Some(term.into()),
+                ..Default::default()
+            };
+            let result = db.admin_memory_library(&filter).await.unwrap();
+            let rows = result["items"].as_array().unwrap();
+            if ["NEAR(*)", "missing"].contains(&term) {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows.len(), 1, "{term}");
+                assert_eq!(rows[0]["conversation"], "visible");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn library_filters_edits_and_retires_edges_without_losing_sources() {

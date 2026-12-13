@@ -276,3 +276,57 @@ async fn history_index_backfills_parts_and_tracks_confirmed_messages_only() {
         1
     );
 }
+
+#[tokio::test]
+async fn message_time_index_seeks_existing_receipts_and_keeps_room_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v47.db");
+    let before = legacy_pool(&path, 47).await;
+    sqlx::raw_sql(r#"INSERT INTO events(client_id,account,external_id,payload,received_ms)
+    SELECT 'ws','bot',value,json_object('conversation',CASE value WHEN 2 THEN 'room20' ELSE 'room2' END,'kind','message'),value*1000
+    FROM json_each('[1,2,3]');
+    INSERT INTO turns(event_seq,outcome) SELECT seq,'silent' FROM events;
+    INSERT INTO actions(event_seq,step_no,ordinal,payload,status,completed_ms) VALUES
+        (1,0,0,'{}','succeeded',1500),(1,0,1,'{}','unknown',1550),
+        (1,0,2,'{"tool":"history_search"}','succeeded',1600),(3,0,0,'{}','succeeded',3000);"#)
+        .execute(&before).await.unwrap();
+    before.close().await;
+    let db = Inbox::open(&path).await.unwrap();
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT event_seq,payload FROM actions WHERE status='succeeded'
+        AND payload ->> '$.tool' IS NULL AND completed_ms>=1000 AND completed_ms<3000",
+    )
+    .fetch_all(&db.0)
+    .await
+    .unwrap();
+    assert!(
+        plan.iter()
+            .any(|r| r.3.contains("actions_completed_messages") && r.3.contains("completed_ms>")),
+        "{plan:?}"
+    );
+    let scope = [Some("ws"), Some("bot"), Some("room2")];
+    let chart = db
+        .admin_activity(1000, 3000, 1000, scope, None)
+        .await
+        .unwrap();
+    assert_eq!(chart["points"][0]["sent"], 1);
+    assert_eq!(chart["points"][1]["received"], 0);
+    let first = db
+        .admin_find_turns(None, 1, None, None, scope, [None; 2])
+        .await
+        .unwrap();
+    assert_eq!(first["items"][0]["id"], 3);
+    let page = db
+        .admin_find_turns(
+            first["next_cursor"].as_i64(),
+            5,
+            Some("WS"),
+            Some("room"),
+            scope,
+            [Some(1000), Some(3000)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], 1);
+}

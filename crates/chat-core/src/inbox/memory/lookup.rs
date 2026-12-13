@@ -226,34 +226,35 @@ fn history_statement(terms: &BTreeSet<String>) -> (&'static str, Option<String>)
     if terms.is_empty() {
         return (FULL, None);
     }
-    if terms
+    match terms
         .iter()
-        .any(|t| t.chars().count() < 3 || t.contains('\0'))
+        .map(|t| trigrams(t))
+        .collect::<Option<Vec<_>>>()
     {
-        return (&SHORT, None);
+        Some(grams) => (&LONG, Some(grams.join(" OR "))),
+        None => (&SHORT, None),
     }
-    // The compact index stores no positions. A bounded sample of trigrams
-    // is necessary for each term, the final instr() checks the entire phrase.
-    let escaped = terms
-        .iter()
-        .map(|term| {
-            let chars = term.chars().collect::<Vec<_>>();
-            let end = chars.len() - 3;
-            let grams = [0, end / 2, end]
-                .into_iter()
-                .map(|i| {
-                    let gram = chars[i..i + 3].iter().collect::<String>();
-                    format!("\"{}\"", gram.replace('"', "\"\""))
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            format!("({grams})")
+}
+
+// The compact index stores no positions. A bounded sample of trigrams
+// narrows candidates, then the caller checks the complete literal with instr().
+pub(super) fn trigrams(term: &str) -> Option<String> {
+    let chars = term.chars().collect::<Vec<_>>();
+    if chars.len() < 3 || term.contains('\0') {
+        return None;
+    }
+    let end = chars.len() - 3;
+    let grams = [0, end / 2, end]
+        .into_iter()
+        .map(|i| {
+            let gram = chars[i..i + 3].iter().collect::<String>();
+            format!("\"{}\"", gram.replace('"', "\"\""))
         })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect::<Vec<_>>()
-        .join(" OR ");
-    (&LONG, Some(escaped))
+        .join(" AND ");
+    Some(format!("({grams})"))
 }
 
 impl Inbox {

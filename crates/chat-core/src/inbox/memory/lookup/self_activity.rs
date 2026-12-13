@@ -85,7 +85,7 @@ impl Inbox {
                 ORDER BY at_ms DESC,id DESC LIMIT 32)
              SELECT a.id,a.at_ms,a.kind,s.payload ->> '$.text'
              FROM recent r CROSS JOIN visible_self_activity a ON a.id=r.id
-             JOIN searchable_memory_events origin ON origin.seq=a.turn_id
+             CROSS JOIN searchable_memory_events origin ON origin.seq=a.turn_id
              LEFT JOIN actions s ON s.action_id=a.action_id AND s.status='succeeded'
              WHERE a.kind<>'viewed' ORDER BY a.at_ms DESC,a.id DESC",
         )
@@ -133,7 +133,7 @@ impl Inbox {
     ) -> Result<Option<HistoryItem>, sqlx::Error> {
         let rows: Vec<(i64, String, i64)> = sqlx::query_as(
             "SELECT a.id,a.kind,a.at_ms
-             FROM visible_self_activity a JOIN searchable_memory_events origin ON origin.seq=a.turn_id
+             FROM visible_self_activity a CROSS JOIN searchable_memory_events origin ON origin.seq=a.turn_id
              WHERE a.at_ms BETWEEN ?1 AND ?2 AND a.turn_id<?3
                AND origin.payload ->> '$.conversation_kind'='group'
                AND (origin.client_id,origin.account,json_extract(origin.payload,'$.conversation'))

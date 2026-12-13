@@ -117,7 +117,7 @@ impl Inbox {
         actor: &str,
         now_ms: i64,
     ) -> Result<Vec<FollowUp>, sqlx::Error> {
-        sqlx::query_as(&format!("SELECT {FOLLOW_FIELDS} FROM direct_follow_ups f JOIN events e ON e.seq=f.source_seq
+        sqlx::query_as(&format!("SELECT {FOLLOW_FIELDS} FROM direct_follow_ups f CROSS JOIN events e ON e.seq=f.source_seq
             WHERE e.client_id=?1 AND e.account=?2 AND json_extract(e.payload,'$.conversation')=?3
               AND e.payload ->> '$.actor'=?4 AND f.state='open' AND f.expires_ms>?5 AND {FOLLOW_LIVE}
             ORDER BY f.due_ms,f.id LIMIT 5"))
@@ -127,7 +127,7 @@ impl Inbox {
 
     pub async fn due_follow_ups(&self, now_ms: i64) -> Result<Vec<FollowUp>, sqlx::Error> {
         sqlx::query_as(&format!(
-            "SELECT {FOLLOW_FIELDS} FROM direct_follow_ups f JOIN events e ON e.seq=f.source_seq
+            "SELECT {FOLLOW_FIELDS} FROM direct_follow_ups f CROSS JOIN events e ON e.seq=f.source_seq
             WHERE f.state='open' AND f.due_ms<=?1 AND f.expires_ms>?1 AND {FOLLOW_LIVE}
             ORDER BY f.due_ms,f.id LIMIT 20"
         ))

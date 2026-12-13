@@ -209,13 +209,13 @@ impl Inbox {
                AND (?6 IS NULL OR payload ->> '$.actor' = ?6)
                AND (?7 IS NULL OR received_ms >= ?7)
                AND (?8 IS NULL OR received_ms <= ?8)
-               AND (NOT ?9 OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
+               AND (NOT ?9 OR (json_type(payload,'$.content.parts')='array' AND EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
                     WHERE part.key < 32 AND CASE WHEN part.type = 'object' THEN
                        part.value ->> 'type' IN ('image', 'audio', 'file', 'attachment') OR
                        (part.value ->> 'type' NOT IN ('text','mention')
-                        AND json_type(part.value, '$.media_ref') = 'text') END))
+                        AND json_type(part.value, '$.media_ref') = 'text') END)))
                AND (?10 IS NULL OR instr(COALESCE(payload ->> '$.content.text',''), ?10) > 0
-                   OR EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
+                   OR (json_type(payload,'$.content.parts')='array' AND EXISTS (SELECT 1 FROM json_each(payload, '$.content.parts') part
                     WHERE part.key < 32 AND instr(CASE WHEN part.type = 'object' THEN
                        CASE
                            WHEN part.value ->> 'type' = 'text' THEN CAST(part.value ->> 'text' AS BLOB)
@@ -226,7 +226,7 @@ impl Inbox {
                                AND json_type(part.value, '$.excerpt.text') = 'text'
                                THEN substr(CAST(part.value ->> '$.excerpt.text' AS BLOB), 1, 1400) END
                        END
-                    END, CAST(?10 AS BLOB)) > 0))
+                    END, CAST(?10 AS BLOB)) > 0)))
              ORDER BY seq DESC, action DESC LIMIT ?11"
         )
         .bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation)

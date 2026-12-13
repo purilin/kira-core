@@ -96,7 +96,7 @@ impl Inbox {
             return Err(GuidanceError::Conflict);
         }
         let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events e
-            WHERE e.client_id=?1 AND e.account=?2 AND e.payload ->> '$.conversation'=?3
+            WHERE e.client_id=?1 AND e.account=?2 AND json_extract(e.payload,'$.conversation')=?3
               AND e.payload ->> '$.actor'=?4 AND e.payload ->> '$.conversation_kind'='direct'
               AND e.payload ->> '$.kind'='message'
               AND NOT EXISTS(SELECT 1 FROM invalidated_image_sources invalid WHERE invalid.seq=e.seq))")
@@ -180,7 +180,7 @@ impl Inbox {
     ) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT CASE WHEN e.payload ->> '$.conversation_kind'='direct' THEN e.payload ->> '$.actor' END
-             FROM events e WHERE e.client_id=?1 AND e.account=?2 AND e.payload ->> '$.conversation'=?3
+             FROM events e WHERE e.client_id=?1 AND e.account=?2 AND json_extract(e.payload,'$.conversation')=?3
                AND e.payload ->> '$.kind' IN ('message','message.edit') AND e.seq<?4
              ORDER BY e.seq DESC LIMIT 1"
         ).bind(&scope.client_id).bind(&scope.account).bind(&scope.conversation).bind(before_seq)

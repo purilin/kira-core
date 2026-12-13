@@ -87,8 +87,16 @@ const EVENT_TEXT: &str = "coalesce(
      WHERE part.type='object' AND part.value ->> 'type'='text') END,
     e.payload ->> '$.content.text', e.payload ->> '$.content.summary', e.payload ->> '$.content.label', '')";
 
+// Only plain alphabetic terms can be rejected early. Generated numbers,
+// attachment ids, JSON keys and escaped rows all need the full projection.
+// The final filter below always checks the visible fields and access rules.
+fn payload_literal(query: &str) -> bool {
+    const GENERATED: &str = "event_kind conversation_kind person_id expires_ms parts type id img_ att_ name label mime summary null true false";
+    query.chars().all(char::is_alphabetic) && !GENERATED.contains(&query.to_ascii_lowercase())
+}
+
 impl AdminMemoryCategory {
-    fn source(self) -> String {
+    fn source(self, filter: &AdminCatalogFilter) -> String {
         use AdminMemoryCategory::*;
         match self {
             History | Recent => {
@@ -99,6 +107,14 @@ impl AdminMemoryCategory {
                 } else {
                     ("searchable_memory_events", "0", "'active'")
                 };
+                // The catalog also searches names and generated JSON. A body-only
+                // FTS filter here would silently discard valid matches.
+                let candidate = if matches!(self,History) && filter.query.as_deref().is_some_and(payload_literal) {
+                    " (instr(lower(e.payload),lower(?5))>0 OR instr(e.payload,char(92))>0
+                      OR e.client_id IN (SELECT id FROM clients WHERE instr(lower(label),lower(?5))>0
+                           UNION ALL SELECT client_id FROM memory_identities
+                             WHERE instr(lower(json_quote(person_id)),lower(?5))>0)) AND "
+                } else { "" };
                 format!("SELECT e.seq,e.client_id,e.account,json_extract(e.payload,'$.conversation'),
                     e.payload ->> '$.actor',coalesce(e.payload ->> '$.actor_name',e.payload ->> '$.actor'),
                     {EVENT_TEXT},e.received_ms,json_array(e.seq),0,NULL,{state},{archived},
@@ -119,16 +135,16 @@ impl AdminMemoryCategory {
                             'summary',part.value ->> 'summary'))
                             FROM json_each(e.payload,'$.content.parts') part
                             WHERE part.type='object' AND part.value ->> 'type'<>'text') ELSE '[]' END))
-                    FROM {table} e WHERE e.payload ->> '$.kind' IN
+                    FROM {table} e WHERE {candidate} e.payload ->> '$.kind' IN
                     ('message','message.edit','interaction','message.retract','interaction.cancel')")
             }
             Sent => "SELECT a.action_id,a.payload ->> '$.client_id',a.payload ->> '$.account',
                     a.payload ->> '$.conversation',NULL,'Kira',coalesce(a.payload ->> '$.text',''),
                     coalesce(a.completed_ms,e.received_ms),json_array(e.seq),0,NULL,'active',0,
-                    json_object('parts',(SELECT json_group_array(json_object(
+                    json_object('parts',json(CASE WHEN json_type(a.payload,'$.parts')='array' THEN (SELECT json_group_array(json_object(
                         'type',part.value ->> 'type','name',part.value ->> 'name','label',part.value ->> 'label',
                         'mime',part.value ->> 'mime','summary',part.value ->> 'summary'))
-                        FROM json_each(a.payload,'$.parts') part WHERE part.type='object'))
+                        FROM json_each(a.payload,'$.parts') part WHERE part.type='object') ELSE '[]' END))
                  FROM actions a CROSS JOIN searchable_memory_events e ON e.seq=a.event_seq
                  WHERE a.status='succeeded' AND a.payload ->> '$.tool' IS NULL
                    AND a.payload ->> '$.conversation' IS NOT NULL".into(),
@@ -239,12 +255,16 @@ impl AdminMemoryCategory {
         }
     }
 
+    fn active_recent(self, filter: &AdminCatalogFilter) -> bool {
+        matches!(self, Self::Recent) && !filter.archived
+    }
+
     // Only static fragments enter the SQL. The numbered parameters keep
     // binding stable across filters. Without a keyword there is no reference
     // to body/metadata in WHERE, so SQLite can discard them for counts and
     // defer projection until after the indexed page seek.
     fn filtered_source(self, filter: &AdminCatalogFilter) -> String {
-        let source = self.source();
+        let source = self.source(filter);
         let mut predicates = String::new();
         if !matches!(self, Self::Label) {
             for (value, clause) in [
@@ -257,6 +277,9 @@ impl AdminMemoryCategory {
                     predicates.push_str(clause);
                 }
             }
+        }
+        if self.active_recent(filter) {
+            predicates.push_str(" AND e.at>unixepoch('subsec')*1000-7200000");
         }
         if filter.query.is_some() {
             predicates.push_str(
@@ -289,14 +312,21 @@ impl Inbox {
         };
         let limit = filter.limit.unwrap_or(30).clamp(1, 100) as usize;
         let sql = format!(
-            "{} SELECT * FROM filtered WHERE 1 {} {} ORDER BY id DESC LIMIT ?9",
+            "{} SELECT * FROM filtered WHERE 1 {} {} ORDER BY {} DESC LIMIT ?9",
             kind.filtered_source(filter),
             if filter.cursor.is_some() {
                 "AND id<?7"
             } else {
                 ""
             },
-            if filter.id.is_some() { "AND id=?8" } else { "" }
+            if filter.id.is_some() { "AND id=?8" } else { "" },
+            // Keep the seq cursor, but prefer the two-hour range index over
+            // satisfying ORDER BY with a backwards scan of all events.
+            if kind.active_recent(filter) {
+                "+id"
+            } else {
+                "id"
+            }
         );
         let rows = sqlx::query(&sql)
             .bind(&filter.platform)
@@ -377,6 +407,78 @@ fn parse_json(value: &str) -> Result<Value, sqlx::Error> {
 mod tests {
     use super::*;
     use crate::inbox::Event;
+
+    #[tokio::test]
+    async fn candidate_filter_preserves_projected_fields_and_recent_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Inbox::open(&temp.path().join("catalog.db")).await.unwrap();
+        sqlx::raw_sql(r#"INSERT INTO clients(id,label,token_digest) VALUES('client','PlatformLabel','token');
+          INSERT INTO memory_identities VALUES ('client','bot','room','user','AliasOnly');
+          INSERT INTO events(client_id,account,external_id,payload,received_ms)
+          SELECT 'client','bot',value,'{"account":"bot","conversation":"room","actor":"user","kind":"message","share_memory":true,"content":{"text":"\u6d4b\u8bd5内容"}}',
+             CAST(unixepoch('subsec')*1000 AS INTEGER)-CASE value WHEN 3 THEN 7300000 WHEN 2 THEN 60000 ELSE 10 END
+          FROM json_each('[1,2,3]');
+          UPDATE events SET payload=json_set(payload,'$.content.text','测试内容') WHERE seq=1;
+          INSERT INTO turns(event_seq,outcome) SELECT seq,'silent' FROM events;
+          INSERT INTO turn_events(turn_id,event_seq,model_seen) SELECT seq,seq,1 FROM events;"#).execute(&db.0).await.unwrap();
+        let mut filter = AdminCatalogFilter {
+            kind: Some(AdminMemoryCategory::History),
+            ..Default::default()
+        };
+        for term in [
+            "测试",
+            "测试内容",
+            "aliasONLY",
+            "platformlabel",
+            "person",
+            "event_kind",
+            "expires",
+            "null",
+            "message",
+            "absent",
+        ] {
+            filter.query = Some(term.into());
+            let result = db.admin_memory_catalog(&filter).await.unwrap();
+            assert_eq!(
+                result["items"].as_array().unwrap().len(),
+                if term == "absent" { 0 } else { 3 },
+                "{term}"
+            );
+        }
+        filter.kind = Some(AdminMemoryCategory::Recent);
+        filter.query = None;
+        filter.limit = Some(1);
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+            "EXPLAIN QUERY PLAN {} SELECT * FROM filtered ORDER BY +id DESC LIMIT 30",
+            AdminMemoryCategory::Recent.filtered_source(&filter)
+        ))
+        .bind(None::<String>)
+        .bind(None::<String>)
+        .bind(None::<String>)
+        .bind(None::<String>)
+        .bind(None::<String>)
+        .bind(false)
+        .fetch_all(&db.0)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter()
+                .any(|p| p.3.contains("events_shared_recent") && p.3.contains("received_ms>")),
+            "{plan:?}"
+        );
+        let first = db.admin_memory_catalog(&filter).await.unwrap();
+        assert_eq!(first["items"][0]["id"], 2);
+        filter.cursor = first["next_cursor"].as_i64();
+        let last = db.admin_memory_catalog(&filter).await.unwrap();
+        assert_eq!(last["items"][0]["id"], 1);
+        assert!(last["next_cursor"].is_null());
+        filter.cursor = None;
+        filter.archived = true;
+        assert_eq!(
+            db.admin_memory_catalog(&filter).await.unwrap()["items"][0]["id"],
+            3
+        );
+    }
 
     #[tokio::test]
     async fn stored_layers_are_filterable_and_keep_forgotten_text_hidden() {

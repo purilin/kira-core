@@ -257,7 +257,7 @@ impl Inbox {
             sqlx::query_as::<_, (i64, String)>(
                 "SELECT f.id,f.topic FROM direct_follow_ups f JOIN events e ON e.seq=f.source_seq
                  JOIN memory_jobs j ON j.job_id=?1 AND e.client_id=j.client_id AND e.account=j.account
-                    AND e.payload ->> '$.conversation'=j.conversation
+                    AND json_extract(e.payload,'$.conversation')=j.conversation
                  WHERE f.state IN ('open','claimed') AND f.expires_ms>?2 AND e.payload ->> '$.actor'=?3
                  AND NOT EXISTS (SELECT 1 FROM invalidated_image_sources i WHERE i.seq=e.seq)
                  ORDER BY f.due_ms LIMIT 6")

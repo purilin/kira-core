@@ -758,7 +758,7 @@ impl Inbox {
                    AND NOT EXISTS(
                      SELECT 1 FROM turn_memory_episodes d JOIN events target ON target.seq=d.turn_id
                      JOIN memory_episodes prior ON prior.id=d.episode_id JOIN memory_jobs src ON src.job_id=prior.job_id
-                     WHERE target.client_id=?1 AND target.account=?2 AND target.payload ->> '$.conversation'=?3
+                     WHERE target.client_id=?1 AND target.account=?2 AND json_extract(target.payload,'$.conversation')=?3
                        AND (src.client_id,src.account,src.conversation)<>(?1,?2,?3)
                        AND target.seq<>?7 AND target.received_ms>=?8
                    )
