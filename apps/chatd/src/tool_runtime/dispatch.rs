@@ -135,6 +135,25 @@ impl ToolRuntime {
             let Some(workspace) = self.workspace.clone() else {
                 return ActionStatus::Rejected;
             };
+            if action.tool.as_deref() == Some("workspace.document") {
+                let Some(args) = action.arguments else {
+                    return ActionStatus::Rejected;
+                };
+                if action.effect != Some(EffectKind::Read)
+                    || !Workspace::specs().iter().any(|s| {
+                        s.id == "workspace.document" && matches_schema(&args, &s.input_schema)
+                    })
+                {
+                    return ActionStatus::Rejected;
+                }
+                return workspace
+                    .document(
+                        args["path"].as_str().unwrap().to_owned(),
+                        args["page"].as_u64().unwrap_or(1),
+                        args["offset"].as_u64().unwrap_or(0) as usize,
+                    )
+                    .await;
+            }
             if action.tool.as_deref() == Some(Workspace::SAVE_ATTACHMENT) {
                 return self.save_attachment(workspace, action).await;
             }

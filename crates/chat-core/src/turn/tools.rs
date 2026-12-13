@@ -140,6 +140,8 @@ fn relevant(name: &str, query: &str) -> bool {
         "history_search" => &["聊天记录", "历史"],
         "attachment_save" => &["附件", "保存图片"],
         "workspace_upload" => &["上传", "发送文件", "发文件", "upload"],
+        "workspace_image" => &["图片处理", "裁剪", "缩放", "转码"],
+        "workspace_document" => &["读取文档", "表格", "pdf", "docx", "xlsx"],
         "workspace_exec" => &["终端", "命令", "terminal"],
         "image_open" => &["看图", "识图"],
         "runtime_status" => &["预算", "运行状态", "额度"],

@@ -224,3 +224,11 @@ CLI 提供 `chatd inspect status`、`chatd inspect event ID`、`chatd inspect tu
 任务类型包括回看记录 revisit、文字整理 task、创作文稿 create、研究 research、网页 watch、订阅 feed。回看仅记录完成。研究可在私聊中使用已配置的网页搜索，或对给定的一个公开 HTTPS 页面分步采集和总结。管理台发起研究需要指定网址。网址任务同时要求开启网页访问和自主浏览，私聊还要有对应联网权限。订阅按标题列表、网页按提取的正文指纹比对，首次建立基线。检查间隔默认 360 分钟，最短 30 分钟。不变时不调用模型。网页快照和模型文本只按资料展示。
 
 任务等待静默时段、睡眠和用餐结束，让路给即时交互和待交付动作。已有挂念、约定和关注仍由各自投递或注意力逻辑执行。模型任务同时占用总额度和主动额度，两者各留最后一次，默认主动额度为 0 时需提高到至少 2。独立研究请求不带聊天历史，不开放消息发送及命令。私聊显式要求反馈时可设 `notify=true`，完成后尝试登记一次原会话跟进，由原主动联系机制决定是否发送。同一入站事件已有约定时不覆盖。周期检查仅更新快照，不反复发送提醒。
+
+### 工作区与知识
+
+记忆库按自我、人物、经历、近况和知识组织。各类别保留独立的存储、检索和失效规则。笔记和收藏在共享工作区的 notes/、collections/ 中使用 Markdown 文件，建议包含标题、来源、理由与标签。可用 workspace_write 新建、workspace_search 检索。文件内容不会自动加入每轮提示。表情库仍需单独批准才能对外发送。
+
+管理台读写令牌可在「工作区」浏览和搜索文件、预览文本或图片、创建编辑笔记和收藏、归档保存的版本。GET /admin/v1/library 支持 path、query、after，preview=true 时支持 page 和 offset。PUT 只接受两个目录下的 .md，编辑需带 revision，archive=true 可无覆盖归档到 archive/。已有同名条目不会覆盖。文本预览和编辑上限 32 KiB。权限基于有效的工作区配置，启停需重启。
+
+聊天工具 workspace_document 读取工作区 PDF 文字层、DOCX 段落或 XLSX 表内单元格。限制输入 8 MiB、单次解码内容 512 KiB、8 秒和每页 2000 字符。无 OCR，不渲染版式或执行公式。依赖 pdftotext 和 unzip，已加入 flake。workspace_image 可用 crop 和 max_side 裁剪、缩小并另存为 PNG、JPEG、WebP 新文件。严格权限模式需额外允许 workspace.read，图片另需 workspace.write。

@@ -1,4 +1,5 @@
 mod inspect;
+mod media;
 mod terminal;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chat_core::{
@@ -146,6 +147,20 @@ impl Workspace {
         };
         vec![
             spec(
+                "workspace.document",
+                "分段读取 PDF、DOCX 或 XLSX 的文字。page 为 PDF 页码或工作表编号，从 1 开始。offset 为字符偏移。",
+                EffectKind::Read,
+                json!({"path":path,"page":{"type":"integer","minimum":1,"maximum":10000},"offset":{"type":"integer","minimum":0,"maximum":524288}}),
+                json!(["path"]),
+            ),
+            spec(
+                "workspace.image",
+                "在工作区裁剪、缩小、转换图片，另存为新 PNG/JPEG/WebP。crop 是 [x,y,宽,高]，max_side 是最长边像素。",
+                EffectKind::Write,
+                json!({"path":path,"destination":path,"max_side":{"type":"integer","minimum":1,"maximum":4096},"crop":{"type":"array","items":{"type":"integer","minimum":0,"maximum":8192},"minItems":4,"maxItems":4}}),
+                json!(["path", "destination"]),
+            ),
+            spec(
                 "workspace.search",
                 "Search names and text under path (empty for root). Literal, case-insensitive, first 32 KiB per file. Narrow path if truncated.",
                 EffectKind::Read,
@@ -168,7 +183,7 @@ impl Workspace {
             ),
             spec(
                 "workspace.write",
-                "Create a new file and parent directories. Only request create_only=false for an explicitly authorized replacement.",
+                "Create a new file and parent directories. Save shared Markdown notes under notes/ and bookmarks (title, source, tags) under collections/. Only request create_only=false for an explicitly authorized replacement.",
                 EffectKind::Write,
                 json!({"path":path,"data":{"type":"string"},"encoding":encoding,"create_only":{"type":"boolean"}}),
                 json!(["path", "data"]),
@@ -207,6 +222,8 @@ impl Workspace {
         }
         let path = args["path"].as_str().expect("validated path");
         let result = match spec.id.as_str() {
+            "workspace.image" => self.edit_image(path, args),
+            "workspace.document" => return ActionStatus::Rejected,
             "workspace.search" => self.search(path, args["query"].as_str().unwrap()),
             "workspace.list" => self.list(path, args["after"].as_str().unwrap_or_default()),
             "workspace.mkdir" => self.mkdir(path).map(|()| json!({})),
@@ -249,7 +266,7 @@ impl Workspace {
         }
     }
 
-    fn list(&self, path: &str, after: &str) -> io::Result<Value> {
+    pub(crate) fn list(&self, path: &str, after: &str) -> io::Result<Value> {
         let dir = self.directory(components(path)?, false)?;
         let mut entries = BTreeSet::new();
         for entry in fs::Dir::read_from(&dir)? {
@@ -286,7 +303,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn read(&self, path: &str, offset: u64, binary: bool) -> io::Result<Value> {
+    pub(crate) fn read(&self, path: &str, offset: u64, binary: bool) -> io::Result<Value> {
         let (_, mut file) = self.open_file(path)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut data = Vec::new();
@@ -325,7 +342,7 @@ impl Workspace {
         Ok((name.to_owned(), File::from(file)))
     }
 
-    fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
         let staged = self.stage(path, data, false)?;
         fs::renameat(
             &staged.dir,
@@ -373,6 +390,19 @@ impl Workspace {
         file.write_all(data)?;
         file.sync_all()?;
         Ok(staged)
+    }
+
+    pub(crate) fn archive_note(&self, path: &str) -> io::Result<()> {
+        let mut parts = components(path)?;
+        let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let source = self.directory(parts.clone(), false)?;
+        parts.insert(0, "archive");
+        let archive = self.directory(parts, true)?;
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        fs::renameat_with(&source, name, &archive, name, fs::RenameFlags::NOREPLACE)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        return Err(io::ErrorKind::Unsupported.into());
+        Ok(())
     }
 
     fn directory(&self, parts: Vec<&str>, create: bool) -> io::Result<OwnedFd> {

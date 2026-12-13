@@ -10,6 +10,7 @@ const localTools = new Map([
   ["schedule_read","查看日程"], ["schedule_plan","调整日程 · 仅私聊"], ["activity_change","切换活动 · 仅私聊"],
   ["intent_read","后台任务与挂念 · 仅私聊"], ["intent_manage","安排任务 · 仅私聊"],
   ["runtime_status","运行状态 · 仅管理员私聊"],
+  ["workspace.document","读取文档"], ["workspace.image","图片另存"],
   ["workspace.list","列出文件"], ["workspace.read","读取文件"], ["workspace.search","搜索文件"],
   ["workspace.write","写入文件"], ["workspace.mkdir","创建目录"], ["workspace.overwrite","覆盖文件 · 仅管理员"],
   ["workspace.save_attachment","保存附件"], ["workspace.upload","上传文件"],

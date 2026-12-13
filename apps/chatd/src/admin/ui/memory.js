@@ -13,13 +13,11 @@ const memoryConsole = {
 };
 
 const memoryGroups = [
-  ["原始记录", { history: "入站消息与附件", sent: "已确认发出的消息" }],
-  ["近期上下文", { summary: "会话滚动摘要", recent: "跨会话近期观察" }],
-  ["长期记忆", { episode: "情景回忆", fact: "长期事实", shared_episode: "共享情景", shared_interest: "共享兴趣来源", label: "主题标签目录" }],
-  ["人物与关系", { familiar: "熟人档案", profile: "对话习惯", personal_interest: "个人兴趣",
-    guidance: "常驻提示", identity: "跨平台身份绑定", relationship: "关系记录" }],
-  ["主动联系", { follow_up: "待跟进事项", contact_thought: "主动联系备注", contact_preference: "联系偏好" }],
-  ["核心设定", { persona: "核心人格" }],
+  ["自我与偏好", {persona:"核心人格",label:"主题标签目录"}],
+  ["人物与关系", { familiar:"熟人档案",profile:"对话习惯",personal_interest:"个人兴趣",guidance:"常驻提示",identity:"跨平台身份绑定",relationship:"关系记录",contact_preference:"联系偏好"}],
+  ["经历与对话", {history:"入站消息与附件",sent:"已确认发出的消息",summary:"会话滚动摘要",episode:"情景回忆",shared_episode:"共享情景"}],
+  ["近况与意图", {recent:"跨会话近期观察",follow_up:"待跟进事项",contact_thought:"主动联系备注"}],
+  ["知识与收藏", {fact:"长期事实",shared_interest:"共享兴趣来源"}],
 ];
 
 const memoryKinds = Object.assign({}, ...memoryGroups.map(([, kinds]) => kinds));
@@ -44,7 +42,7 @@ function memoryTitle(item) {
 }
 
 function newMemoryPage() {
-  return { kind: "episode", filters: {}, selected: null, items: [], next: null, counts: {}, expanded: new Set(["长期记忆"]) };
+  return { kind: "episode", filters: {}, selected: null, items: [], next: null, counts: {}, expanded: new Set(["经历与对话"]) };
 }
 
 function resetMemoryConsole() {
@@ -263,6 +261,8 @@ function renderLibrary(root) {
       if (page.kind === kind) entry.setAttribute("aria-current", "page");
       branch.append(entry);
     }
+    const destination = {"自我与偏好":["生活与兴趣","life"],"近况与意图":["待办与足迹","life"],"知识与收藏":["笔记与收藏","library"]}[group];
+    if(destination)branch.append(button(destination[0]+" →","library-branch",()=>{location.hash=destination[1];}));
     nav.append(branch);
   }
   const explorer = el("div", "memory-explorer");

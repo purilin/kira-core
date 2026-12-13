@@ -16,7 +16,10 @@
             version = "0.1.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake ];
+            nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake pkgs.makeWrapper ];
+            postFixup = ''
+              wrapProgram "$out/bin/chatd" --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.poppler-utils pkgs.unzip ]}
+            '';
             meta.mainProgram = "chatd";
           };
         });
@@ -25,7 +28,7 @@
         let pkgs = import nixpkgs { inherit system; };
         in {
           default = pkgs.mkShell {
-            packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config cmake ];
+            packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config cmake poppler-utils unzip ];
           };
         });
     };

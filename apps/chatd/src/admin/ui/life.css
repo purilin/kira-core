@@ -39,3 +39,11 @@
 .behavior-form label:nth-child(2){color:inherit}
 .behavior-form :is(input,select){box-sizing:border-box}
 .behavior-row meter{accent-color:var(--accent)}
+.library-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,2fr);gap:16px;align-items:start;overflow-wrap:anywhere}
+#library-view form{margin-top:16px}
+#library-view form input{flex:1 1 190px}
+.library-grid .field-input{width:100%;display:block;margin-bottom:12px;line-height:1.7}
+.library-grid .file-row.button{width:100%;text-align:left;background:transparent;box-shadow:none;border:0;justify-content:flex-start;white-space:normal;color:inherit;border-radius:10px;margin-top:5px;min-height:36px;height:auto;padding:9px}
+.library-grid .file-row.button:hover{background:var(--accent-tint);color:var(--accent)}
+.library-grid img{display:block;max-height:55vh;max-width:100%;margin:16px auto;border-radius:12px}
+@media(max-width:800px){.library-grid{display:block}}

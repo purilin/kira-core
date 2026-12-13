@@ -75,6 +75,7 @@ const settingAliases = {
   "tools.workspace_commands":"跑命令 执行命令 shell",
 };
 const settingsLinks = [
+  {id:"library",title:"共享工作区",symbol:"folder",keywords:"笔记 收藏 目录 工作区 Markdown 归档 预览 文档 文件"},
   {id:"life",title:"生活与日程",symbol:"clock",keywords:"日程 作息 睡眠 自主规划 生活 经历 时间线 挂念 兴趣 任务 研究 订阅 RSS 足迹"},
   {id:"clients",title:"平台接入与配置",symbol:"key",keywords:"平台配置 接入 密钥 适配器 token 令牌"},
   {id:"memories",title:"记忆库",symbol:"stack",keywords:"画像 记忆库 编辑记忆 关系"},

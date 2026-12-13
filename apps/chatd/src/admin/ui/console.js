@@ -34,6 +34,7 @@ const views = {
   turns: ["回合调试", "从入站事件追踪模型回合、工具调用与平台动作。"],
   memories: ["记忆库", "按平台和会话查看情景、事实和聊天记录。"],
   relationships: ["关系图谱", "浏览对话里积累的关系及其来源。"],
+  library:["工作区","Kira 的共享文件、Markdown 笔记与收藏。请勿在此保存密钥或私密聊天。"],
   life: ["生活与日程", "所有会话共享一份虚拟作息。日程不会代替真实任务或发送提醒。"],
   clients: ["平台接入", "为每个外部适配器单独签发令牌，查看连接状态和账号数量。"],
   settings: ["配置", "管理对话、工具权限和运行方式。"],
@@ -242,6 +243,7 @@ function loadView() {
     location.hash = state.view;
     return;
   }
+  if(state.view==="library" && view!=="library"){if(!libraryPanel.leave()){location.hash="library";return;}libraryPanel.reset();}
   if (state.view === "life" && view !== "life") { if (!lifePanel.canLeave()) {location.hash = "life"; return;} lifePanel.reset(); }
   if (state.view === "clients" && view !== "clients") {
     if (!adapterEditor.canLeave()) { location.hash = "clients"; return; }
@@ -252,6 +254,7 @@ function loadView() {
   if (!state.config) return;
   if (state.view === "overview") showOverview();
   else if (state.view === "chat") chatPanel.open();
+  else if(state.view==="library") libraryPanel.load();
   else if (state.view === "life") lifePanel.load();
   else if (state.view === "clients") clientPanel.load();
   else if (state.view === "logs") showLogs();
@@ -281,7 +284,7 @@ function openConnect() {
 }
 
 function mustDiscard() {
-  return (state.draft.size || memoryConsole.dirty || lifePanel.dirty) && !window.confirm("还有未保存的更改。确认丢弃？");
+  return (state.draft.size || memoryConsole.dirty || lifePanel.dirty || libraryPanel.dirty) && !window.confirm("还有未保存的更改。确认丢弃？");
 }
 
 $("connect-form").addEventListener("submit", async (event) => {
@@ -346,6 +349,7 @@ $("disconnect").addEventListener("click", () => {
   if (state.saving || !lifePanel.canLeave() || mustDiscard()) return;
   chatPanel.reset();
   lifePanel.reset();
+  libraryPanel.reset();
   resetSettingsNavigation();
   clientPanel.reset();
   rememberToken("");
@@ -1235,6 +1239,7 @@ $("refresh").addEventListener("click", async () => {
       applyConfig(response);
       renderSettings();
     } else if (state.view === "chat") await chatPanel.refresh();
+    else if(state.view==="library") await libraryPanel.load();
     else if (state.view === "life") await lifePanel.load();
     else if (state.view === "clients") await clientPanel.load();
     else if (state.view === "overview") await showOverview();

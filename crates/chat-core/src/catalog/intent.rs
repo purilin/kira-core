@@ -167,6 +167,29 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
                 0
             },
         ),
+        (
+            "workspace_document",
+            if has(&[".pdf", ".docx", ".xlsx", "读文档", "读表格", "读取文档"]) {
+                10
+            } else {
+                0
+            },
+        ),
+        (
+            "workspace_image",
+            if has(&[
+                "裁剪",
+                "缩小图片",
+                "转成图片",
+                "图片转",
+                "格式转换",
+                "缩放图片",
+            ]) {
+                10
+            } else {
+                0
+            },
+        ),
         ("workspace_search", if file && find { 9 } else { 0 }),
         (
             "workspace_list",
@@ -179,7 +202,9 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
         ("workspace_read", if file && open { 6 } else { 0 }),
         (
             "workspace_write",
-            if file && has(&["写入", "新建", "创建", "写个", "write", "create"]) {
+            if has(&["收藏网址", "收藏文章", "写笔记", "整理笔记", "保存笔记"])
+                || file && has(&["写入", "新建", "创建", "写个", "write", "create"])
+            {
                 7
             } else {
                 0

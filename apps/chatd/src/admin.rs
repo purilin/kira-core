@@ -5,6 +5,7 @@ mod configuration;
 mod events;
 mod expression;
 mod google_login;
+mod library;
 mod life;
 mod memory_library;
 mod model_auth;
@@ -126,6 +127,7 @@ pub(crate) fn router(
                 .post(life::manage)
                 .patch(life::preference),
         )
+        .route("/admin/v1/library", get(library::browse).put(library::edit))
         .route("/admin/v1/status", get(status))
         .route("/admin/v1/activity", get(observability::activity))
         .route("/admin/v1/logs", get(observability::logs))

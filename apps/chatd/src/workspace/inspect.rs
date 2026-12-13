@@ -1,7 +1,7 @@
 use super::*;
 
 impl Workspace {
-    pub(super) fn search(&self, path: &str, query: &str) -> io::Result<Value> {
+    pub(crate) fn search(&self, path: &str, query: &str) -> io::Result<Value> {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());

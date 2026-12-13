@@ -57,6 +57,8 @@ fn local_allowed(
                 && role == Role::Admin
                 && allows("workspace.write")
         }
+        "workspace.document" => allows("workspace.read"),
+        "workspace.image" => allows("workspace.read") && allows("workspace.write"),
         "workspace.search" => allows("workspace.read") && allows("workspace.list"),
         Workspace::COMMAND | Workspace::EXEC | Workspace::ORGANIZE => {
             direct

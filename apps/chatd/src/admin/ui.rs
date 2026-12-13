@@ -30,6 +30,7 @@ pub(super) fn router() -> Router<AdminState> {
             CSS,
             include_str!("ui/preferences.css"),
         ),
+        ("/admin/library.js", JS, include_str!("ui/library.js")),
         ("/admin/behavior.js", JS, include_str!("ui/behavior.js")),
         ("/admin/life.js", JS, include_str!("ui/life.js")),
         ("/admin/life.css", CSS, include_str!("ui/life.css")),
