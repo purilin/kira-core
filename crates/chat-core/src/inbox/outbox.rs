@@ -95,7 +95,7 @@ impl Inbox {
                          AND b.conversation=a.payload ->> '$.conversation')
                     OR ((a.payload ->> '$.voice' OR a.payload ->> '$.sticker_id' IS NOT NULL)
                         AND ({CANCELLED_INPUT}))
-                    OR EXISTS (SELECT 1 FROM invalid_turn_context invalid WHERE invalid.turn_id=a.event_seq)))",
+                    OR EXISTS (SELECT 1 FROM invalid_context invalid WHERE invalid.turn_id=a.event_seq)))",
         )
         });
         sqlx::query_scalar(&SUPERSEDED)
@@ -233,7 +233,7 @@ impl Inbox {
             WHERE a.status = 'pending'
               AND (json_extract(a.payload, '$.effect') IS NULL OR json_extract(a.payload, '$.effect') = 'write')
               AND ({CANCELLED_INPUT} OR EXISTS (
-                SELECT 1 FROM invalid_turn_context invalid WHERE invalid.turn_id=a.event_seq
+                SELECT 1 FROM invalid_context invalid WHERE invalid.turn_id=a.event_seq
               ))",
         )
         });
@@ -355,7 +355,8 @@ impl Inbox {
     pub async fn reserve_search(&self, action_id: i64, day: &str) -> Result<bool, sqlx::Error> {
         let changed = sqlx::query(
             "INSERT INTO web_search_usage(action_id, utc_day)
-             SELECT a.action_id, ?2 FROM actions a WHERE a.action_id=?1 AND a.status='in_flight'
+             SELECT a.action_id, ?2 FROM actions a WHERE a.action_id=?1 AND (a.status='in_flight' OR (a.status='succeeded' AND EXISTS(
+             SELECT 1 FROM current_intentions i WHERE i.action_id=a.action_id AND i.kind='research' AND i.status='running')))
              AND (SELECT count(*) FROM web_search_usage WHERE utc_day=?2) < 20
              AND NOT EXISTS (SELECT 1 FROM web_search_usage u JOIN actions earlier ON earlier.action_id=u.action_id
                              WHERE earlier.event_seq=a.event_seq)

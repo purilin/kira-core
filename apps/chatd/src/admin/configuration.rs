@@ -49,6 +49,16 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.permissions.internal.trusted_role_ceiling),
     },
     Field {
+        path: "tools.background_tasks",
+        kind: ValueType::Bool,
+        get: |c| json!(c.tools.background_tasks),
+    },
+    Field {
+        path: "tools.background_min_role",
+        kind: ValueType::Text,
+        get: |c| json!(c.tools.background_min_role),
+    },
+    Field {
         path: "tools.web_browse",
         kind: ValueType::Bool,
         get: |c| json!(c.tools.web_browse),

@@ -1,5 +1,6 @@
 //! SQLite entry point. The private modules share one pool and the existing turn transactions.
 mod admin;
+pub mod behavior;
 mod memory;
 pub(crate) use memory::MemoryDependencies;
 pub use memory::{
@@ -81,7 +82,7 @@ impl Inbox {
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *transaction)
             .await?;
-        if version > 45 {
+        if version > 46 {
             return Err(sqlx::Error::Protocol(format!(
                 "database schema version {version} is newer than this host"
             )));
@@ -418,6 +419,11 @@ impl Inbox {
         }
         if version < 45 {
             sqlx::raw_sql(include_str!("../migrations/0045_linked_recall.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if version < 46 {
+            sqlx::raw_sql(include_str!("../migrations/0046_behavior.sql"))
                 .execute(&mut *transaction)
                 .await?;
         }

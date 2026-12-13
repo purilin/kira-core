@@ -227,6 +227,9 @@ async fn request(url: &Url) -> Result<reqwest::Response, &'static str> {
 }
 
 async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
+    resource(input, browse, false).await
+}
+pub(crate) async fn resource(input: &str, browse: bool, feed: bool) -> Result<Value, &'static str> {
     let mut url = parse(input)?;
     let mut response = request(&url).await?;
     for _ in 0..3 {
@@ -260,7 +263,13 @@ async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(mime.as_str(), "text/html" | "text/plain" | "text/markdown") {
+    if !(feed
+        && matches!(
+            mime.as_str(),
+            "application/rss+xml" | "application/atom+xml" | "application/xml" | "text/xml"
+        ))
+        && !matches!(mime.as_str(), "text/html" | "text/plain" | "text/markdown")
+    {
         return Err("unsupported_content");
     }
     if response
@@ -277,6 +286,9 @@ async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
         data.extend_from_slice(&chunk);
     }
     tokio::task::spawn_blocking(move || {
+        if feed {
+            return extract_feed(&String::from_utf8_lossy(&data), &url);
+        }
         extract(
             &String::from_utf8_lossy(&data),
             mime == "text/html",
@@ -286,6 +298,31 @@ async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
     })
     .await
     .map_err(|_| "parse_failed")?
+}
+
+// Extract only the titles of the latest entries. No external XML resources,
+// executable markup, or automatically followed links.
+fn extract_feed(text: &str, url: &Url) -> Result<Value, &'static str> {
+    let fragment = scraper::Html::parse_fragment(text);
+    let selector = scraper::Selector::parse("item title, entry title").unwrap();
+    let titles = fragment
+        .select(&selector)
+        .take(16)
+        .map(|e| {
+            let s = e.text().collect::<String>();
+            s.trim()
+                .trim_start_matches("<![CDATA[")
+                .trim_end_matches("]]>")
+                .chars()
+                .take(180)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    if titles.is_empty() {
+        return Err("invalid_feed");
+    }
+    Ok(json!({"url":url.as_str(),"untrusted_text":titles.join("\n")}))
 }
 
 pub(crate) async fn run(mut action: Action, browse: bool) -> ActionStatus {
@@ -321,6 +358,19 @@ pub(crate) async fn run(mut action: Action, browse: bool) -> ActionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feed_title_extraction_is_bounded() {
+        for xml in [
+            "<rss><channel><item><title><![CDATA[小猫]]></title></item></channel></rss>",
+            "<feed><entry><title>小猫</title></entry></feed>",
+        ] {
+            assert_eq!(
+                extract_feed(xml, &Url::parse("https://example.com/").unwrap()).unwrap()["untrusted_text"],
+                "小猫"
+            );
+        }
+    }
+
     #[test]
     fn rejects_non_public_targets() {
         for url in [

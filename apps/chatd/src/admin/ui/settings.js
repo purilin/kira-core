@@ -10,6 +10,7 @@ const groups = [
   { id: "tools", title: "工具与权限", icon: "key", sections: [
     ["工具状态", []],
     ["身份与授权", ["permissions.internal.mode", "permissions.internal.trusted_role_ceiling"]],
+    ["后台任务", ["tools.background_tasks","tools.background_min_role"]],
     ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_browse", "tools.web_fetch_min_role"]],
     ["共享工作区", ["workspace.enabled", "tools.workspace_min_role", "tools.workspace_overwrite"]],
     ["虚拟终端", ["tools.workspace_commands", "tools.command_min_role", "tools.workspace_organize", "tools.organize_min_role"]],
@@ -74,7 +75,7 @@ const settingAliases = {
   "tools.workspace_commands":"跑命令 执行命令 shell",
 };
 const settingsLinks = [
-  {id:"life",title:"生活与日程",symbol:"clock",keywords:"日程 作息 睡眠 自主规划 生活 经历 时间线 挂念"},
+  {id:"life",title:"生活与日程",symbol:"clock",keywords:"日程 作息 睡眠 自主规划 生活 经历 时间线 挂念 兴趣 任务 研究 订阅 RSS 足迹"},
   {id:"clients",title:"平台接入与配置",symbol:"key",keywords:"平台配置 接入 密钥 适配器 token 令牌"},
   {id:"memories",title:"记忆库",symbol:"stack",keywords:"画像 记忆库 编辑记忆 关系"},
 ];

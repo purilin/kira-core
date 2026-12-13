@@ -74,46 +74,74 @@ impl Inbox {
         ms: i64,
         zone: &str,
     ) -> Result<Value, Error> {
-        let since = ms - 86_400_000;
-        let mut topics = self.recent_activity_terms(since, ms).await?;
-        let tools: Vec<String> = sqlx::query_scalar(
-            "SELECT kind FROM experience_activity
+        self.planning_context(request, ms, zone, true).await
+    }
+    pub async fn planning_context(
+        &self,
+        request: &Planning,
+        ms: i64,
+        zone: &str,
+        global: bool,
+    ) -> Result<Value, Error> {
+        let mut topics = std::collections::HashSet::new();
+        let mut reserved = std::collections::BTreeSet::new();
+        if global {
+            let since = ms - 86_400_000;
+            topics = self.recent_activity_terms(since, ms).await?;
+            let tools: Vec<String> = sqlx::query_scalar(
+                "SELECT kind FROM experience_activity
              WHERE at_ms BETWEEN ? AND ? AND kind IN ('image_generate','web_fetch','web_search')
              ORDER BY at_ms DESC,id DESC LIMIT 12",
-        )
-        .bind(since)
-        .bind(ms)
-        .fetch_all(&self.0)
-        .await?;
-        for tool in tools {
-            let words: &[&str] = if tool == "image_generate" {
-                &["画画", "绘画", "插画", "画稿", "灵感"]
-            } else {
-                &["阅读", "查资料", "读书", "学点"]
-            };
-            topics.extend(words.iter().map(|v| v.to_string()));
-        }
-        let due:Vec<i64>=sqlx::query_scalar("SELECT f.due_ms FROM direct_follow_ups f
+            )
+            .bind(since)
+            .bind(ms)
+            .fetch_all(&self.0)
+            .await?;
+            for tool in tools {
+                let words: &[&str] = if tool == "image_generate" {
+                    &["画画", "绘画", "插画", "画稿", "灵感"]
+                } else {
+                    &["阅读", "查资料", "读书", "学点"]
+                };
+                topics.extend(words.iter().map(|v| v.to_string()));
+            }
+            let due:Vec<i64>=sqlx::query_scalar("SELECT f.due_ms FROM direct_follow_ups f
            JOIN searchable_memory_events e ON e.seq=f.source_seq
            WHERE f.state='open' AND f.due_ms BETWEEN ? AND ? AND f.expires_ms>? ORDER BY f.due_ms LIMIT 16")
            .bind(ms).bind(ms+86_400_000).bind(ms).fetch_all(&self.0).await?;
-        let mut reserved = std::collections::BTreeSet::new();
-        for time in due {
-            let (date, clock) = local(time, zone);
-            if date.to_string() == request.day.day {
-                reserved.insert(request.day.index(&clock));
+
+            for time in due {
+                let (date, clock) = local(time, zone);
+                if date.to_string() == request.day.day {
+                    reserved.insert(request.day.index(&clock));
+                }
             }
         }
+        let interests = self.self_interests(ms).await?;
+        let labels = self.memory_labels().await?;
+        let mut avoided = Vec::new();
+        for label in labels {
+            if let Some(row) = interests.iter().find(|r| r["id"] == label.id) {
+                if row["affinity"] == -1 {
+                    avoided.extend(label.aliases);
+                } else if row["affinity"] == 1 || global && row["score"].as_i64().unwrap_or(0) > 0 {
+                    topics.extend(label.aliases);
+                }
+            }
+        }
+        let mut avoid = Vec::new();
         let mut related = Vec::new();
         for slot in request.input["candidates"].as_array().into_iter().flatten() {
             for (i, text) in slot["choices"].as_array().into_iter().flatten().enumerate() {
                 let choice = text.as_str().unwrap_or_default().to_lowercase();
-                if topics.iter().any(|term| choice.contains(term)) {
+                if avoided.iter().any(|term| choice.contains(term)) {
+                    avoid.push(json!([slot["slot"], i]));
+                } else if topics.iter().any(|term| choice.contains(term)) {
                     related.push(json!([slot["slot"], i]))
                 }
             }
         }
-        Ok(json!({"related_choices":related,"commitment_slots":reserved}))
+        Ok(json!({"avoid_choices":avoid,"related_choices":related,"commitment_slots":reserved}))
     }
 }
 

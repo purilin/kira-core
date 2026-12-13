@@ -74,7 +74,7 @@ impl Inbox {
         conn: &mut SqliteConnection,
         turn_id: i64,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_turn_context WHERE turn_id=?1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM invalid_context WHERE turn_id=?1)")
             .bind(turn_id)
             .fetch_one(conn)
             .await

@@ -138,7 +138,7 @@ const lifePanel = (() => {
       timeline.append(row);
     }
     if (log.more) timeline.append(el("p","","仅列出这天最近的 50 项。"));
-    root.replaceChildren(editor(data),card,timeline);
+    root.replaceChildren(...(data.today===data.selected?[behaviorPanel(data.zone)]:[]),editor(data),card,timeline);
   }
   async function load(next = date, saved = false) {
     if (!saved && !canLeave()) return;

@@ -345,6 +345,16 @@ impl Inbox {
                 role: "daily_schedule",
                 content: {
                     let mut value = day.brief(&clock);
+                    let entry = &day.plan[day.index(&clock)];
+                    let mode = entry.slot.mode;
+                    let working=global && !entry.edited && matches!(mode,Mode::Free|Mode::Focus)
+                        && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM current_intentions WHERE status='running' AND due_ms>? AND kind NOT IN ('watch','feed'))").bind(ms).fetch_one(&self.0).await.unwrap_or(false);
+                    value["availability"] = json!(match mode {
+                        Mode::Sleep | Mode::Meal => "resting",
+                        _ if working => "occupied",
+                        Mode::Focus => "focused",
+                        _ => "available",
+                    });
                     if global {
                         match self.activity_context(&day, ms, zone, deps).await {
                             Ok(Some(hint)) => value["recent_activity"] = hint,

@@ -45,6 +45,9 @@ fn local_allowed(
         return false;
     }
     match tool {
+        "intent_manage" | "intent_read" => {
+            direct && options.background_tasks && role >= options.background_min_role
+        }
         "runtime_status" => direct && role == Role::Admin,
         "web_search" => options.web_search_enabled,
         crate::web_fetch::TOOL => options.web_fetch_enabled && role >= options.web_fetch_min_role,
@@ -249,7 +252,11 @@ impl ToolRuntime {
         if !drawing
             && !matches!(
                 target.client_id.as_str(),
-                Workspace::TARGET | crate::web_fetch::TARGET | "host:search" | "host:status"
+                Workspace::TARGET
+                    | chat_core::inbox::behavior::TARGET
+                    | crate::web_fetch::TARGET
+                    | "host:search"
+                    | "host:status"
             )
             && !origin_managed
             && !target_managed
@@ -315,7 +322,7 @@ impl ToolRuntime {
                 .as_ref()
                 .is_some_and(|v| v["create_only"] == false);
         let direct = !(overwrite
-            || tool == "runtime_status"
+            || matches!(tool, "intent_read" | "intent_manage" | "runtime_status")
             || matches!(
                 tool,
                 Workspace::COMMAND | Workspace::EXEC | Workspace::ORGANIZE
@@ -325,7 +332,28 @@ impl ToolRuntime {
                 Ok(true)
             );
         if internal
-            && (!self.local_allowed(&origin.client_id, origin_role, tool, direct)
+            && ((tool == "intent_manage"
+                && action.arguments.as_ref().is_some_and(|args| {
+                    if args["url"].is_string() {
+                        !self.settings.borrow().tools.web_browse
+                            || !self.local_allowed(
+                                &origin.client_id,
+                                origin_role,
+                                "web_fetch",
+                                direct,
+                            )
+                    } else {
+                        args["kind"] == "research"
+                            && (!self.search_configured()
+                                || !self.local_allowed(
+                                    &origin.client_id,
+                                    origin_role,
+                                    "web_search",
+                                    direct,
+                                ))
+                    }
+                }))
+                || !self.local_allowed(&origin.client_id, origin_role, tool, direct)
                 || (overwrite
                     && !self.local_allowed(
                         &origin.client_id,

@@ -120,6 +120,12 @@ pub(crate) fn router(
         .route("/admin/v1/chat/ticket", post(chat::ticket))
         .route("/admin/v1/chat/history", get(chat::history))
         .route("/admin/v1/chat/files/{id}", get(chat::file))
+        .route(
+            "/admin/v1/behavior",
+            get(life::behavior)
+                .post(life::manage)
+                .patch(life::preference),
+        )
         .route("/admin/v1/status", get(status))
         .route("/admin/v1/activity", get(observability::activity))
         .route("/admin/v1/logs", get(observability::logs))

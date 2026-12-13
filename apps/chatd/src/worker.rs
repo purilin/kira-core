@@ -32,6 +32,7 @@ pub async fn run(
         dispatch(&inbox, &tools, settings.clone()),
         dispatch(&inbox, &tools, settings.clone()),
         recover_claims(&inbox),
+        tools.run_intents(settings.clone(), google_auth.clone()),
         maintain(&inbox, settings.clone(), google_auth.clone()),
     );
 }
@@ -94,6 +95,10 @@ async fn maintain_once(
             .prune_self_activity(now_ms)
             .await
             .map_err(|e| e.to_string())?;
+        inbox
+            .trim_intents(now_ms)
+            .await
+            .map_err(|e| e.to_string())?;
         *last_prune = Some(Instant::now());
         let zone = &config.social_contact.timezone;
         if !config.model.name.trim().is_empty()
@@ -108,8 +113,16 @@ async fn maintain_once(
                 .await
                 .map_err(|e| e.to_string())?
         {
-            if config.memory.cross_conversation_search {
-                match inbox.planning_signals(&request, now_ms, zone).await {
+            {
+                match inbox
+                    .planning_context(
+                        &request,
+                        now_ms,
+                        zone,
+                        config.memory.cross_conversation_search,
+                    )
+                    .await
+                {
                     Ok(signals) => request.input["signals"] = signals,
                     Err(e) => tracing::warn!(event="schedule.signals_unavailable",error=%e),
                 }

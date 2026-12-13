@@ -2,6 +2,7 @@
 
 mod authorization;
 mod dispatch;
+mod intents;
 mod specs;
 use specs::*;
 mod expression;
@@ -334,7 +335,11 @@ impl CatalogProvider for ToolRuntime {
                 let reason = if !direct
                     && matches!(
                         tool.spec.id.as_str(),
-                        "runtime_status" | Workspace::EXEC | Workspace::ORGANIZE
+                        "runtime_status"
+                            | "intent_read"
+                            | "intent_manage"
+                            | Workspace::EXEC
+                            | Workspace::ORGANIZE
                     ) {
                     "private_only"
                 } else if policy.effective_role(&scope.client_id, role) < role {
@@ -475,6 +480,21 @@ impl CatalogProvider for ToolRuntime {
             }
         }
         let mut blocked = std::collections::BTreeMap::new();
+        for spec in intents::specs() {
+            if self.settings.borrow().tools.background_tasks {
+                tools.push(CatalogTool {
+                    model_name: spec.id.clone(),
+                    spec,
+                    platform: "life".into(),
+                    target: Scope {
+                        client_id: chat_core::inbox::behavior::TARGET.into(),
+                        ..scope.clone()
+                    },
+                });
+            } else {
+                blocked.insert(spec.id, "disabled");
+            }
+        }
         if self.workspace.is_some() {
             let drawing = self.settings.borrow().image_generation.clone();
             if drawing.available() {

@@ -133,6 +133,10 @@ web_search_enabled = true
 web_fetch_enabled = false
 # 关闭时只读用户给出的域名、链接或搜索结果。开启后可自主选择公网 HTTPS 网站并跟进链接。
 web_browse = false
+
+# 私聊后台任务。模型整理占用主动额度，持续联网还需允许自主浏览。
+background_tasks = false
+background_min_role = "user"
 web_fetch_min_role = "user"
 # 所有会话共用工作区。旧适配器按 guest 处理。命令仅私聊可用，最低 user。
 workspace_min_role = "guest"

@@ -82,3 +82,56 @@ pub(super) async fn change(State(state): State<AdminState>, Json(q): Json<Change
             .map_err(ApiError::internal)?,
     )
 }
+
+pub(super) async fn behavior(
+    State(state): State<AdminState>,
+    Query(q): Query<IntentQuery>,
+) -> ApiResponse {
+    let _permit = state
+        .report_reads
+        .acquire()
+        .await
+        .map_err(ApiError::internal)?;
+    let mut data = if q.id.is_some() {
+        state.inbox.read_intents(None, q.id, now_ms()).await
+    } else {
+        state.inbox.behavior_overview(now_ms()).await
+    }
+    .map_err(ApiError::internal)?;
+    let cfg = state.active.borrow();
+    data["enabled"] = json!(cfg.0.tools.background_tasks);
+    data["network"] = json!(cfg.0.tools.web_browse && cfg.0.tools.web_fetch_enabled);
+    data["allowance"] = json!(cfg.0.budget.proactive_cloud_calls_per_day);
+    Ok(Json(data))
+}
+#[derive(Deserialize)]
+pub(super) struct IntentQuery {
+    id: Option<i64>,
+}
+pub(super) async fn manage(
+    State(state): State<AdminState>,
+    Json(change): Json<chat_core::inbox::behavior::Change>,
+) -> ApiResponse {
+    state
+        .inbox
+        .change_intent(None, &change, now_ms())
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_or_unavailable_intent"))
+}
+#[derive(Deserialize)]
+pub(super) struct Preference {
+    label: String,
+    affinity: i64,
+}
+pub(super) async fn preference(
+    State(state): State<AdminState>,
+    Json(update): Json<Preference>,
+) -> ApiResponse {
+    state
+        .inbox
+        .set_affinity(&update.label, update.affinity)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_preference"))?;
+    saved(true)
+}

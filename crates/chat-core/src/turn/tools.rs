@@ -65,6 +65,8 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         return;
     };
     for (name, hint) in [
+        ("intent_read", " intent_read: 查看私聊里的后台任务及结果。"),
+        ("intent_manage", " intent_manage: 稍后处理、研究、订阅。"),
         ("history_search", " history_search: this conversation."),
         ("schedule_read", " schedule_read: 查看自己的日程。"),
         (
@@ -133,6 +135,8 @@ fn relevant(name: &str, query: &str) -> bool {
             "网页", "网址", "链接", "网站", "打开", "访问", "url", "https://", "browse",
         ],
         "web_search" => &["搜索", "联网", "上网", "搜一下", "网上", "search"],
+        "intent_read" => &["任务", "进度", "研究结果", "挂念", "订阅"],
+        "intent_manage" => &["任务", "订阅", "有空", "研究", "稍后", "监听", "后台"],
         "history_search" => &["聊天记录", "历史"],
         "attachment_save" => &["附件", "保存图片"],
         "workspace_upload" => &["上传", "发送文件", "发文件", "upload"],
@@ -292,6 +296,22 @@ pub(super) fn select(
                     "多找我",
                     "stop messaging",
                     "check in",
+                ][..],
+            ),
+            (
+                "intent_read",
+                &["任务", "进度", "研究得", "研究结果", "订阅列表", "完成了吗"][..],
+            ),
+            (
+                "intent_manage",
+                &[
+                    "有空",
+                    "帮我研究",
+                    "后台任务",
+                    "取消任务",
+                    "稍后整理",
+                    "订阅",
+                    "监控网页",
                 ][..],
             ),
             (
