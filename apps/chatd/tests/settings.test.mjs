@@ -134,3 +134,17 @@ test("Google login cancels only the pending flow on fold, navigation or sign-out
   window.dispatchEvent(new Event("pagehide"));
   assert.deepEqual(calls.filter(([method])=>method==="DELETE").map(([,id])=>id),["1","3","5"]);
 });
+
+test("private continuation links to the shared budget and validates both limits",()=>{
+  const {settingAdvice,settingConflicts}=settings();
+  const values={"attention.continuation_enabled":true,"budget.proactive_cloud_calls_per_day":0,
+    "attention.wait_minutes":61,"attention.max_checks":0};
+  const value=p=>values[p];
+  const [note,,path]=settingAdvice("私聊延续",value);
+  assert.match(note,/暂停/);
+  assert.equal(path,"budget.proactive_cloud_calls_per_day");
+  assert.equal(settingConflicts(value).size,2);
+  values["attention.wait_minutes"]=5;
+  values["attention.max_checks"]=3;
+  assert.equal(settingConflicts(value).size,0);
+});

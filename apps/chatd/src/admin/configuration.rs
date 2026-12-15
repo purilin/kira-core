@@ -382,6 +382,21 @@ const FIELDS: &[Field] = &[
         get: |c| json!(c.social_contact.relationship_mode),
     },
     Field {
+        path: "attention.continuation_enabled",
+        kind: ValueType::Bool,
+        get: |c| json!(c.attention.continuation_enabled),
+    },
+    Field {
+        path: "attention.wait_minutes",
+        kind: ValueType::Integer,
+        get: |c| json!(c.attention.wait_minutes),
+    },
+    Field {
+        path: "attention.max_checks",
+        kind: ValueType::Integer,
+        get: |c| json!(c.attention.max_checks),
+    },
+    Field {
         path: "attention.pace_replies",
         kind: ValueType::Bool,
         get: |c| json!(c.attention.pace_replies),

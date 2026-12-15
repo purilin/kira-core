@@ -39,6 +39,7 @@ impl Inbox {
         if blocked {
             for statement in [
                 "INSERT OR IGNORE INTO blocked_conversations VALUES (?1,?2,?3)".to_owned(),
+                "DELETE FROM chat_waits WHERE anchor IN (SELECT last_seq FROM conversation_scopes WHERE client_id=?1 AND account=?2 AND conversation=?3)".to_owned(),
                 format!("DELETE FROM pending_events WHERE seq IN ({room_events})"),
                 format!("DELETE FROM turn_continuations WHERE turn_id IN ({room_events})"),
                 format!("UPDATE turns SET outcome='contact_interrupted' WHERE outcome='contact_claimed'

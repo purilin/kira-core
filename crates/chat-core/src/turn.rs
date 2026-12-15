@@ -197,6 +197,7 @@ impl OutgoingMessage {
         // Optional presentation hints must never eat an otherwise valid text reply.
         let mut args = args.clone();
         let fields = args.as_object_mut()?;
+        fields.remove("chat_wait"); // Private scheduling metadata, never sent to adapters.
         if !fields.get("sticker_id").is_some_and(Value::is_i64) {
             fields.remove("sticker_id");
         }
@@ -865,7 +866,21 @@ where
         }
         tools::prefer_next(&catalog, &exchanges, &mut selection);
         let final_step = attempts == config.turn.max_model_calls || remaining == 1;
-        let (offered, local_slots) = menu.offer(&selection, &exchanges, final_step);
+        let (mut offered, local_slots) = menu.offer(&selection, &exchanges, final_step);
+        let can_wait = direct_chat
+            && !proactive
+            && config.attention.continuation_enabled
+            && config.budget.proactive_cloud_calls_per_day > 0
+            && match config.route {
+                Some(route) => route.delivery == "conversational",
+                None => inbox
+                    .conversational_turn(pending.seq)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            };
+        if can_wait && let Some(send) = offered.iter_mut().find(|t| t.name == "message_send") {
+            crate::contact_turn::offer_wait(send, config.attention.wait_minutes);
+        }
         if step_no > 0
             && media
                 .as_ref()
@@ -902,7 +917,7 @@ where
                 .processing(&origin, &pending.event.external_event_id, false)
                 .await;
         }
-        let step = match response {
+        let mut step = match response {
             Ok(step) => step,
             Err(error) => {
                 commit::failure(
@@ -924,6 +939,15 @@ where
                 return Err(error);
             }
         };
+        if !can_wait {
+            for call in &mut step.calls {
+                if call.name == "message_send"
+                    && let Some(args) = call.arguments.as_mut().and_then(Value::as_object_mut)
+                {
+                    args.remove("chat_wait");
+                }
+            }
+        }
         let mut ids = HashMap::new();
         for call in &step.calls {
             *ids.entry(call.id.as_deref()).or_insert(0) += 1;

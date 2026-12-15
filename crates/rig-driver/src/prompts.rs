@@ -133,6 +133,9 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         .iter()
         .find(|tool| tool.name == "message_send")
     {
+        if send.schema["properties"].get("chat_wait").is_some() {
+            sections.push("如果确实还有话想接着聊、想等对方回应后再决定，哪怕只发一条文字也用 message_send，在最后一条附 chat_wait。自然收尾、对方忙或想休息时省略，不为延续而追问。");
+        }
         if send.schema["properties"].get("sticker_id").is_some() {
             sections.push(STICKER);
         }

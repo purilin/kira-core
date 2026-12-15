@@ -81,6 +81,10 @@ background_check_interval_secs = 300
 direct_quiet_ms = 1500
 # 为同一会话中的连续聊天回复留出发送间隔。
 pace_replies = true
+# Conversational DMs only. Checks use proactive budget and respect quiet hours.
+continuation_enabled = true
+wait_minutes = 5 # 1..60
+max_checks = 3 # 1..10 per unanswered conversation
 group_quiet_ms = 3000
 # 活跃群被连续三次略过后休眠多久。0 关闭自动休眠。
 group_sleep_minutes = 15

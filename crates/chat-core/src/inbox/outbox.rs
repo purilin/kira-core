@@ -89,7 +89,7 @@ impl Inbox {
         static SUPERSEDED: LazyLock<String> = LazyLock::new(|| {
             format!(
             "SELECT EXISTS (SELECT 1 FROM actions a
-                WHERE a.action_id = ? AND (a.event_seq IN (SELECT event_seq FROM blocked_contact_claims)
+                WHERE a.action_id = ? AND (EXISTS (SELECT 1 FROM blocked_contact_claims b WHERE b.event_seq=a.event_seq)
                     OR EXISTS (SELECT 1 FROM blocked_conversations b
                        WHERE b.client_id=a.payload ->> '$.client_id' AND b.account=a.payload ->> '$.account'
                          AND b.conversation=a.payload ->> '$.conversation')
@@ -110,13 +110,14 @@ impl Inbox {
         trigger: &PendingEvent,
         step: Option<&crate::model::ModelStep>,
         send: Option<(&str, crate::turn::OutgoingMessage)>,
+        wait: Option<super::chat_wait::Wait>,
         dependencies: &MemoryDependencies,
     ) -> Result<&'static str, sqlx::Error> {
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM contact_claims c JOIN turns t ON t.event_seq = c.event_seq
                WHERE c.event_seq = ? AND t.outcome = 'contact_claimed'
-               AND c.event_seq NOT IN (SELECT event_seq FROM blocked_contact_claims)
+               AND NOT EXISTS (SELECT 1 FROM blocked_contact_claims b WHERE b.event_seq=c.event_seq)
                AND NOT EXISTS(SELECT 1 FROM blocked_conversations b JOIN events e ON e.seq=c.event_seq
                    WHERE b.client_id=e.client_id AND b.account=e.account
                      AND b.conversation=e.payload ->> '$.conversation'))",
@@ -125,13 +126,14 @@ impl Inbox {
             _ if !current => "superseded",
             None => "provider_failed",
             Some(s) if s.incomplete => "incomplete",
+            Some(_) if send.is_none() && wait.is_some() => "waiting",
             Some(s) if send.is_none() && (!s.calls.is_empty() || !s.text.trim().is_empty()) => {
                 "invalid_contact_reply"
             }
             _ => "silent",
         };
         let mut recorded = false;
-        if let Some((id, message)) = send.filter(|_| current) {
+        if current && (send.is_some() || wait.is_some()) {
             Self::record_memory_dependencies(&mut txn, trigger.seq, dependencies).await?;
             if Self::has_invalid_memory(&mut txn, trigger.seq).await? {
                 sqlx::query("UPDATE turns SET outcome='memory_source_invalid' WHERE event_seq=?")
@@ -141,6 +143,11 @@ impl Inbox {
                 txn.commit().await?;
                 return Ok("memory_source_invalid");
             }
+            if let Some(wait) = wait {
+                wait.extend(&mut txn, trigger.seq, send.is_some()).await?;
+            }
+        }
+        if let Some((id, message)) = send.filter(|_| current) {
             let payload = serde_json::json!({
                 "client_id": trigger.client_id, "account": trigger.event.account,
                 "conversation": trigger.event.conversation, "text": message.text, "sticker_id":message.sticker_id
@@ -176,7 +183,7 @@ impl Inbox {
         .bind(trigger.seq)
         .execute(&mut *txn)
         .await?;
-        if !recorded && current && outcome != "silent" {
+        if !recorded && current && !matches!(outcome, "silent" | "waiting") {
             sqlx::query("UPDATE direct_follow_ups SET state='open',retries=retries+1,claimed_seq=NULL,ended_ms=NULL,due_ms=?2
                 WHERE claimed_seq=?1 AND state='claimed' AND retries=0 AND expires_ms>?2")
                 .bind(trigger.seq).bind(jiff::Timestamp::now().as_millisecond()+300_000).execute(&mut *txn).await?;
@@ -224,7 +231,7 @@ impl Inbox {
         }
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE actions SET status = 'superseded'
-                     WHERE status = 'pending' AND event_seq IN (SELECT event_seq FROM blocked_contact_claims)")
+                     WHERE status = 'pending' AND EXISTS (SELECT 1 FROM blocked_contact_claims b WHERE b.event_seq=actions.event_seq)")
             .execute(&mut *txn)
             .await?;
         static CANCEL_PENDING: LazyLock<String> = LazyLock::new(|| {
@@ -295,7 +302,8 @@ impl Inbox {
                 ))
                 ORDER BY a.action_id LIMIT 1
             ) RETURNING event_seq, step_no, ordinal, json_set(payload, '$.action_id', action_id),
-                (SELECT person_key FROM contact_claims c WHERE c.event_seq = actions.event_seq)")
+                (SELECT CASE WHEN c.check_no>0 THEN 'chat_wait:' || c.check_no ELSE person_key END
+                    FROM contact_claims c WHERE c.event_seq = actions.event_seq)")
         });
         let row: Option<(i64, i64, i64, String, Option<String>)> = sqlx::query_as(&CLAIM)
             .bind(attention.pace_replies)

@@ -61,6 +61,11 @@ impl ToolRuntime {
         }
     }
 
+    pub(crate) async fn can_resume_chat(&self, scope: &Scope) -> bool {
+        let enabled = self.settings.borrow().attention.continuation_enabled;
+        enabled && self.platforms.can_send_message(scope).await
+    }
+
     pub(crate) fn search_configured(&self) -> bool {
         self.credentials.search().is_some()
     }
@@ -132,6 +137,17 @@ impl CatalogProvider for ToolRuntime {
                 config.social_contact.uses_relationships(),
             )
         };
+        if let Some(number) = person
+            .strip_prefix("chat_wait:")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            let enabled = {
+                let settings = self.settings.borrow();
+                settings.attention.continuation_enabled
+                    && (1..=settings.attention.max_checks).contains(&number)
+            };
+            return enabled && self.platforms.can_send_message(scope).await;
+        }
         if let Some(suffix) = person.strip_prefix("followup:") {
             let now_ms =
                 (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;

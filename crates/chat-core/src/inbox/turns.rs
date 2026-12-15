@@ -263,6 +263,21 @@ impl Inbox {
                     .bind(seq).bind(step_no).bind(ordinal as i64).bind(payload.to_string()).bind(now_ms).execute(&mut *txn).await?;
             }
         }
+        if !continue_turn
+            && !memory_invalid
+            && !proactive
+            && !step.incomplete
+            && attention.continuation_enabled
+            && let Some(send) = decisions
+                .iter()
+                .rev()
+                .find(|d| matches!(d.effect, Effect::Send(_)))
+            && let Some(wait) =
+                super::chat_wait::Wait::from_send(send.request, attention.wait_minutes)
+        {
+            wait.schedule(&mut txn, last, seq, contact_person, now_ms)
+                .await?;
+        }
         let model_seen = !provider_failed && !step.incomplete && !stale && !memory_invalid;
         let attempt_result = provider_failure.unwrap_or(if step.incomplete {
             "incomplete"

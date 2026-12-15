@@ -36,7 +36,15 @@ fn timing(pace: ContactPace, thought: bool, regular: bool) -> Timing {
     }
 }
 
+pub(super) struct ContactSource<'a> {
+    pub person: &'a str,
+    pub inbound_seq: i64,
+    pub thought_seq: Option<i64>,
+    pub check_no: u32,
+}
+
 pub struct ContactClaim {
+    pub(crate) pause: Option<super::chat_wait::Check>,
     pub(crate) trigger: PendingEvent,
     pub(crate) thought: Option<String>,
 }
@@ -225,14 +233,16 @@ impl Inbox {
                    WHERE a.status = 'succeeded' AND r.payload ->> '$.conversation_kind' = 'direct'
                      AND r.payload ->> '$.kind' = 'message')
                AND NOT EXISTS (SELECT 1 FROM replies WHERE status IN ('pending','in_flight') OR completed_ms > ?6)
+               AND NOT EXISTS (SELECT 1 FROM conversation_scopes s JOIN chat_waits w ON w.anchor=s.last_seq
+                   WHERE s.client_id=?1 AND s.account=?2 AND s.conversation=?3 AND w.expires_ms>?5)
                AND NOT EXISTS (SELECT 1 FROM contact_claims c WHERE c.person_key = ?4 AND
-                   (c.claimed_ms + CASE
+                   ((c.check_no=0 AND c.claimed_ms + CASE
                         WHEN EXISTS(SELECT 1 FROM actions a WHERE a.event_seq=c.event_seq AND a.status IN ('pending','in_flight','succeeded','unknown'))
                             THEN ?7 * COALESCE(pref.interval_multiplier, 1)
                         WHEN EXISTS(SELECT 1 FROM turns t WHERE t.event_seq=c.event_seq AND t.outcome='silent')
                             THEN CASE WHEN m.seq > c.event_seq OR ?9 > COALESCE(c.thought_seq,0)
                                       THEN ?10 ELSE ?8 END
-                        ELSE 1800000 END > ?5
+                        ELSE 1800000 END > ?5)
                     OR (m.seq <= c.event_seq AND EXISTS (
                        SELECT 1 FROM actions a WHERE a.event_seq = c.event_seq
                        AND a.status IN ('pending','in_flight','succeeded','unknown')))))",
@@ -246,6 +256,38 @@ impl Inbox {
         if !Self::reserve_cloud_call_on(&mut txn, utc_day, true, budget).await? {
             return Ok(None);
         }
+        let trigger = Self::insert_contact(
+            &mut txn,
+            scope,
+            now_ms,
+            ContactSource {
+                person,
+                inbound_seq,
+                thought_seq: thought.as_ref().map(|(id, _)| *id),
+                check_no: 0,
+            },
+        )
+        .await?;
+        txn.commit().await?;
+        Ok(Some(ContactClaim {
+            trigger,
+            pause: None,
+            thought: thought.map(|(_, text)| text),
+        }))
+    }
+
+    pub(super) async fn insert_contact(
+        db: &mut SqliteConnection,
+        scope: &Scope,
+        now_ms: i64,
+        source: ContactSource<'_>,
+    ) -> Result<PendingEvent, sqlx::Error> {
+        let ContactSource {
+            person,
+            inbound_seq,
+            thought_seq,
+            check_no,
+        } = source;
         // The private claim row (and never the event's kind) authenticates this trigger.
         let (seq, payload): (i64, String) = sqlx::query_as(
             "INSERT INTO events(client_id, account, external_id, received_ms, payload)
@@ -259,27 +301,23 @@ impl Inbox {
         .bind(&scope.account)
         .bind(&scope.conversation)
         .bind(now_ms)
-        .fetch_one(&mut *txn)
+        .fetch_one(&mut *db)
         .await?;
-        sqlx::query("INSERT INTO contact_claims(event_seq,person_key,inbound_seq,thought_seq,claimed_ms) VALUES(?,?,?,?,?)")
-            .bind(seq).bind(person).bind(inbound_seq).bind(thought.as_ref().map(|(id,_)| *id)).bind(now_ms)
-            .execute(&mut *txn).await?;
+        sqlx::query("INSERT INTO contact_claims(event_seq,person_key,inbound_seq,thought_seq,claimed_ms,check_no) VALUES(?,?,?,?,?,?)")
+            .bind(seq).bind(person).bind(inbound_seq).bind(thought_seq).bind(now_ms).bind(check_no)
+            .execute(&mut *db).await?;
         sqlx::query("INSERT INTO turns(event_seq,outcome) VALUES(?,'contact_claimed')")
             .bind(seq)
-            .execute(&mut *txn)
+            .execute(&mut *db)
             .await?;
         sqlx::query("INSERT INTO turn_events(turn_id,event_seq) VALUES(?,?)")
             .bind(seq)
             .bind(seq)
-            .execute(&mut *txn)
+            .execute(&mut *db)
             .await?;
 
         let trigger = Self::decode_pending(seq, scope.client_id.clone(), &payload, now_ms)?;
-        txn.commit().await?;
-        Ok(Some(ContactClaim {
-            trigger,
-            thought: thought.map(|(_, text)| text),
-        }))
+        Ok(trigger)
     }
 }
 

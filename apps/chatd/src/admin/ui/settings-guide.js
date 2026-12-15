@@ -47,6 +47,10 @@ function settingConflicts(value) {
   for (const path of ["budget.proactive_cloud_calls_per_day","memory.semantic_calls_per_day"]) {
     if (value(path)>total) errors.set(path,"不能超过每日调用总额度（"+total+" 次）。");
   }
+  for (const [key,max] of [["attention.wait_minutes",60],["attention.max_checks",10]]) {
+    const n=value(key);
+    if (n!=null && (!Number.isInteger(n) || n<1 || n>max)) errors.set(key,"请输入 1 到 "+max+" 之间的整数。");
+  }
   const max=value("attention.max_batch_wait_ms");
   const required=Math.max(value("attention.direct_quiet_ms"),value("attention.group_quiet_ms"));
   if (required>max) errors.set("attention.max_batch_wait_ms","最长等待至少需 "+required+" 毫秒，或缩短私聊、群聊等待。");
@@ -66,6 +70,7 @@ function settingAdvice(section,v) {
     case "看图与输入": return [v("model.input_modalities")?.includes("image")
       ? "平台也要支持提供图片，模型才能读取原图。" : "当前只传文字。要读取原图，请先选择「文本和图片」。"];
     case "回复风格": return ["建议先只调随机性，观察几轮再改其他项。留空沿用服务商默认值，部分模型不接受自定义采样参数。"];
+    case "私聊延续": return [!v("attention.continuation_enabled") ? "私聊延续已关闭。" : !budget ? "主动额度为 0，私聊延续暂停。先设置每日主动额度。" : "等待不消耗额度，每次检查消耗 1 次主动额度。遵守主动联系的勿扰时段。","每日额度",proactive];
     case "回复节奏": return ["自然对话会等你说完再处理，模型生成时间另计。即时交互跳过等待和模拟打字。","即时模式","attention.legacy_message_delivery"];
     case "群聊注意力": return [!observation ? "已关闭主动巡检。被提及、唤醒或互动时仍可参考同群近期消息。"
       : !budget ? "主动额度为 0，群聊不会主动巡检。" : "巡检与私聊问候共用每天 "+budget+" 次主动额度。群聊上限可设得更低，给私聊留余量。","每日额度",proactive];

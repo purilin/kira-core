@@ -63,7 +63,7 @@ impl CatalogProvider for Available {
         Ok(Default::default())
     }
     async fn contact_available(&self, person: &str, target: &Scope) -> bool {
-        person == "friend" && target == &scope()
+        (person == "friend" || person.starts_with("chat_wait:")) && target == &scope()
     }
 }
 async fn process(db: &Inbox, sent: &Mutex<Vec<String>>) -> TurnOutcome {
@@ -522,4 +522,164 @@ async fn new_thought_can_advance_one_reconsideration_but_cannot_keep_waking_it()
     run_contact(&db, &silent, request).await.unwrap();
     assert!(claim(&db, fresh + 45 * 60_000, 10).await.is_none());
     assert!(claim(&db, fresh + 2 * 3_600_000, 10).await.is_some());
+}
+
+struct Pause(bool);
+impl ModelDriver for Pause {
+    async fn step(&self, _: &Event) -> Result<ModelStep, String> {
+        unreachable!()
+    }
+    async fn complete(
+        &self,
+        req: &chat_core::model::ModelRequest<'_>,
+    ) -> Result<ModelStep, String> {
+        let tool = req.tools.iter().find(|t| t.name == "message_send").unwrap();
+        assert_eq!(tool.schema["properties"].get("chat_wait").is_some(), self.0);
+        let mut s = send("杯子烧好了吗？");
+        s.calls[0].arguments.as_mut().unwrap()["chat_wait"] = json!({"note":"聊釉色"});
+        Ok(s)
+    }
+    async fn contact(&self, req: &ContactRequest) -> Result<ModelStep, String> {
+        let (check, limit) = req.check_progress().unwrap();
+        assert_eq!(req.thought.as_deref(), Some("聊釉色"));
+        assert_eq!(req.tools().len(), if check < limit { 2 } else { 1 });
+        let mut s = send("我还想到一种釉色");
+        if check == 1 && limit > 1 {
+            s.calls[0].name = "conversation_wait".into();
+            s.calls[0].arguments = Some(json!({"note":"聊釉色","minutes":2}));
+        } else {
+            s.calls[0].arguments.as_mut().unwrap()["chat_wait"] = json!({"note":"聊釉色"});
+        }
+        Ok(s)
+    }
+}
+fn wait_settings() -> Attention {
+    Attention {
+        pace_replies: false,
+        direct_quiet_ms: 0,
+        ..Default::default()
+    }
+}
+fn wait_budget() -> Budget {
+    Budget {
+        total_cloud_calls_per_day: 20,
+        proactive_cloud_calls_per_day: 6,
+    }
+}
+async fn initiate(db: &Inbox, id: &str, chat: bool, succeeds: bool) {
+    use chat_core::event::Delivery;
+    let mut e = event(id);
+    e.conversation_options.delivery = Some(if chat {
+        Delivery::Conversational
+    } else {
+        Delivery::Immediate
+    });
+    db.publish("ws", &e).await.unwrap();
+    let result = run_with_catalog(
+        db,
+        &Pause(chat),
+        &wait_budget(),
+        (&Turn::default(), &wait_settings()),
+        ("test", false),
+        &Available,
+        |action| {
+            assert_eq!(action.text, "杯子烧好了吗？");
+            async move {
+                if succeeds {
+                    ActionStatus::Succeeded
+                } else {
+                    ActionStatus::Rejected
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, TurnOutcome::ActionRecorded);
+}
+
+#[tokio::test]
+async fn private_pause_survives_restart_and_never_resets_the_check_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wait.db");
+    let db = Inbox::open(&path).await.unwrap();
+    initiate(&db, "start", true, true).await;
+    let now = jiff::Timestamp::now().as_millisecond();
+    assert!(db.due_chat_waits(now + 240_000).await.unwrap().is_empty());
+    db.close().await;
+    let db = Inbox::open(&path).await.unwrap();
+    let due = now + 310_000;
+    let settings = wait_settings();
+    let budget = wait_budget();
+    for check in 1..=3 {
+        let waits = db.due_chat_waits(due).await.unwrap();
+        assert_eq!(waits.len(), 1);
+        let anchor = waits[0].0;
+        assert!(
+            db.claim_chat_wait(anchor, due, "test", &Budget::default(), &settings)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let claim = db
+            .claim_chat_wait(anchor, due, "test", &budget, &settings)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.claim_chat_wait(anchor, due, "test", &budget, &settings)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let outcome = run_contact(&db, &Pause(true), claim).await.unwrap();
+        if check == 1 {
+            assert_eq!(outcome, TurnOutcome::Silent);
+            assert_eq!(db.due_chat_waits(now + 130_000).await.unwrap().len(), 1);
+        } else {
+            assert_eq!(outcome, TurnOutcome::ActionRecorded);
+            assert!(db.due_chat_waits(due).await.unwrap().is_empty());
+            assert!(
+                chat_core::turn::run_outbox_once(&db, &Available, &settings, |_| async {
+                    ActionStatus::Succeeded
+                })
+                .await
+                .unwrap()
+            );
+        }
+    }
+    assert!(db.due_chat_waits(due).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn immediate_failed_and_interrupted_replies_do_not_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Inbox::open(&dir.path().join("wait.db")).await.unwrap();
+    let due = jiff::Timestamp::now().as_millisecond() + 310_000;
+    initiate(&db, "fast", false, true).await;
+    assert!(db.due_chat_waits(due).await.unwrap().is_empty());
+    initiate(&db, "failed", true, false).await;
+    assert!(db.due_chat_waits(due).await.unwrap().is_empty());
+    initiate(&db, "first", true, true).await;
+    assert_eq!(db.due_chat_waits(due).await.unwrap().len(), 1);
+    db.publish("ws", &event("interrupt")).await.unwrap();
+    assert!(db.due_chat_waits(due).await.unwrap().is_empty());
+    process(&db, &Mutex::default()).await;
+    initiate(&db, "second", true, true).await;
+    let anchor = db.due_chat_waits(due).await.unwrap()[0].0;
+    let settings = Attention {
+        max_checks: 1,
+        ..wait_settings()
+    };
+    let claim = db
+        .claim_chat_wait(anchor, due, "test", &wait_budget(), &settings)
+        .await
+        .unwrap()
+        .unwrap();
+    db.publish("ws", &event("interrupt again")).await.unwrap();
+    assert_eq!(
+        run_contact(&db, &Pause(true), claim).await.unwrap(),
+        TurnOutcome::Silent
+    );
+    assert!(db.due_chat_waits(due).await.unwrap().is_empty());
 }

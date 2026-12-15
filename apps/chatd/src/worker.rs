@@ -99,6 +99,14 @@ async fn maintain_once(
     let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
     if last_prune.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
         inbox
+            .clear_chat_waits(
+                now_ms,
+                config.attention.continuation_enabled
+                    && config.budget.proactive_cloud_calls_per_day > 0,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        inbox
             .prune_self_activity(now_ms)
             .await
             .map_err(|e| e.to_string())?;
@@ -446,6 +454,39 @@ async fn check_contacts(
                     config.memory.cross_conversation_search,
                 )
                 .await;
+            }
+        }
+        if config.attention.continuation_enabled {
+            for (anchor, scope) in inbox
+                .due_chat_waits(now_ms)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                if current_mode(inbox, config).await == Some(chat_core::inbox::life::Mode::Sleep) {
+                    return Ok(outcome);
+                }
+                if !tools.can_resume_chat(&scope).await {
+                    continue;
+                }
+                let Some(_active) = inbox.start_contact(&scope).await else {
+                    continue;
+                };
+                if let Some(claim) = inbox
+                    .claim_chat_wait(anchor, now_ms, &day, &config.budget, &config.attention)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    tracing::info!(event = "chat_wait.claimed", turn_id = claim.turn_id());
+                    let caps = tools.reply_capabilities(&scope, &[]).await;
+                    return chat_core::contact_turn::run_contact_with_context(
+                        inbox,
+                        driver,
+                        claim,
+                        caps,
+                        config.memory.cross_conversation_search,
+                    )
+                    .await;
+                }
             }
         }
     }

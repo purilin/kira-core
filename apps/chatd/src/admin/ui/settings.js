@@ -10,6 +10,7 @@ const groups = [
   ] },
   { id: "attention", title: "回复与注意力", icon: "clock", sections: [
     ["回复节奏", ["attention.direct_quiet_ms", "attention.group_quiet_ms", "attention.max_batch_wait_ms", "attention.pace_replies"]],
+    ["私聊延续", ["attention.continuation_enabled","attention.wait_minutes","attention.max_checks"]],
     ["即时与合批", ["attention.legacy_message_delivery"]],
     ["群聊注意力", ["attention.wake_keywords", "attention.group_observation_calls_per_day", "attention.group_sleep_minutes"]],
     ["会话黑名单", []],
@@ -76,6 +77,9 @@ const settingAliases = {
   "persona.system_prompt":"人设 性格 角色 核心提示词 system prompt",
   "attention.wake_keywords":"关键词唤醒 唤醒词 关键字",
   "attention.group_observation_calls_per_day":"巡群 群聊额度 潜水 关闭巡检",
+  "attention.continuation_enabled":"一问一答 私聊延续 追问 没回复 后续",
+  "attention.wait_minutes":"再等多久 无回复 超时",
+  "attention.max_checks":"等待次数 回看次数 上限",
   "attention.pace_replies":"秒回 打字间隔 回复延迟",
   "social_contact.pace":"主动聊天 主动联系频率 主动问候冷却 挂念",
   "social_contact.relationship_mode":"主动问候 主动聊天 熟人 主动模式",

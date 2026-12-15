@@ -248,6 +248,9 @@ pub struct Attention {
     pub background_check_interval_secs: u64,
     pub direct_quiet_ms: u32,
     pub pace_replies: bool,
+    pub continuation_enabled: bool,
+    pub wait_minutes: u32,
+    pub max_checks: u32,
     pub group_quiet_ms: u32,
     pub group_observation_calls_per_day: u32,
     pub group_sleep_minutes: u32,
@@ -263,6 +266,9 @@ impl Default for Attention {
             background_check_interval_secs: 300,
             direct_quiet_ms: 1500,
             pace_replies: true,
+            continuation_enabled: true,
+            wait_minutes: 5,
+            max_checks: 3,
             group_quiet_ms: 3000,
             group_observation_calls_per_day: 20,
             group_sleep_minutes: 15,
@@ -499,6 +505,11 @@ impl Config {
             })
         {
             return Err("attention.wake_keywords: expected at most 64 non-empty keywords of up to 128 bytes on a single line each".into());
+        }
+        if !(1..=60).contains(&config.attention.wait_minutes)
+            || !(1..=10).contains(&config.attention.max_checks)
+        {
+            return Err("attention: wait_minutes must be 1..=60, max_checks 1..=10".into());
         }
         if config.attention.max_batch_wait_ms == 0
             || config.attention.direct_quiet_ms > config.attention.max_batch_wait_ms

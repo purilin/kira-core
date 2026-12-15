@@ -1,5 +1,6 @@
 //! One decision for a durably claimed, budgeted social contact opportunity.
 
+use crate::inbox::chat_wait::{Check, Wait};
 use crate::{
     catalog::{OfferedTool, Scope},
     context::HistoryItem,
@@ -7,10 +8,22 @@ use crate::{
     model::{ModelDriver, ModelStep},
     turn::{Effect, OutgoingMessage, ReplyCapabilities, ReplyOptions, TurnOutcome, builtin_effect},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+
+fn wait_schema(minutes: u32) -> Value {
+    json!({"type":"object","description":format!("只在话题未尽时安排一次私下回看。默认等 {minutes} 分钟。对方先说话则取消。"),
+        "properties":{"note":{"type":"string","maxLength":120,"description":"稍后想接着聊什么，简短记录，不发给对方"},
+            "minutes":{"type":"integer","minimum":1,"maximum":60}},
+        "required":["note"],"additionalProperties":false})
+}
+
+pub(crate) fn offer_wait(send: &mut OfferedTool, minutes: u32) {
+    send.schema["properties"]["chat_wait"] = wait_schema(minutes);
+}
 
 /// Bounded, chronological entries from the contact's single conversation.
 pub struct ContactRequest {
+    pause: Option<Check>,
     pub history: Vec<Value>,
     pub thought: Option<String>,
     pub memory: Vec<HistoryItem>,
@@ -18,6 +31,26 @@ pub struct ContactRequest {
 }
 
 impl ContactRequest {
+    pub fn check_progress(&self) -> Option<(u32, u32)> {
+        self.pause.map(|p| (p.number, p.limit))
+    }
+
+    pub fn tools(&self) -> Vec<OfferedTool> {
+        let mut send = self.send_tool();
+        if let Some(check) = self.pause.filter(|p| p.number < p.limit) {
+            offer_wait(&mut send, check.minutes);
+            return vec![
+                send,
+                OfferedTool {
+                    name: "conversation_wait".into(),
+                    description: "这次不发消息，稍后再考虑。单独调用。".into(),
+                    schema: wait_schema(check.minutes),
+                },
+            ];
+        }
+        vec![send]
+    }
+
     /// Only offer the single-message shape that contact_send can commit.
     pub fn send_tool(&self) -> OfferedTool {
         let mut send = OfferedTool {
@@ -122,6 +155,7 @@ pub async fn run_contact_with_context(
     .await;
     replies.context(&mut memory);
     let request = ContactRequest {
+        pause: claim.pause,
         replies,
         history: entries.into_iter().rev().collect(),
         thought: claim.thought,
@@ -130,8 +164,21 @@ pub async fn run_contact_with_context(
     let result = driver.contact(&request).await;
     let step = result.as_ref().ok();
     let send = step.and_then(|step| contact_send(step, &request.replies));
+    let wait = request.pause.filter(|p| p.number < p.limit).and_then(|p| {
+        let step = step.filter(|s| !s.incomplete)?;
+        let [call] = step.calls.as_slice() else {
+            return None;
+        };
+        if send.is_some() {
+            Wait::from_send(call, p.minutes)
+        } else if call.name == "conversation_wait" && step.text.trim().is_empty() {
+            Wait::parse(call.arguments.as_ref()?, p.minutes)
+        } else {
+            None
+        }
+    });
     let outcome = inbox
-        .finish_contact(trigger, step, send, &dependencies)
+        .finish_contact(trigger, step, send, wait, &dependencies)
         .await
         .map_err(|error| error.to_string())?;
     // TurnOutcome describes worker progress. The persisted outcome distinguishes

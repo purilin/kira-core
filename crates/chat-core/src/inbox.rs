@@ -16,6 +16,7 @@ mod lanes;
 pub use lanes::ActiveConversation;
 mod clients;
 pub use clients::ActorScope;
+pub(crate) mod chat_wait;
 mod contact;
 mod conversation_attention;
 mod conversation_block;
