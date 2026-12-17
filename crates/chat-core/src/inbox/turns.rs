@@ -444,6 +444,7 @@ impl Inbox {
             );
         }
         if has_actions && !memory_invalid {
+            self.notify_admin("action", None, "pending");
             self.1.outbox.notify_one();
         }
         Ok(if refresh {
@@ -562,10 +563,14 @@ impl Inbox {
     }
 
     pub(crate) async fn abandon_continuation(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM turn_continuations WHERE turn_id = ?")
+        let deleted = sqlx::query("DELETE FROM turn_continuations WHERE turn_id = ?")
             .bind(id)
             .execute(&self.0)
-            .await?;
+            .await?
+            .rows_affected();
+        if deleted > 0 {
+            self.notify_admin("turn", Some(id), "abandoned");
+        }
         Ok(())
     }
 

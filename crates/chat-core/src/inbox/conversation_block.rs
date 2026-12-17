@@ -57,6 +57,10 @@ impl Inbox {
                 .execute(&mut *txn).await?;
         }
         txn.commit().await?;
+        if blocked {
+            self.notify_admin("turn", None, "blocked");
+            self.notify_admin("action", None, "superseded");
+        }
         self.1.turns.notify_one();
         self.1.outbox.notify_one();
         Ok(true)

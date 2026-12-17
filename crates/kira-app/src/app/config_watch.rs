@@ -148,10 +148,10 @@ impl ConfigWatcher {
         }
         self.prompts_last_seen = Some(content);
         kira_capabilities::ai::reload_prompts(Some(prompts_path.as_path()));
-        tracing::info!(
-            event = "prompts.reloaded",
+        tracing::debug!(
+            event = "prompts.reload_triggered",
             prompts_path = %prompts_path.display(),
-            "prompts file reloaded"
+            "prompts file changed; triggered reload"
         );
     }
 

@@ -105,7 +105,7 @@ impl Tts {
         if self
             .base_url
             .as_deref()
-            .is_some_and(|v| !super::valid_api_base_url(v))
+            .is_some_and(|v| !super::valid_api_base_url(v, false))
         {
             return Err(
                 "tts.base_url: use HTTPS or a loopback HTTP endpoint without credentials or query"

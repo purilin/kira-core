@@ -111,7 +111,10 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
                     })
                     .await
             }
-            None => std::future::pending().await,
+            None => {
+                let _ = admin_shutdown.wait_for(|&v| v).await;
+                Ok(())
+            }
         }
     };
     tokio::pin!(admin_server);
@@ -143,7 +146,7 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
             _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    let _ = server.await;
+                    let _ = tokio::join!(server, admin_server);
                 })
                 .await;
                 return Ok(());

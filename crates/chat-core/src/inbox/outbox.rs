@@ -141,6 +141,7 @@ impl Inbox {
                     .execute(&mut *txn)
                     .await?;
                 txn.commit().await?;
+                self.notify_admin("turn", Some(trigger.seq), "memory_source_invalid");
                 return Ok("memory_source_invalid");
             }
             if let Some(wait) = wait {

@@ -36,11 +36,13 @@ pub(super) async fn run(
     impl Drop for SpeechQuotaGuard {
         fn drop(&mut self) {
             if self.armed {
-                let inbox = self.inbox.clone();
-                let day = std::mem::take(&mut self.day);
-                tokio::spawn(async move {
-                    let _ = inbox.release_speech(&day).await;
-                });
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let inbox = self.inbox.clone();
+                    let day = std::mem::take(&mut self.day);
+                    handle.spawn(async move {
+                        let _ = inbox.release_speech(&day).await;
+                    });
+                }
             }
         }
     }
@@ -63,8 +65,8 @@ pub(super) async fn run(
     if result.is_ok() {
         guard.armed = false;
     } else {
-        guard.armed = false;
         let _ = rt.inbox.release_speech(&day).await;
+        guard.armed = false;
     }
     result
 }

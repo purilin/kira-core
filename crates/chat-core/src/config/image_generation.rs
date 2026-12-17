@@ -70,10 +70,10 @@ impl ImageGeneration {
         if self
             .base_url
             .as_deref()
-            .is_some_and(|url| !super::valid_api_base_url(url))
+            .is_some_and(|url| !super::valid_api_base_url(url, true))
         {
             return Err(
-                "image_generation.base_url: use HTTPS or a loopback HTTP endpoint without credentials or query"
+                "image_generation.base_url: expected an HTTP(S) API base URL without credentials, query or fragment"
                     .into(),
             );
         }

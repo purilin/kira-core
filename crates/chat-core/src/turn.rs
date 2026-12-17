@@ -1127,6 +1127,9 @@ where
     tracing::info!(event = "turn.completed", turn_id = pending.seq, outcome = ?outcome,
         batch_size = batch.len());
     catalog_for.finished(&origin, pending.seq, &outcome);
+    if outcome == TurnOutcome::BudgetExhausted {
+        catalog_for.turn_status(&origin, pending.seq).await;
+    }
     Ok(Some(outcome))
 }
 
