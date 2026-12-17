@@ -32,7 +32,9 @@ pub struct UploadFile {
     pub bytes: axum::body::Bytes,
 }
 
-pub const FILE_UPLOAD: &str = "file.upload";
+pub use kira_protocol::ConversationGuidance;
+
+pub const FILE_UPLOAD: &str = kira_protocol::TOOL_FILE_UPLOAD;
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub enum Transfer {
@@ -50,44 +52,6 @@ pub struct Dispatch {
     pub deadline: Instant,
     pub action: Action,
     pub completion: oneshot::Sender<ActionStatus>,
-}
-
-#[derive(Default, serde::Deserialize)]
-pub struct ConversationGuidance {
-    common: Option<String>,
-    direct: Option<String>,
-    group: Option<String>,
-}
-
-impl ConversationGuidance {
-    pub fn oversized_field(&self) -> Option<&'static str> {
-        [
-            ("conversation_guidance.common", &self.common),
-            ("conversation_guidance.direct", &self.direct),
-            ("conversation_guidance.group", &self.group),
-        ]
-        .into_iter()
-        .find_map(|(field, value)| {
-            value
-                .as_ref()
-                .is_some_and(|text| text.len() > 512)
-                .then_some(field)
-        })
-    }
-
-    fn for_kind(&self, kind: Option<ConversationKind>) -> Vec<&str> {
-        let specific = match kind {
-            Some(ConversationKind::Direct) => self.direct.as_deref(),
-            Some(ConversationKind::Group) => self.group.as_deref(),
-            None => None,
-        };
-        [self.common.as_deref(), specific]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .collect()
-    }
 }
 
 pub struct Session {
@@ -156,11 +120,16 @@ impl PlatformSessions {
             && session.accounts.contains(&scope.account)
             && let Some(sender) = &session.processing
         {
-            let _ = sender.try_send(
-                serde_json::json!({"type":"processing","account":scope.account,
-                "conversation":scope.conversation,"external_event_id":external_id,"active":active,
-                "ttl_ms":if active {45000} else {0}}),
-            );
+            let frame = kira_protocol::ServerFrame::Processing(kira_protocol::ProcessingFrame {
+                account: scope.account.clone(),
+                conversation: scope.conversation.clone(),
+                external_event_id: external_id.to_owned(),
+                active,
+                ttl_ms: if active { 45000 } else { 0 },
+            });
+            if let Ok(value) = serde_json::to_value(frame) {
+                let _ = sender.try_send(value);
+            }
         }
     }
 

@@ -2,13 +2,7 @@ use super::Inbox;
 use crate::catalog::Scope;
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActorScope {
-    #[default]
-    Conversation,
-    Account,
-}
+pub use kira_protocol::ActorScope;
 
 impl Inbox {
     pub async fn set_actor_scope(

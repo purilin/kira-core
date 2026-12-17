@@ -1,13 +1,18 @@
 //! Administrator-only side channel. No configuration request enters the tool catalog or outbox.
-use serde_json::{Value, json};
+use kira_protocol::{
+    ADAPTER_CONFIG_LIMIT_BYTES, ADAPTER_CONFIG_VERSION, AdapterConfigDeclaration,
+    AdapterConfigScope, ServerFrame,
+};
+use serde_json::Value;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use uuid::Uuid;
 
-pub const LIMIT: usize = 64 * 1024;
+pub const LIMIT: usize = ADAPTER_CONFIG_LIMIT_BYTES;
+
 pub struct Request {
     pub id: Uuid,
-    pub frame: Value,
+    pub frame: ServerFrame,
     pub response: oneshot::Sender<Value>,
 }
 
@@ -38,7 +43,7 @@ impl Link {
             .unwrap_or_default();
         let instance = scopes.iter().any(|v| v == "instance");
         let account = scopes.iter().any(|v| v == "account");
-        let enabled = value["version"] == 1
+        let enabled = value["version"] == ADAPTER_CONFIG_VERSION
             && (instance || account)
             && scopes.len() == usize::from(instance) + usize::from(account);
         (
@@ -53,23 +58,33 @@ impl Link {
         )
     }
 
-    pub fn declaration(&self, accounts: Option<&HashSet<String>>) -> Value {
-        let mut scopes = vec![];
+    pub fn declaration_typed(&self, accounts: Option<&HashSet<String>>) -> AdapterConfigDeclaration {
+        let mut scopes = Vec::new();
         if self.instance {
-            scopes.push("instance");
+            scopes.push(AdapterConfigScope::Instance);
         }
         if self.account {
-            scopes.push("account");
+            scopes.push(AdapterConfigScope::Account);
         }
-        let mut info = json!({"version":1,"scopes":scopes});
-        if self.account
-            && let Some(accounts) = accounts
-        {
-            let mut sorted: Vec<_> = accounts.iter().collect();
-            sorted.sort();
-            info["accounts"] = json!(sorted);
+        let accounts = if self.account {
+            accounts.map(|set| {
+                let mut sorted: Vec<String> = set.iter().cloned().collect();
+                sorted.sort();
+                sorted
+            })
+        } else {
+            None
+        };
+        AdapterConfigDeclaration {
+            version: ADAPTER_CONFIG_VERSION,
+            scopes,
+            accounts,
         }
-        info
+    }
+
+    pub fn declaration(&self, accounts: Option<&HashSet<String>>) -> Value {
+        serde_json::to_value(self.declaration_typed(accounts))
+            .expect("AdapterConfigDeclaration is serializable")
     }
 
     pub fn supports(&self, account: Option<&str>) -> bool {
@@ -87,16 +102,20 @@ impl Link {
     ) -> Result<Value, Failure> {
         let _slot = self.slots.try_acquire().map_err(|_| Failure::Busy)?;
         let id = Uuid::new_v4();
-        let mut frame = json!({"type":"config.get","request_id":id});
-        if let Some(account) = account {
-            frame["account"] = json!(account);
-        }
-        if let Some((revision, changes)) = patch {
-            frame["type"] = json!("config.patch");
-            frame["revision"] = json!(revision);
-            frame["changes"] = changes;
-        }
-        if frame.to_string().len() > LIMIT {
+        let frame = match patch {
+            Some((revision, changes)) => ServerFrame::ConfigPatch {
+                request_id: id,
+                account: account.map(str::to_owned),
+                revision: revision.to_owned(),
+                changes,
+            },
+            None => ServerFrame::ConfigGet {
+                request_id: id,
+                account: account.map(str::to_owned),
+            },
+        };
+        let encoded = serde_json::to_string(&frame).map_err(|_| Failure::TooLarge)?;
+        if encoded.len() > LIMIT {
             return Err(Failure::TooLarge);
         }
         let (response, rx) = oneshot::channel();

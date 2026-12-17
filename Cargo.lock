@@ -251,6 +251,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "jiff",
+ "kira-protocol",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1412,6 +1413,7 @@ dependencies = [
  "axum",
  "chat-core",
  "image",
+ "kira-protocol",
  "serde",
  "serde_json",
  "tempfile",
@@ -1420,6 +1422,15 @@ dependencies = [
  "uuid",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "kira-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

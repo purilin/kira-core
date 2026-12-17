@@ -3,15 +3,13 @@ mod auth_cache;
 pub mod clients;
 pub mod platforms;
 pub mod plugins;
-use crate::platforms::authorization::{Authorization, Decision};
+use crate::platforms::authorization::Decision;
 pub mod files;
 pub mod replies;
 
-use crate::{
-    platforms::{
-        ConversationGuidance, Dispatch, FILE_UPLOAD, PlatformSessions, Session, Transfer,
-        media::{MAX_ATTACHMENT_BYTES, MAX_CHUNK_BYTES, MediaCapabilities, MediaDispatch, Upload},
-    },
+use crate::platforms::{
+    Dispatch, FILE_UPLOAD, PlatformSessions, Session, Transfer,
+    media::{MAX_ATTACHMENT_BYTES, MAX_CHUNK_BYTES, MediaDispatch, Upload},
 };
 use axum::{
     Router,
@@ -24,15 +22,19 @@ use axum::{
     routing::get,
 };
 use chat_core::{
-    catalog::{Scope, ToolSpec, matches_schema},
+    catalog::{Scope, matches_schema},
     config::Config,
     event::{Delivery, Event, Hint},
-    inbox::{ActorScope, Inbox},
+    inbox::Inbox,
     media::{ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN},
     plugin::PluginRegistry,
     turn::ActionStatus,
 };
-use serde::Deserialize;
+use kira_protocol::{
+    AUTHORIZATION_VERSION, ActionFrame, AuthorizationAck, ClientFrame, ErrorFrame, Hello, HelloAck,
+    MEDIA_VERSION, MediaAck, MessageSendCapabilities, PROTOCOL_VERSION, ServerFrame,
+    TOOL_MEDIA_FETCH, TOOL_MESSAGE_SEND, decode_media_chunk,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -140,79 +142,6 @@ impl Gateway {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Frame {
-    Hello {
-        version: u32,
-        accounts: HashSet<String>,
-        #[serde(default)]
-        actor_scope: ActorScope,
-        #[serde(default)]
-        tools: HashSet<String>,
-        #[serde(default)]
-        capabilities: Vec<ToolSpec>,
-        #[serde(default)]
-        authorization: Option<Authorization>,
-        #[serde(default)]
-        media: MediaCapabilities,
-        #[serde(default)]
-        message_send: MessageSendCapabilities,
-        #[serde(default)]
-        processing: bool,
-        #[serde(default)]
-        turn_status: bool,
-        #[serde(default)]
-        conversation_guidance: ConversationGuidance,
-        #[serde(default)]
-        adapter_config: Value,
-    },
-    #[serde(rename = "config.result")]
-    ConfigResult {
-        request_id: Uuid,
-        #[serde(flatten)]
-        result: Value,
-    },
-    Event(Event),
-    #[serde(rename = "authz.result")]
-    AuthResult {
-        request_id: Uuid,
-        #[serde(flatten)]
-        decision: Decision,
-    },
-    #[serde(rename = "authz.changed")]
-    AuthChanged {
-        account: String,
-        revision: String,
-    },
-    Result {
-        action_id: i64,
-        ok: bool,
-        #[serde(default)]
-        data: Option<Value>,
-        #[serde(default)]
-        error: Option<Value>,
-    },
-    #[serde(rename = "media.begin")]
-    MediaBegin {
-        request_id: Uuid,
-        #[serde(default)]
-        mime: Value,
-        #[serde(default)]
-        size_bytes: Value,
-    },
-    #[serde(rename = "media.end")]
-    MediaEnd {
-        request_id: Uuid,
-    },
-    #[serde(rename = "media.error")]
-    MediaError {
-        request_id: Uuid,
-        #[serde(default)]
-        code: Value,
-    },
-}
-
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")?
@@ -239,6 +168,13 @@ async fn connect(
     }
 }
 
+async fn send_frame(socket: &mut WebSocket, frame: &ServerFrame) -> bool {
+    let Ok(text) = serde_json::to_string(frame) else {
+        return false;
+    };
+    write_frame(socket, Message::Text(text.into())).await
+}
+
 async fn send(socket: &mut WebSocket, payload: Value) -> bool {
     write_frame(socket, Message::Text(payload.to_string().into())).await
 }
@@ -248,17 +184,6 @@ async fn write_frame(socket: &mut WebSocket, frame: Message) -> bool {
         tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await,
         Ok(Ok(()))
     )
-}
-
-#[derive(Default, Deserialize, serde::Serialize)]
-#[serde(default)]
-struct MessageSendCapabilities {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    stickers: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    voice: bool,
-    parts: bool,
-    reply: bool,
 }
 
 struct PendingResult {
@@ -273,8 +198,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let Ok(Some(Ok(Message::Text(text)))) = hello else {
         return;
     };
-    let Ok(Frame::Hello {
-        version: 1,
+    let Ok(ClientFrame::Hello(Hello {
+        version: PROTOCOL_VERSION,
         accounts,
         actor_scope,
         tools,
@@ -286,15 +211,15 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         conversation_guidance,
         adapter_config,
         authorization,
-    }) = serde_json::from_str(&text)
+    })) = serde_json::from_str(&text)
     else {
-        send(&mut socket, json!({"type":"error","code":"invalid_hello"})).await;
+        send_frame(&mut socket, &ServerFrame::Error(ErrorFrame::new("invalid_hello"))).await;
         return;
     };
     if let Some(field) = conversation_guidance.oversized_field() {
-        send(
+        send_frame(
             &mut socket,
-            json!({"type":"error","code":"invalid_conversation_guidance","field":field}),
+            &ServerFrame::Error(ErrorFrame::with_field("invalid_conversation_guidance", field)),
         )
         .await;
         return;
@@ -306,9 +231,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             || !accounts.contains("kira")
             || !authorization.as_ref().is_some_and(|a| a.routes.is_empty()))
     {
-        send(
+        send_frame(
             &mut socket,
-            json!({"type":"error","code":"invalid_web_session"}),
+            &ServerFrame::Error(ErrorFrame::new("invalid_web_session")),
         )
         .await;
         return;
@@ -318,20 +243,20 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         || authorization.as_ref().is_some_and(|auth| {
             auth.routes.len() > 8
                 || auth.conversation_results.len() > 64
-                || auth.version != 1
+                || auth.version != AUTHORIZATION_VERSION
                 || !valid_revision(&auth.revision)
                 || auth.standard.keys().any(|tool| {
                     !matches!(
                         tool.as_str(),
-                        "message.send" | "file.upload" | "media.fetch"
+                        TOOL_MESSAGE_SEND | FILE_UPLOAD | TOOL_MEDIA_FETCH
                     )
                 })
                 || capabilities.iter().any(|spec| spec.min_role.is_none())
         })
     {
-        send(
+        send_frame(
             &mut socket,
-            json!({"type":"error","code":"invalid_authorization"}),
+            &ServerFrame::Error(ErrorFrame::new("invalid_authorization")),
         )
         .await;
         return;
@@ -340,13 +265,13 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if capabilities.len() > 64
         || capabilities.iter().any(|spec| {
             !spec.is_valid()
-                || matches!(spec.id.as_str(), "message.send" | FILE_UPLOAD)
+                || matches!(spec.id.as_str(), TOOL_MESSAGE_SEND | FILE_UPLOAD)
                 || available.insert(spec.id.clone(), spec.clone()).is_some()
         })
     {
-        send(
+        send_frame(
             &mut socket,
-            json!({"type":"error","code":"invalid_capabilities"}),
+            &ServerFrame::Error(ErrorFrame::new("invalid_capabilities")),
         )
         .await;
         return;
@@ -366,7 +291,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         },
         session,
     );
-    let config_ack = config.as_ref().map(|link| link.declaration(None));
+    let config_ack = config.as_ref().map(|link| link.declaration_typed(None));
     let mut config_results = HashMap::<Uuid, oneshot::Sender<Value>>::new();
     let (sender, mut replaced) = oneshot::channel();
     let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
@@ -390,9 +315,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     {
         drop(registration);
         tracing::warn!(event = "adapter.actor_scope_failed", client_id = %client, %error);
-        send(
+        send_frame(
             &mut socket,
-            json!({"type":"error","code":"storage_unavailable"}),
+            &ServerFrame::Error(ErrorFrame::new("storage_unavailable")),
         )
         .await;
         return;
@@ -427,40 +352,29 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         )
         .await;
     drop(registration);
-    let mut ack =
-        json!({"type":"hello_ack","version":1,"client_id":client,"actor_scope":actor_scope});
-    if let Some(info) = &config_ack {
-        ack["adapter_config"] = info.clone();
-    }
-    if turn_status {
-        ack["turn_status"] = json!(true);
-    }
-    if processing {
-        ack["processing"] = json!(true);
-    }
-    if !tools.contains("message.send") {
+    if !tools.contains(TOOL_MESSAGE_SEND) {
         message_send = MessageSendCapabilities::default();
     }
-    if message_send.parts || message_send.reply || message_send.stickers || message_send.voice {
-        ack["message_send"] = json!(message_send);
-    }
-    if media.enabled() {
-        ack["media"] = json!({
-            "version": 1,
-            "max_chunk_bytes": MAX_CHUNK_BYTES,
-        });
-        if media.fetch {
-            ack["media"]["max_image_bytes"] = json!(MAX_IMAGE_BYTES);
-        }
-        if media.attachments {
-            ack["media"]["attachments"] = json!(true);
-            ack["media"]["max_attachment_bytes"] = json!(MAX_ATTACHMENT_BYTES);
-        }
-    }
-    if roles {
-        ack["authorization"] = json!({"version":1});
-    }
-    if send(&mut socket, ack).await {
+    let ack = ServerFrame::HelloAck(HelloAck {
+        version: PROTOCOL_VERSION,
+        client_id: client.clone(),
+        actor_scope,
+        adapter_config: config_ack.clone(),
+        turn_status,
+        processing,
+        message_send: message_send.any().then_some(message_send),
+        media: media.enabled().then_some(MediaAck {
+            version: MEDIA_VERSION,
+            max_chunk_bytes: MAX_CHUNK_BYTES,
+            max_image_bytes: media.fetch.then_some(MAX_IMAGE_BYTES),
+            attachments: media.attachments,
+            max_attachment_bytes: media.attachments.then_some(MAX_ATTACHMENT_BYTES),
+        }),
+        authorization: roles.then_some(AuthorizationAck {
+            version: AUTHORIZATION_VERSION,
+        }),
+    });
+    if send_frame(&mut socket, &ack).await {
         tracing::info!(event = "adapter.connected", client_id = %client, media_fetch = media.fetch, attachment_fetch = media.attachments);
         let mut timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(15),
@@ -500,15 +414,23 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     if !gateway.verify_client(&client, &digest).await
                         || gateway.platforms.current(&client,session).await.is_none() {break;}
                     if query.response.is_closed() {continue;}
-                    if !send(&mut socket,query.frame).await {break;}
+                    if !send_frame(&mut socket, &query.frame).await {break;}
                     config_results.insert(query.id,query.response);
                 }
                 request = authorization_rx.recv(), if roles => {
                     if let Some(query) = request {
                         if query.reply.is_closed() || checks.len() >= 32 { continue; }
-                        if !send(&mut socket, json!({
-                            "type":"authz.check","request_id":query.id,"check":query.check
-                        })).await { break; }
+                        if !send_frame(
+                            &mut socket,
+                            &ServerFrame::AuthzCheck {
+                                request_id: query.id,
+                                check: query.check,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
                         checks.insert(query.id, query.reply);
                     }
                 }
@@ -576,9 +498,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         let _ = completion.send(ActionStatus::Rejected);
                         continue;
                     }
-                    let mut frame = json!({"type":"action", "tool":tool, "action_id":id,
-                       "account":action.account, "conversation":action.conversation, "arguments":arguments});
-                    if roles {
+                    let authorization = if roles {
                         let Some(authority) = action.authority else {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
@@ -588,10 +508,20 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"permission_changed"})));
                             continue;
                         }
-                        frame["authorization"] = json!(authority);
-                    }
+                        Some(authority)
+                    } else {
+                        None
+                    };
+                    let frame = ServerFrame::Action(ActionFrame {
+                        tool: tool.to_owned(),
+                        action_id: id,
+                        account: action.account,
+                        conversation: action.conversation,
+                        arguments,
+                        authorization,
+                    });
                     if completion.is_closed() || deadline <= tokio::time::Instant::now() { continue; }
-                    if !matches!(tokio::time::timeout_at(deadline,send(&mut socket,frame)).await,Ok(true)) {
+                    if !matches!(tokio::time::timeout_at(deadline, send_frame(&mut socket, &frame)).await, Ok(true)) {
                         break;
                     }
                     tracing::info!(event = "action.dispatched", action_id = id, tool);
@@ -614,7 +544,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     }
                     let request_id = Uuid::new_v4();
                     let frame = dispatch.frame(request_id);
-                    match tokio::time::timeout_at(dispatch.deadline, send(&mut socket, frame)).await {
+                    match tokio::time::timeout_at(dispatch.deadline, send_frame(&mut socket, &frame)).await {
                         Ok(true) => {
                             tracing::info!(event = "media.requested", request_id = %request_id, client_id = %client);
                             uploads.insert(request_id, Upload::new(dispatch));
@@ -629,7 +559,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 frame = socket.recv() => { last_rx=tokio::time::Instant::now(); match frame {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str(&text) {
-                            Ok(Frame::Result { action_id, ok, data, error }) => {
+                            Ok(ClientFrame::Result { action_id, ok, data, error }) => {
                                 if let Some(PendingResult { sender: result, schema, sent_message, _ticket }) = results.remove(&action_id) {
                                     drop(_ticket);
                                     if gateway.platforms.current(&client, session).await.is_none() {
@@ -644,26 +574,26 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                     let _ = result.send(status);
                                 }
                             }
-                            Ok(Frame::ConfigResult {request_id,result}) if config_ack.is_some() => {
+                            Ok(ClientFrame::ConfigResult {request_id,result}) if config_ack.is_some() => {
                                 if let Some(tx)=config_results.remove(&request_id) {
                                     let _=tx.send(if text.len()<=crate::platforms::config::LIMIT {result} else {Value::Null});
                                 }
                             }
-                            Ok(Frame::AuthResult { request_id, decision }) if roles => {
+                            Ok(ClientFrame::AuthResult { request_id, decision }) if roles => {
                                 if let Some(reply) = checks.remove(&request_id) {
                                     let _ = reply.send(decision);
                                 }
                             }
-                            Ok(Frame::AuthChanged { account, revision })
+                            Ok(ClientFrame::AuthChanged { account, revision })
                                 if roles && accounts.contains(&account) && valid_revision(&revision) => {
                                 gateway.platforms.role_changed(&client, session, revision).await;
                             }
-                            Ok(Frame::Event(mut event)) => {
+                            Ok(ClientFrame::Event(mut event)) => {
                                 if !roles { event.conversation_options.authz = None; }
                                 let response = handle_event(&gateway, &client, &digest, session, &accounts, &event).await;
-                                if !send(&mut socket, response).await { break; }
+                                if !send_frame(&mut socket, &response).await { break; }
                             }
-                            Ok(Frame::MediaBegin { request_id, mime, size_bytes }) if media.enabled() => {
+                            Ok(ClientFrame::MediaBegin { request_id, mime, size_bytes }) if media.enabled() => {
                                 if let Some(upload) = uploads.get_mut(&request_id) {
                                     let result = size_bytes.as_u64()
                                         .filter(|_| mime.is_string() || mime.is_null())
@@ -674,7 +604,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                     }
                                 }
                             }
-                            Ok(Frame::MediaEnd { request_id }) if media.enabled() => {
+                            Ok(ClientFrame::MediaEnd { request_id }) if media.enabled() => {
                                 if let Some(upload) = uploads.remove(&request_id) {
                                     let active = gateway.platforms.current(&client, session).await;
                                     if active.is_some() && gateway.verify_client(&client, &digest).await {
@@ -684,7 +614,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                     }
                                 }
                             }
-                            Ok(Frame::MediaError { request_id, code }) if media.enabled() => {
+                            Ok(ClientFrame::MediaError { request_id, code }) if media.enabled() => {
                                 let reason = match code.as_str().unwrap_or("invalid") {
                                     "expired" => ImageStatus::Expired,
                                     "too_large" => ImageStatus::TooLarge,
@@ -699,7 +629,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                 let event = serde_json::from_str::<Value>(&text).ok();
                                 let id = event.as_ref().filter(|frame| frame["type"] == "event")
                                     .and_then(|frame| frame["external_event_id"].as_str());
-                                if !send(&mut socket, event_error("invalid_event", id)).await { break; }
+                                if !send_frame(&mut socket, &event_error("invalid_event", id)).await { break; }
                             },
                         }
                     }
@@ -723,15 +653,14 @@ fn fail_upload(uploads: &mut HashMap<Uuid, Upload>, request_id: Uuid, reason: Im
 }
 
 fn receive_media_chunk(uploads: &mut HashMap<Uuid, Upload>, frame: &[u8]) {
-    let Some((id, payload)) = frame.split_first_chunk::<16>() else {
+    let Some((request_id, chunk)) = decode_media_chunk(frame) else {
         return;
     };
-    let request_id = Uuid::from_bytes(*id);
     let Some(upload) = uploads.get_mut(&request_id) else {
         return;
     };
-    let result = match payload.split_first_chunk::<4>() {
-        Some((number, bytes)) => upload.push(u32::from_be_bytes(*number), bytes),
+    let result = match chunk {
+        Some((number, bytes)) => upload.push(number, bytes),
         None => Err(ImageStatus::Invalid),
     };
     if let Err(reason) = result {
@@ -807,12 +736,11 @@ fn valid_event_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
-fn event_error(code: &str, id: Option<&str>) -> Value {
-    let mut response = json!({"type":"error","code":code});
-    if let Some(id) = id.filter(|id| valid_event_id(id)) {
-        response["external_event_id"] = json!(id);
-    }
-    response
+fn event_error(code: &str, id: Option<&str>) -> ServerFrame {
+    ServerFrame::Error(ErrorFrame::for_event(
+        code,
+        id.filter(|id| valid_event_id(id)).map(str::to_owned),
+    ))
 }
 
 async fn handle_event(
@@ -822,7 +750,7 @@ async fn handle_event(
     session: Uuid,
     accounts: &HashSet<String>,
     event: &Event,
-) -> Value {
+) -> ServerFrame {
     let Some(_active_session) = gateway.platforms.current(client, session).await else {
         return event_error("forbidden", Some(&event.external_event_id));
     };
@@ -882,7 +810,7 @@ async fn handle_event(
     {
         Ok(None) => event_error("forbidden", Some(&event.external_event_id)),
         Ok(Some(receipt)) => {
-            json!({"type":"receipt","seq":receipt.seq,"external_event_id":event.external_event_id})
+            ServerFrame::Receipt { seq: receipt.seq, external_event_id: event.external_event_id.clone() }
         }
         Err(error) => {
             tracing::warn!(event="gateway.publish_failed",client_id=%client,%error);

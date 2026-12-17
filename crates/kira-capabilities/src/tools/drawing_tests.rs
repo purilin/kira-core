@@ -108,7 +108,7 @@ async fn mock_adapter(
     let fetch = tokio::spawn(async move {
         let request = media.recv().await.unwrap();
         assert_eq!(
-            request.frame(uuid::Uuid::nil())["external_event_id"],
+            serde_json::to_value(request.frame(uuid::Uuid::nil())).unwrap()["external_event_id"],
             "chat"
         );
         let authority = request.authority.as_ref().unwrap();

@@ -10,49 +10,11 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
-pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub use kira_protocol::{ImageMime, MAX_IMAGE_BYTES, MAX_PARTS_PER_EVENT};
+
 pub const MAX_IMAGE_PIXELS: u64 = 16_000_000;
 pub const MAX_IMAGES_PER_TURN: usize = 2;
 pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(3);
-pub(crate) const MAX_PARTS_PER_EVENT: usize = 32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageMime {
-    Png,
-    Jpeg,
-    Webp,
-    Gif,
-}
-
-impl ImageMime {
-    pub fn from_mime(mime: &str) -> Option<Self> {
-        match mime {
-            "image/png" => Some(Self::Png),
-            "image/jpeg" => Some(Self::Jpeg),
-            "image/webp" => Some(Self::Webp),
-            "image/gif" => Some(Self::Gif),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Png => "image/png",
-            Self::Jpeg => "image/jpeg",
-            Self::Webp => "image/webp",
-            Self::Gif => "image/gif",
-        }
-    }
-
-    pub fn extension(self) -> &'static str {
-        match self {
-            Self::Png => "png",
-            Self::Jpeg => "jpg",
-            Self::Webp => "webp",
-            Self::Gif => "gif",
-        }
-    }
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImageRequest {

@@ -1,20 +1,6 @@
+pub use kira_protocol::authorization::{ActionAuthorization, EventAuthorization, Role};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    #[default]
-    Guest,
-    User,
-    Admin,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct EventAuthorization {
-    pub role: Role,
-    pub revision: String,
-}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -60,12 +46,6 @@ impl InternalPermissions {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ActionAuthorization {
-    pub origin: crate::catalog::Scope,
-    pub actors: Vec<String>,
-    pub revision: String,
-}
 
 #[cfg(test)]
 mod tests {

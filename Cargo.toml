@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/kira-protocol",
     "crates/chat-core",
     "crates/kira-ai",
     "crates/kira-gateway",

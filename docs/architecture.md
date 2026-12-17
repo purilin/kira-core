@@ -26,6 +26,7 @@ flowchart LR
 | 模块 | 负责什么 | 改动入口 |
 | --- | --- | --- |
 | 适配器 | 平台登录、事件映射、媒体传输、平台角色、实际执行及回执 | [接入协议](adapter-protocol.md) · [多模态](multimodal-protocol.md) |
+| `crates/kira-protocol` | 独立零运行时依赖的适配器协议类型层（双向帧、能力、授权、媒体分片、配置表单） | [协议入口](../crates/kira-protocol/src/lib.rs) · [双向帧](../crates/kira-protocol/src/frame.rs) |
 | `crates/chat-core` | 事件和模型契约、何时阅读、回合状态、工具选择、记忆与持久化 | [回合](../crates/chat-core/src/turn.rs) · [存储](../crates/chat-core/src/inbox/) · [迁移](../crates/chat-core/migrations/) |
 | `crates/kira-ai` | 按能力划分的无状态 AI 调用层（聊天、生图、TTS、STT） | [聊天](../crates/kira-ai/src/chat/mod.rs) · [提示词](../crates/kira-ai/src/chat/prompts.rs) · [生图](../crates/kira-ai/src/image.rs) · [语音](../crates/kira-ai/src/speech.rs) · [转写](../crates/kira-ai/src/transcription.rs) · [Google ACP](google-acp.md) |
 | `crates/kira-gateway` | 外部适配器 WebSocket 接入、凭据校验、媒体协商与文件传输 | [网关](../crates/kira-gateway/src/lib.rs) · [平台会话](../crates/kira-gateway/src/platforms/mod.rs) · [插件](../crates/kira-gateway/src/plugins.rs) |

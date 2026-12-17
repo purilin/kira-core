@@ -8,29 +8,14 @@ use chat_core::{
     permissions::ActionAuthorization,
 };
 use image::{ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
-use serde_json::{Value, json};
+pub use kira_protocol::media::{MAX_ATTACHMENT_BYTES, MAX_CHUNK_BYTES, MediaCapabilities};
+use kira_protocol::{MediaRequestFrame, ServerFrame};
 use std::io::Cursor;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
 use zune_core::{bytestream::ZCursor, options::DecoderOptions};
 use zune_jpeg::{JpegDecoder, errors::DecodeErrors};
-
-pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
-pub const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
-
-#[derive(Clone, Copy, Default, serde::Deserialize)]
-#[serde(default)]
-pub struct MediaCapabilities {
-    pub fetch: bool,
-    pub attachments: bool,
-}
-
-impl MediaCapabilities {
-    pub fn enabled(self) -> bool {
-        self.fetch || self.attachments
-    }
-}
 
 pub struct MediaRequest {
     pub scope: Scope,
@@ -107,26 +92,19 @@ pub struct MediaDispatch {
 }
 
 impl MediaDispatch {
-    pub fn frame(&self, request_id: Uuid) -> Value {
-        let mut frame = json!({
-            "type": "media.request",
-            "request_id": request_id,
-            "account": self.request.scope.account,
-            "conversation": self.request.scope.conversation,
-            "external_event_id": self.request.external_event_id,
-            "part_index": self.request.part_index,
-            "media_ref": self.request.media_ref,
-            "max_bytes": byte_limit(self.request.image_mime)
-        });
-        if let Some(mime) = self.request.image_mime {
-            frame["mime"] = json!(mime.as_str());
-        } else {
-            frame["kind"] = json!("attachment");
-        }
-        if let Some(authority) = &self.authority {
-            frame["authorization"] = json!(authority);
-        }
-        frame
+    pub fn frame(&self, request_id: Uuid) -> ServerFrame {
+        ServerFrame::MediaRequest(MediaRequestFrame {
+            request_id,
+            account: self.request.scope.account.clone(),
+            conversation: self.request.scope.conversation.clone(),
+            external_event_id: self.request.external_event_id.clone(),
+            part_index: self.request.part_index,
+            media_ref: self.request.media_ref.clone(),
+            max_bytes: byte_limit(self.request.image_mime),
+            mime: self.request.image_mime.map(|mime| mime.as_str().to_owned()),
+            kind: self.request.image_mime.is_none().then(|| "attachment".to_owned()),
+            authorization: self.authority.clone(),
+        })
     }
 }
 
@@ -385,8 +363,8 @@ mod tests {
         };
         let id = Uuid::new_v4();
         assert_eq!(
-            dispatch.frame(id),
-            json!({
+            serde_json::to_value(dispatch.frame(id)).unwrap(),
+            serde_json::json!({
                 "type":"media.request","kind":"attachment","account":"a","conversation":"room",
                 "part_index":3,"external_event_id":"event","media_ref":"opaque","request_id":id,
                 "max_bytes":MAX_ATTACHMENT_BYTES,
