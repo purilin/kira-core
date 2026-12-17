@@ -13,7 +13,7 @@ impl Drop for ActiveConversation<'_> {
             .1
             .active
             .lock()
-            .expect("active rooms")
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|s| s != &self.scope);
     }
 }
@@ -24,11 +24,12 @@ impl Inbox {
     }
 
     pub(super) fn active_rooms(&self) -> String {
-        serde_json::to_string(&*self.1.active.lock().expect("active rooms")).expect("scope strings")
+        serde_json::to_string(&*self.1.active.lock().unwrap_or_else(|e| e.into_inner()))
+            .expect("scope strings")
     }
 
     pub(crate) fn start_selected(&self, scope: Scope) -> Option<ActiveConversation<'_>> {
-        let mut active = self.1.active.lock().expect("active rooms");
+        let mut active = self.1.active.lock().unwrap_or_else(|e| e.into_inner());
         if active.contains(&scope) {
             return None;
         }

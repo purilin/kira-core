@@ -11,3 +11,8 @@ pub mod permissions;
 pub mod platform_api;
 pub mod plugin;
 pub mod turn;
+
+pub fn digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}

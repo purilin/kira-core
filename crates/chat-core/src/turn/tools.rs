@@ -61,6 +61,8 @@ pub(super) fn register_private(
 /// Give the model useful search terms without advertising disabled capabilities
 /// or attaching every schema to an ordinary conversation.
 pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
+    let visible: std::collections::HashSet<String> =
+        offered.iter().map(|tool| tool.name.clone()).collect();
     let Some(find) = offered.iter_mut().find(|tool| tool.name == "tools_find") else {
         return;
     };
@@ -94,19 +96,12 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         ("web_search", " web_search: public web."),
         ("web_fetch", " web_fetch: read HTTPS pages."),
         ("workspace_search", " workspace_search: find files or text."),
-        (
-            "workspace_exec",
-            " workspace_exec: read-only virtual terminal.",
-        ),
-        (
-            "workspace_organize",
-            " workspace_organize: create, copy or move files.",
-        ),
     ] {
-        if catalog
-            .tools
-            .iter()
-            .any(|tool| !tool.is_adapter() && tool.model_name == name)
+        if !visible.contains(name)
+            && catalog
+                .tools
+                .iter()
+                .any(|tool| !tool.is_adapter() && tool.model_name == name)
         {
             find.description.push_str(hint);
         }
@@ -154,7 +149,6 @@ fn relevant(name: &str, query: &str) -> bool {
         "workspace_upload" => &["上传", "发送文件", "发文件", "upload"],
         "workspace_image" => &["图片处理", "裁剪", "缩放", "转码"],
         "workspace_document" => &["读取文档", "表格", "pdf", "docx", "xlsx"],
-        "workspace_exec" => &["终端", "命令", "terminal"],
         "image_open" => &["看图", "识图"],
         "runtime_status" => &["预算", "运行状态", "额度"],
         _ => &[],
@@ -487,6 +481,28 @@ pub(super) fn select(
                 selection.push(tool.clone());
             }
         }
+        // Tier-1 core tools are always visible in Step 0 whenever enabled and
+        // authorized, eliminating fragile keyword gating on fuzzy requests.
+        const CORE_TOOLS: &[&str] = &[
+            "web_search",
+            "web_fetch",
+            crate::catalog::IMAGE_GENERATE,
+            "workspace_read",
+            "workspace_search",
+            "workspace_upload",
+            "history_search",
+            crate::inbox::GLOBAL_MEMORY_TOOL,
+        ];
+        for name in CORE_TOOLS {
+            if !selection.iter().any(|selected| selected.model_name == *name)
+                && let Some(tool) = catalog
+                    .tools
+                    .iter()
+                    .find(|tool| !tool.is_adapter() && tool.model_name == *name)
+            {
+                selection.push(tool.clone());
+            }
+        }
     }
     selection
 }
@@ -503,7 +519,9 @@ pub(super) fn prefer_next(
             continue;
         }
         let next = match call.name.as_str() {
-            crate::catalog::IMAGE_GENERATE => "workspace.upload",
+            crate::catalog::IMAGE_GENERATE if result["data"]["sent_to_chat"] != true => {
+                "workspace.upload"
+            }
             "workspace_search" => "workspace.read",
             "web_search" => "web_fetch",
             _ => continue,
@@ -842,5 +860,50 @@ mod discovery_tests {
         };
         assert_eq!(data["total_matches"], 2);
         assert!(data.get("categories").is_none());
+    }
+
+    #[test]
+    fn core_tools_are_offered_without_keyword_cues_and_schema_errors_include_field() {
+        let catalog = Catalog {
+            tools: [
+                ("host:image_generation", crate::catalog::IMAGE_GENERATE, "images"),
+                ("host:search", "web_search", "web"),
+                ("host:status", "runtime_status", "status"),
+            ]
+            .map(|(client, name, category)| CatalogTool {
+                model_name: name.into(),
+                platform: client.into(),
+                target: Scope {
+                    client_id: client.into(),
+                    account: "bot".into(),
+                    conversation: "room".into(),
+                },
+                spec: serde_json::from_value::<ToolSpec>(json!({
+                    "id":name,"category":category,"description":name,
+                    "input_schema":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"],"additionalProperties":false},
+                    "output_schema":{"type":"object"},"effect":"read"
+                }))
+                .unwrap(),
+            })
+            .to_vec(),
+            ..Catalog::default()
+        };
+        let fuzzy: Event = serde_json::from_value(json!({
+            "account":"bot","actor":"a","kind":"message",
+            "external_event_id":"e","conversation":"room",
+            "content":{"text":"帮我弄个好看点的头像"}
+        }))
+        .unwrap();
+        let selected = select(&catalog, &[fuzzy], &[], 16);
+        let names: Vec<_> = selected.iter().map(|t| t.model_name.as_str()).collect();
+        assert!(names.contains(&"image_generate"));
+        assert!(names.contains(&"web_search"));
+        assert!(!names.contains(&"runtime_status"));
+
+        let schema = &catalog.tools[0].spec.input_schema;
+        let err = crate::catalog::validate_schema(&json!({}), schema).unwrap_err();
+        assert!(err.contains("prompt"), "{err}");
+        let err = crate::catalog::validate_schema(&json!({"prompt":"ok","extra":1}), schema).unwrap_err();
+        assert!(err.contains("extra"), "{err}");
     }
 }

@@ -225,7 +225,9 @@ impl Inbox {
                     }
                     result.map(|v| v.to_string())
                 }
-                Effect::Found(results) => Some(results.to_string()),
+                Effect::Found(results) | Effect::FailedWith(_, results) => {
+                    Some(results.to_string())
+                }
                 _ => None,
             };
             sqlx::query("INSERT INTO tool_calls(event_seq, step_no, ordinal, call_id, name, status, result_data, arguments)
@@ -415,6 +417,24 @@ impl Inbox {
             Self::record_viewed_activity(&mut txn, pending, now_ms).await?;
         }
         txn.commit().await?;
+        let turn_state = if memory_invalid {
+            "memory_source_invalid"
+        } else if provider_failed {
+            "provider_failed"
+        } else if stale {
+            "superseded"
+        } else if step.incomplete {
+            "incomplete"
+        } else if has_actions {
+            "action_recorded"
+        } else if continue_turn {
+            "in_progress"
+        } else if has_watch {
+            "waiting"
+        } else {
+            "completed"
+        };
+        self.notify_admin("turn", Some(seq), turn_state);
         if stale {
             tracing::info!(
                 event = "turn.stale_step_discarded",

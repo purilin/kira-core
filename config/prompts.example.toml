@@ -1,0 +1,20 @@
+# Kira 外部提示词覆盖配置示例（支持 TOML 与 JSON）
+#
+# 启用方式（二选一，配置项优先于环境变量，修改后支持热加载，无需重新编译）：
+#   1. 在 config.toml 的 [persona] 段中设置：
+#        prompts_file = "prompts.toml"
+#   2. 或设置环境变量：
+#        KIRA_PROMPTS_FILE=/path/to/prompts.toml
+#
+# 未配置的字段会自动回退到内置默认提示词；留空字符串同样回退到默认值。
+# 支持覆盖的键名（均可选）：
+#   - chat               基础对话规则
+#   - direct             私聊补充规则
+#   - group              群聊身份与提及规则
+#   - schedule           虚拟生活背景说明
+#   - files              共享工作区文件读写规范
+#   - global_memory      全局记忆与跨会话检索说明
+#   - consolidate_memory 回合结束后的记忆整理指令
+
+# chat = "按顺序读完未读消息，自己决定要说话、等待还是沉默。沉默时不写正文。"
+# files = "共享工作目录用于保存笔记和收藏，使用相对路径，不把私聊隐私写入共享目录。"

@@ -285,7 +285,8 @@ mod tests {
         };
 
         struct Inspect {
-            search: bool,
+            tool_offered: bool,
+            recall: bool,
             activity: bool,
         }
         impl ModelDriver for Inspect {
@@ -299,7 +300,7 @@ mod tests {
                         .tools
                         .iter()
                         .any(|tool| tool.name == GLOBAL_MEMORY_TOOL),
-                    self.search
+                    self.tool_offered
                 );
                 let entry = request
                     .context
@@ -311,8 +312,8 @@ mod tests {
                     .history
                     .iter()
                     .find(|i| i.role == "experience_recall");
-                assert_eq!(entry.is_some(), self.activity && !self.search);
-                assert_eq!(recalled.is_some(), self.activity && self.search);
+                assert_eq!(entry.is_some(), self.activity && !self.recall);
+                assert_eq!(recalled.is_some(), self.activity && self.recall);
                 if let Some(r) = recalled {
                     assert_eq!(r.content["sample"][0]["action"], "viewed");
                 }
@@ -383,10 +384,10 @@ mod tests {
             ..Default::default()
         };
         let disabled = Catalog::default();
-        for (id, text, active_catalog, search, activity) in [
-            ("disabled", "早上好", &disabled, false, false),
-            ("hello", "你来了", &catalog, false, true),
-            ("recall", "你今天都做了些什么？", &catalog, true, true),
+        for (id, text, active_catalog, tool_offered, recall, activity) in [
+            ("disabled", "早上好", &disabled, false, false, false),
+            ("hello", "你来了", &catalog, true, false, true),
+            ("recall", "你今天都做了些什么？", &catalog, true, true, true),
         ] {
             let event: Event = serde_json::from_value(json!({
                 "account":"account","conversation":"direct","actor":"viewer",
@@ -397,7 +398,7 @@ mod tests {
             inbox.publish("local", &event).await.unwrap();
             run_with_catalog(
                 &inbox,
-                &Inspect { search, activity },
+                &Inspect { tool_offered, recall, activity },
                 &Budget::default(),
                 (&Turn::default(), &attention),
                 ("test", false),

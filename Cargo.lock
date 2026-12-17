@@ -263,37 +263,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chatd"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chat-core",
- "dirs",
- "futures-util",
- "image",
- "reqwest",
- "rig-driver",
- "rustix",
- "scraper",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "time",
- "tokio",
- "toml_edit",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "tungstenite",
- "uuid",
- "zune-core",
- "zune-jpeg",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1368,6 +1337,108 @@ dependencies = [
 ]
 
 [[package]]
+name = "kira-app"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chat-core",
+ "dirs",
+ "image",
+ "kira-capabilities",
+ "kira-gateway",
+ "kira-runtime",
+ "kira-web",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "tungstenite",
+ "uuid",
+]
+
+[[package]]
+name = "kira-capabilities"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chat-core",
+ "futures-util",
+ "image",
+ "kira-gateway",
+ "reqwest",
+ "rig-driver",
+ "rustix",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kira-gateway"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chat-core",
+ "image",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "kira-runtime"
+version = "0.1.0"
+dependencies = [
+ "chat-core",
+ "futures-util",
+ "kira-capabilities",
+ "rig-driver",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kira-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chat-core",
+ "futures-util",
+ "kira-capabilities",
+ "kira-gateway",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "time",
+ "tokio",
+ "toml_edit",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2091,11 +2162,15 @@ dependencies = [
  "base64 0.22.1",
  "chat-core",
  "rig-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

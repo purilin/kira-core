@@ -70,10 +70,14 @@ pub struct Tools {
     pub background_min_role: crate::permissions::Role,
     pub web_fetch_min_role: crate::permissions::Role,
     pub workspace_min_role: crate::permissions::Role,
+    /// Deprecated: terminal module removed; kept for backward-compatible TOML parsing.
     pub workspace_commands: bool,
+    /// Deprecated: terminal organize mode removed; kept for backward-compatible TOML parsing.
     pub workspace_organize: bool,
     pub workspace_overwrite: bool,
+    /// Deprecated: terminal organize role removed; kept for backward-compatible TOML parsing.
     pub organize_min_role: crate::permissions::Role,
+    /// Deprecated: terminal command role removed; kept for backward-compatible TOML parsing.
     pub command_min_role: crate::permissions::Role,
 }
 
@@ -107,12 +111,15 @@ impl Default for Tools {
 #[serde(default, deny_unknown_fields)]
 pub struct Persona {
     pub system_prompt: String,
+    /// Optional external prompt override file (.toml or .json), relative to config file dir.
+    pub prompts_file: Option<PathBuf>,
 }
 
 impl Default for Persona {
     fn default() -> Self {
         Self {
             system_prompt: DEFAULT_PERSONA.to_owned(),
+            prompts_file: None,
         }
     }
 }
@@ -303,9 +310,9 @@ impl Default for Turn {
     fn default() -> Self {
         Self {
             parallel_conversations: 2,
-            max_model_calls: 4,
+            max_model_calls: 6,
             max_tool_calls: 8,
-            max_visible_tools: 7,
+            max_visible_tools: 16,
             history_items: 8,
             history_bytes: 16 * 1024,
         }
@@ -560,6 +567,18 @@ pub fn valid_google_model_id(name: &str) -> bool {
             && name.bytes().all(|c| {
                 c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/')
             }))
+}
+
+impl Config {
+    pub fn requires_restart(&self, new: &Config) -> bool {
+        self.admin != new.admin
+            || self.plugins != new.plugins
+            || self.server.listen != new.server.listen
+            || self.storage.path != new.storage.path
+            || self.workspace != new.workspace
+            || self.logging.directory != new.logging.directory
+            || self.logging.keep_daily_files != new.logging.keep_daily_files
+    }
 }
 
 #[cfg(test)]

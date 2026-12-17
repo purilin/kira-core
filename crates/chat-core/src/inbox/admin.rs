@@ -291,35 +291,19 @@ impl Inbox {
         Ok(row.map(action_detail))
     }
 
+    pub(crate) fn notify_admin(&self, kind: &str, object: Option<i64>, state: &str) {
+        self.1.admin_bus.push(kind, object, state);
+    }
+
+    pub fn subscribe_admin_events(&self) -> tokio::sync::broadcast::Receiver<i64> {
+        self.1.admin_bus.subscribe()
+    }
+
     pub async fn admin_changes(
         &self,
         after: i64,
     ) -> Result<(Option<i64>, Vec<Value>), sqlx::Error> {
-        let mut txn = self.0.begin().await?;
-        // SQLite can seek to either end of the rowid tree for one aggregate
-        // per SELECT. Combining both in one SELECT scans the entire window.
-        let (oldest, latest): (Option<i64>, Option<i64>) = sqlx::query_as(
-            "SELECT (SELECT min(id) FROM admin_events), (SELECT max(id) FROM admin_events)",
-        )
-        .fetch_one(&mut *txn)
-        .await?;
-        let latest = latest.unwrap_or(0);
-        if after >= latest || oldest.is_some_and(|id| after != 0 && after < id - 1) {
-            txn.commit().await?;
-            return Ok(((after != latest).then_some(latest), Vec::new()));
-        }
-        type ChangeRow = (i64, String, Option<i64>, String, i64);
-        let rows: Vec<ChangeRow> = sqlx::query_as(
-            "SELECT id,kind,object_id,state,recorded_ms FROM admin_events
-             WHERE id > ? ORDER BY id LIMIT 100",
-        )
-        .bind(after)
-        .fetch_all(&mut *txn)
-        .await?;
-        txn.commit().await?;
-        Ok((None, rows.into_iter().map(|(id, kind, object_id, state, recorded_ms)| {
-            json!({"id":id,"type":kind,"object_id":object_id,"state":state,"recorded_ms":recorded_ms})
-        }).collect()))
+        Ok(self.1.admin_bus.changes_after(after))
     }
 
     pub async fn admin_record_mutation(
@@ -328,12 +312,9 @@ impl Inbox {
         object: Option<i64>,
         changed: bool,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("INSERT INTO admin_events(kind,object_id,state) VALUES (?,?,?)")
-            .bind(kind)
-            .bind(object)
-            .bind(if changed { "changed" } else { "unchanged" })
-            .execute(&self.0)
-            .await?;
+        self.1
+            .admin_bus
+            .push(kind, object, if changed { "changed" } else { "unchanged" });
         Ok(())
     }
 }

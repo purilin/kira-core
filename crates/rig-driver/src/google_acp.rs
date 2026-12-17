@@ -17,7 +17,8 @@ use rig_core::{
 use serde::Deserialize;
 use tokio::process::Command;
 
-const TOOL_INSTRUCTION: &str = r#"Return a single JSON object of the form {"text":"","calls":[]}. If you decide to send a chat reply and message_send is available, put the actual reply in a message_send call, for example {"text":"","calls":[{"name":"message_send","arguments":{"text":"your reply"}}]}. Use one call per message, even for a single ordinary reply. For silence, leave text and calls empty. Use other offered tools with their exact names and declared arguments. Wait for their real results when they are needed to answer. Leave text empty when requesting tools. Use no Markdown around the object."#;
+const TOOL_INSTRUCTION: &str = r#"Return a single JSON object of the form {"text":"","calls":[]}. If you decide to send a chat reply and message_send is available, put the actual reply in a message_send call, for example {"text":"","calls":[{"name":"message_send","arguments":{"text":"your reply"}}]}. Use one call per message, even for a single ordinary reply. For silence, leave text and calls empty. Use other offered tools with their exact names and declared arguments. Wait for their real results when they are needed to answer. Leave text empty when requesting tools. Never invoke native Antigravity/ACP function or tool calls (including tools_find or generate_image); express every Kira tool call strictly inside the JSON "calls" array as plain text. Use no Markdown around the object."#;
+const NATIVE_TOOL_RETRY_NOTE: &str = r#"Your previous attempt invoked a native Antigravity/ACP tool, which is disabled and rejected. Do NOT invoke any native tool calls (including tools_find or generate_image). Output ONLY a single plain-text JSON object of the form {"text":"","calls":[...]} with any Kira tool calls inside the "calls" array."#;
 const TIMEOUT: Duration = Duration::from_secs(90);
 
 struct Process {
@@ -102,7 +103,7 @@ impl GoogleAcp {
             .env("HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         for name in [
             "PATH",
@@ -182,16 +183,11 @@ impl GoogleAcp {
         })
     }
 
-    async fn run(
+    async fn prompt_once(
         &self,
-        request: CompletionRequest,
-        plain_reply: bool,
+        instructions: String,
+        prompt: Vec<Value>,
     ) -> Result<ModelStep, String> {
-        let EncodedRequest {
-            instructions,
-            prompt,
-            previous_calls,
-        } = encode(&request, plain_reply)?;
         let cached = self.idle.as_ref().and_then(|slot| slot.lock().ok()?.take());
         let mut process = match cached {
             Some(mut p) if p.instructions == instructions && p.child.id().is_some() => {
@@ -208,8 +204,7 @@ impl GoogleAcp {
             .path()
             .to_str()
             .ok_or("Google ACP workspace path must be UTF-8")?;
-        // Each request negotiates a fresh session. Never retry a submitted prompt.
-        let reply = process
+        let outcome = process
             .client
             .prompt(
                 cwd,
@@ -218,7 +213,14 @@ impl GoogleAcp {
                 &self.model,
                 self.thinking_level.as_deref(),
             )
-            .await?;
+            .await;
+        let reply = match outcome {
+            Ok(reply) => reply,
+            Err(err) => {
+                let _ = process.child.kill().await;
+                return Err(err);
+            }
+        };
         process.uses += 1;
         if let Some(slot) = &self.idle
             && process.uses < 12
@@ -226,22 +228,55 @@ impl GoogleAcp {
         {
             process.last = tokio::time::Instant::now();
             let deadline = process.last + Duration::from_secs(60);
-            *slot.lock().expect("ACP idle") = Some(process);
+            let evicted = slot.lock().ok().and_then(|mut guard| guard.replace(process));
+            drop(evicted);
             let weak = std::sync::Arc::downgrade(slot);
             tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
-                if let Some(slot) = weak.upgrade()
-                    && let Ok(mut guard) = slot.lock()
-                    && guard
+                let expired = weak.upgrade().and_then(|slot| {
+                    let mut guard = slot.lock().ok()?;
+                    if guard
                         .as_ref()
                         .is_some_and(|p| p.last + Duration::from_secs(60) <= deadline)
-                {
-                    guard.take();
-                }
+                    {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                });
+                drop(expired);
             });
         } else {
             let _ = process.child.kill().await;
         }
+        Ok(reply)
+    }
+
+    async fn run(
+        &self,
+        request: CompletionRequest,
+        plain_reply: bool,
+    ) -> Result<ModelStep, String> {
+        let EncodedRequest {
+            instructions,
+            prompt,
+            previous_calls,
+        } = encode(&request, plain_reply)?;
+        let reply = match self.prompt_once(instructions.clone(), prompt.clone()).await {
+            Ok(reply) => reply,
+            Err(err) if err == rpc::ANTIGRAVITY_TOOL_ERROR => {
+                // Native ACP tool attempts are aborted before execution (no side effects).
+                // Retry once in a clean session with an explicit plain-text JSON reminder.
+                tracing::warn!(
+                    event = "model.acp_native_tool_retry",
+                    model = %self.model
+                );
+                let mut retry_prompt = prompt;
+                retry_prompt.push(text_part(NATIVE_TOOL_RETRY_NOTE));
+                self.prompt_once(instructions, retry_prompt).await?
+            }
+            Err(err) => return Err(err),
+        };
         if reply.incomplete || request.tools.is_empty() {
             return Ok(reply);
         }
@@ -305,7 +340,7 @@ fn encode(request: &CompletionRequest, plain_reply: bool) -> Result<EncodedReque
     }
     if !request.tools.is_empty() {
         instructions.push_str(if plain_reply {
-            r#"只输出一个 JSON 对象。普通私聊单条纯文字回复用 {"text":"回复内容","calls":[]}。调用工具时用 {"text":"","calls":[{"name":"工具名","arguments":{}}]}，多条消息逐条调用 message_send。需要结果时等待真实结果。沉默用 {"text":"","calls":[]}。"#
+            r#"只输出一个 JSON 对象。普通私聊单条纯文字回复用 {"text":"回复内容","calls":[]}。调用工具时用 {"text":"","calls":[{"name":"工具名","arguments":{}}]}，多条消息逐条调用 message_send。需要结果时等待真实结果。绝对不要调用任何 Antigravity/ACP 原生函数或工具（包括 tools_find、generate_image），所有工具调用必须作为纯文本写进 JSON 的 calls 数组里。沉默用 {"text":"","calls":[]}。"#
         } else { TOOL_INSTRUCTION });
         let tools: Vec<_> = request.tools.iter().map(|tool| tool.as_ref()).collect();
         let catalog = json!({"available_kira_tools": tools});
@@ -499,6 +534,60 @@ done
             ..ModelStep::default()
         };
         assert!(decode_tools(reply, 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn retries_once_when_acp_attempts_native_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agy");
+        let counter = dir.path().join("attempts");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+count=0
+if [ -f "{counter}" ]; then count=$(cat "{counter}"); fi
+count=$((count + 1))
+echo "$count" > "{counter}"
+read init
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read session
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
+read prompt
+if [ "$count" -eq 1 ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"tools_find"}}}}}}'
+    exit 0
+fi
+case "$prompt" in
+    *"native Antigravity/ACP tool"*) ;;
+    *) exit 2 ;;
+esac
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\"text\":\"\",\"calls\":[{{\"name\":\"tools_find\",\"arguments\":{{\"query\":\"image\"}}}}]}}"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":10,"outputTokens":5}}}}}}'
+"#,
+            counter = counter.display()
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = GoogleAcp {
+            idle: Some(Default::default()),
+            binary: binary.into_os_string(),
+            home: None,
+            model: "flash".into(),
+            thinking_level: None,
+            api_key: None,
+        };
+        let tool = ToolName::new("tools_find").unwrap();
+        let request = CompletionRequest::new(Message::user("帮我画张图"))
+            .preamble("Kira")
+            .tool(ToolDefinition::new(
+                tool,
+                "find tools",
+                json!({"type":"object"}),
+            ));
+        let reply = backend.complete(request, true).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].name, "tools_find");
     }
 }
 

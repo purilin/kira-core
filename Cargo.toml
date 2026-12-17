@@ -1,5 +1,13 @@
 [workspace]
-members = ["apps/chatd", "crates/chat-core", "crates/rig-driver"]
+members = [
+    "crates/chat-core",
+    "crates/rig-driver",
+    "crates/kira-gateway",
+    "crates/kira-capabilities",
+    "crates/kira-runtime",
+    "crates/kira-web",
+    "crates/kira-app",
+]
 resolver = "3"
 
 [workspace.package]

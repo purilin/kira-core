@@ -57,41 +57,6 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
     let info = has(&[
         "新闻", "天气", "价格", "版本", "发布", "news", "weather", "price", "release",
     ]);
-    let command = has(&[
-        "命令",
-        "终端",
-        "管道",
-        "去重",
-        "排序",
-        "统计行",
-        "比较文件",
-        "列目录",
-        "sha256",
-        "grep ",
-        "wc ",
-        "sort ",
-        "uniq ",
-        "cat ",
-        "ls ",
-        "tree ",
-        "diff ",
-        "pwd",
-        "find ",
-        "terminal",
-        "校验和",
-        "哈希",
-        "行数",
-        "多少行",
-        "多少字节",
-        "头几行",
-        "前几行",
-        "最后几行",
-        "末尾",
-        "checksum",
-        "tail ",
-        "head ",
-        "line count",
-    ]);
     let own = has(&["你", "you"])
         && has(&[
             "刚",
@@ -150,16 +115,6 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
     let mut scored = [
         (super::IMAGE_GENERATE, if redraw { 12 } else { 0 }),
         (
-            "workspace_exec",
-            if command && file {
-                10
-            } else if command {
-                7
-            } else {
-                0
-            },
-        ),
-        (
             "web_fetch",
             if url && open
                 || has(&[
@@ -174,26 +129,6 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
                 10
             } else if url || web && open || text == "url" {
                 7
-            } else {
-                0
-            },
-        ),
-        (
-            "workspace_organize",
-            if has(&[
-                "复制文件",
-                "移动文件",
-                "重命名",
-                "整理文件",
-                "新建目录",
-                "新建文件夹",
-                "mkdir ",
-                "touch ",
-                "mv ",
-                "cp ",
-            ]) || (file && has(&["复制", "移动", "整理", "归档", "copy ", "move ", "rename "]))
-            {
-                11
             } else {
                 0
             },
@@ -304,7 +239,7 @@ mod tests {
         for (text, first) in [
             ("帮我在笔记里找一下那段话", "workspace_search"),
             ("看看 https://example.org 到底讲啥", "web_fetch"),
-            ("这份日志一共有多少行", "workspace_exec"),
+            ("把这份笔记发给我", "workspace_upload"),
             ("今天杭州天气如何", "web_search"),
             ("去 github.com 看看", "web_fetch"),
             ("你昨天吃完饭在忙什么", "memory_search"),

@@ -90,6 +90,15 @@ impl Inbox {
         Ok(result.rows_affected() == 1)
     }
 
+    pub async fn release_intent_search(&self, job: &Job) -> Result<(), Error> {
+        sqlx::query("DELETE FROM web_search_usage WHERE intent_id=?1 AND revision=?2")
+            .bind(job.id)
+            .bind(job.revision)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn reserve_intent_call(
         &self,
         job: &Job,

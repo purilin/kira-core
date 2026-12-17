@@ -235,6 +235,7 @@ fn valid_schema(schema: &Value, depth: usize) -> bool {
                     | "maximum"
                     | "minLength"
                     | "maxLength"
+                    | "maxItems"
             )
         })
     {
@@ -260,7 +261,7 @@ fn valid_schema(schema: &Value, depth: usize) -> bool {
         "enum" => value.as_array().is_some_and(|items| !items.is_empty()),
         "additionalProperties" => value.is_boolean(),
         "minimum" | "maximum" => value.is_number(),
-        "minLength" | "maxLength" => value.as_u64().is_some(),
+        "minLength" | "maxLength" | "maxItems" => value.as_u64().is_some(),
         "description" => value.is_string(),
         "type" => true,
         _ => false,
@@ -268,46 +269,125 @@ fn valid_schema(schema: &Value, depth: usize) -> bool {
 }
 
 pub fn matches_schema(value: &Value, schema: &Value) -> bool {
-    let type_matches = match schema["type"].as_str() {
-        Some("object") => value.is_object(),
-        Some("array") => value.is_array(),
-        Some("string") => value.is_string(),
-        Some("number") => value.is_number(),
-        Some("integer") => value.is_i64() || value.is_u64(),
-        Some("boolean") => value.is_boolean(),
-        Some("null") => value.is_null(),
+    validate_schema(value, schema).is_ok()
+}
+
+/// Validate a JSON value against a supported subset of JSON Schema and return
+/// a concise, non-sensitive field-level error message on mismatch.
+pub fn validate_schema(value: &Value, schema: &Value) -> Result<(), String> {
+    validate_schema_at(value, schema, "")
+}
+
+fn validate_schema_at(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    let field_label = |p: &str| {
+        if p.is_empty() {
+            "arguments".to_string()
+        } else {
+            format!("field '{p}'")
+        }
+    };
+    let expected_type = schema["type"].as_str().unwrap_or("unknown");
+    let type_matches = match expected_type {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
         _ => false,
     };
-    type_matches
-        && schema["enum"]
-            .as_array()
-            .is_none_or(|items| items.contains(value))
-        && value.as_object().is_none_or(|fields| {
-            schema["required"].as_array().is_none_or(|required| {
-                required
-                    .iter()
-                    .all(|key| key.as_str().is_some_and(|key| fields.contains_key(key)))
-            }) && fields
-                .iter()
-                .all(|(key, value)| match schema["properties"].get(key) {
-                    Some(rule) => matches_schema(value, rule),
-                    None => schema["additionalProperties"] != false,
-                })
-        })
-        && value.as_array().is_none_or(|items| {
-            schema
-                .get("items")
-                .is_none_or(|rule| items.iter().all(|item| matches_schema(item, rule)))
-        })
-        && value.as_str().is_none_or(|text| {
-            let len = text.chars().count() as u64;
-            schema["minLength"].as_u64().is_none_or(|min| len >= min)
-                && schema["maxLength"].as_u64().is_none_or(|max| len <= max)
-        })
-        && value.as_f64().is_none_or(|number| {
-            schema["minimum"].as_f64().is_none_or(|min| number >= min)
-                && schema["maximum"].as_f64().is_none_or(|max| number <= max)
-        })
+    if !type_matches {
+        return Err(format!("{}: expected {expected_type}", field_label(path)));
+    }
+    if let Some(items) = schema["enum"].as_array()
+        && !items.contains(value)
+    {
+        return Err(format!("{}: value not in allowed enum", field_label(path)));
+    }
+    if let Some(fields) = value.as_object() {
+        if let Some(required) = schema["required"].as_array() {
+            for key in required {
+                let Some(key) = key.as_str() else {
+                    return Err("invalid schema requirement".into());
+                };
+                if !fields.contains_key(key) {
+                    let missing = if path.is_empty() {
+                        key.to_string()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    return Err(format!("missing required field '{missing}'"));
+                }
+            }
+        }
+        for (key, val) in fields {
+            let child_path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match schema["properties"].get(key) {
+                Some(rule) => validate_schema_at(val, rule, &child_path)?,
+                None if schema["additionalProperties"] == false => {
+                    return Err(format!("unknown field '{child_path}'"));
+                }
+                None => {}
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        if let Some(max) = schema["maxItems"].as_u64()
+            && items.len() as u64 > max
+        {
+            return Err(format!(
+                "{}: at most {max} items allowed",
+                field_label(path)
+            ));
+        }
+        if let Some(rule) = schema.get("items") {
+            for (idx, item) in items.iter().enumerate() {
+                let child_path = if path.is_empty() {
+                    format!("[{idx}]")
+                } else {
+                    format!("{path}[{idx}]")
+                };
+                validate_schema_at(item, rule, &child_path)?;
+            }
+        }
+    }
+    if let Some(text) = value.as_str() {
+        let len = text.chars().count() as u64;
+        if let Some(min) = schema["minLength"].as_u64()
+            && len < min
+        {
+            return Err(format!(
+                "{}: length must be at least {min}",
+                field_label(path)
+            ));
+        }
+        if let Some(max) = schema["maxLength"].as_u64()
+            && len > max
+        {
+            return Err(format!(
+                "{}: length must be at most {max}",
+                field_label(path)
+            ));
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if let Some(min) = schema["minimum"].as_f64()
+            && number < min
+        {
+            return Err(format!("{}: must be >= {min}", field_label(path)));
+        }
+        if let Some(max) = schema["maximum"].as_f64()
+            && number > max
+        {
+            return Err(format!("{}: must be <= {max}", field_label(path)));
+        }
+    }
+    Ok(())
 }
 
 pub const ATTACHMENT_SAVE: &str = "attachment_save";

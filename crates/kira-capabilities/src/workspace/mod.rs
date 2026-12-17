@@ -1,0 +1,512 @@
+pub mod stickers;
+mod inspect;
+mod media;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chat_core::{
+    catalog::{EffectKind, ToolSpec, matches_schema},
+    turn::{Action, ActionStatus},
+};
+use rustix::{
+    fd::OwnedFd,
+    fs::{self, AtFlags, FileType, Mode, OFlags},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs::{DirBuilder, File},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+};
+
+const DIRECTORY: OFlags = OFlags::DIRECTORY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::RDONLY);
+const READ_BYTES: usize = 2048;
+const PAGE_SIZE: usize = 10;
+
+pub struct Workspace(OwnedFd);
+
+pub struct StagedFile {
+    dir: OwnedFd,
+    name: String,
+    temp: String,
+}
+
+impl StagedFile {
+    /// Publish a complete file without replacing anything concurrently saved to this path.
+    pub fn publish_new(self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        fs::renameat_with(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            self.name.as_str(),
+            fs::RenameFlags::NOREPLACE,
+        )?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        fs::linkat(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            self.name.as_str(),
+            AtFlags::empty(),
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty());
+    }
+}
+
+impl Workspace {
+    pub const TARGET: &str = "host:workspace";
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        Ok(Self(fs::open(path, DIRECTORY, Mode::empty())?))
+    }
+
+    pub const SAVE_ATTACHMENT: &str = "workspace.save_attachment";
+
+    pub fn save_attachment_spec() -> ToolSpec {
+        ToolSpec {
+            activity_kind: None,
+            id: Self::SAVE_ATTACHMENT.into(), category: "files".into(), effect: EffectKind::Write,
+            min_role: None,
+            description: "Save the original incoming image or attachment to a file in the shared workspace.".into(),
+            usage: "Pass the attachment ID from this conversation or history_search and a new relative file path, including the filename. Parent directories are created. One call transfers the bytes directly. Wait for the result before confirming.".into(),
+            input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":48},
+                "path":{"type":"string","minLength":1,"maxLength":1024}},"required":["id","path"],"additionalProperties":false}),
+            output_schema: json!({"type":"object"}),
+        }
+    }
+
+    pub fn sticker_save_spec() -> ToolSpec {
+        let mut spec = Self::save_attachment_spec();
+        spec.input_schema["properties"]["sticker"] = json!({"type":"string","minLength":1,"maxLength":96,
+            "description":"仅当附件已标记 sticker=true 或类型为 sticker，可选填这张表情的简短画面、情绪、适用场景关键词。收藏后只在当前会话复用。"});
+        spec.usage.push_str(" If a reusable sticker fits your style, or the user asks to collect it, include sticker with a short description and mood tags. Never classify ordinary photos.");
+        spec
+    }
+
+    pub const UPLOAD: &str = "workspace.upload";
+
+    pub fn upload_spec() -> ToolSpec {
+        ToolSpec {
+            activity_kind: None,
+            id: Self::UPLOAD.into(), category: "files".into(), effect: EffectKind::Write,
+            min_role: None,
+            description: "Upload a file from the shared workspace to the current conversation.".into(),
+            usage: "Use a relative path. Confirm that a prior write succeeded before uploading the same path.".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string","maxLength":1024}},"required":["path"],"additionalProperties":false}),
+            output_schema: json!({"type":"object"}),
+        }
+    }
+
+    pub fn snapshot(&self, path: &str) -> io::Result<crate::platforms::UploadFile> {
+        self.snapshot_bounded::<{ 32 * 1024 * 1024 }>(path)
+    }
+
+    pub fn snapshot_bounded<const LIMIT: u64>(
+        &self,
+        path: &str,
+    ) -> io::Result<crate::platforms::UploadFile> {
+        let (name, file) = self.open_file(path)?;
+        if file.metadata()?.len() > LIMIT {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(crate::platforms::UploadFile {
+            name,
+            bytes: bytes.into(),
+        })
+    }
+
+    pub fn specs() -> Vec<ToolSpec> {
+        let path = json!({"type":"string","maxLength":1024});
+        let encoding = json!({"type":"string","enum":["utf8","base64"]});
+        let spec = |id: &str, description: &str, effect, properties, required| ToolSpec {
+            activity_kind: None,
+            id: id.into(),
+            category: "files".into(),
+            description: description.into(),
+            usage: "Shared by all Kira conversations. Use a relative path.".into(),
+            effect,
+            min_role: None,
+            input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+            output_schema: json!({"type":"object"}),
+        };
+        vec![
+            spec(
+                "workspace.document",
+                "分段读取 PDF、DOCX 或 XLSX 的文字。page 为 PDF 页码或工作表编号，从 1 开始。offset 为字符偏移。",
+                EffectKind::Read,
+                json!({"path":path,"page":{"type":"integer","minimum":1,"maximum":10000},"offset":{"type":"integer","minimum":0,"maximum":524288}}),
+                json!(["path"]),
+            ),
+            spec(
+                "workspace.image",
+                "在工作区裁剪、缩小、转换图片，另存为新 PNG/JPEG/WebP。crop 是 [x,y,宽,高]，max_side 是最长边像素。",
+                EffectKind::Write,
+                json!({"path":path,"destination":path,"max_side":{"type":"integer","minimum":1,"maximum":4096},"crop":{"type":"array","items":{"type":"integer","minimum":0,"maximum":8192},"minItems":4,"maxItems":4}}),
+                json!(["path", "destination"]),
+            ),
+            spec(
+                "workspace.search",
+                "Search names and text under path (empty for root). Literal, case-insensitive, first 32 KiB per file. Narrow path if truncated.",
+                EffectKind::Read,
+                json!({"path":path,"query":{"type":"string","minLength":1,"maxLength":128}}),
+                json!(["path", "query"]),
+            ),
+            spec(
+                "workspace.list",
+                "List files and directories. Use an empty path for the root.",
+                EffectKind::Read,
+                json!({"path":path,"after":{"type":"string","maxLength":255}}),
+                json!(["path"]),
+            ),
+            spec(
+                "workspace.read",
+                "Read a page of a file using a byte offset.",
+                EffectKind::Read,
+                json!({"path":path,"offset":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"encoding":encoding}),
+                json!(["path"]),
+            ),
+            spec(
+                "workspace.write",
+                "Create a new file and parent directories. Save shared Markdown notes under notes/ and bookmarks (title, source, tags) under collections/. Only request create_only=false for an explicitly authorized replacement.",
+                EffectKind::Write,
+                json!({"path":path,"data":{"type":"string"},"encoding":encoding,"create_only":{"type":"boolean"}}),
+                json!(["path", "data"]),
+            ),
+            spec(
+                "workspace.mkdir",
+                "Create a directory and any missing parent directories.",
+                EffectKind::Write,
+                json!({"path":path}),
+                json!(["path"]),
+            ),
+        ]
+    }
+
+    pub fn execute(&self, action: &Action) -> ActionStatus {
+        let Some(args) = &action.arguments else {
+            return ActionStatus::Rejected;
+        };
+        let Some(spec) = Self::specs()
+            .into_iter()
+            .find(|spec| Some(spec.id.as_str()) == action.tool.as_deref())
+        else {
+            return ActionStatus::Rejected;
+        };
+        if action.effect.as_ref() != Some(&spec.effect)
+            || args.to_string().len() > 16 * 1024
+            || !matches_schema(args, &spec.input_schema)
+        {
+            return ActionStatus::Rejected;
+        }
+        let path = args["path"].as_str().expect("validated path");
+        let result = match spec.id.as_str() {
+            "workspace.image" => self.edit_image(path, args),
+            "workspace.document" => return ActionStatus::Rejected,
+            "workspace.search" => self.search(path, args["query"].as_str().unwrap()),
+            "workspace.list" => self.list(path, args["after"].as_str().unwrap_or_default()),
+            "workspace.mkdir" => self.mkdir(path).map(|()| json!({})),
+            "workspace.read" => self.read(
+                path,
+                args["offset"].as_u64().unwrap_or(0),
+                args["encoding"] == "base64",
+            ),
+            "workspace.write" => {
+                let data = args["data"].as_str().expect("validated data");
+                let write = |bytes: &[u8]| {
+                    if args["create_only"] != false {
+                        self.stage_attachment(path, bytes)?.publish_new()
+                    } else {
+                        self.write(path, bytes)
+                    }
+                };
+                if args["encoding"] == "base64" {
+                    STANDARD
+                        .decode(data)
+                        .map_err(io::Error::other)
+                        .and_then(|bytes| write(&bytes))
+                } else {
+                    write(data.as_bytes())
+                }
+                .map(|()| json!({}))
+            }
+            _ => unreachable!(),
+        };
+        match result {
+            Ok(data) => ActionStatus::checked_output(data, &spec.output_schema),
+            Err(error) => ActionStatus::RejectedWith(json!({"code": match error.kind() {
+                io::ErrorKind::AlreadyExists => "already_exists",
+                io::ErrorKind::NotFound => "not_found",
+                io::ErrorKind::InvalidData => "invalid_encoding",
+                io::ErrorKind::InvalidInput => "invalid_path",
+                io::ErrorKind::PermissionDenied => "permission_denied",
+                _ => "file_operation_failed",
+            }})),
+        }
+    }
+
+    pub fn list(&self, path: &str, after: &str) -> io::Result<Value> {
+        let dir = self.directory(components(path)?, false)?;
+        let mut entries = BTreeSet::new();
+        for entry in fs::Dir::read_from(&dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name <= after || matches!(name, "." | "..") || name.starts_with(".kira-tmp-") {
+                continue;
+            }
+            let kind = match FileType::from_raw_mode(
+                fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+            ) {
+                FileType::RegularFile => "file",
+                FileType::Directory => "directory",
+                _ => continue,
+            };
+            entries.insert((name.to_owned(), kind));
+            if entries.len() > PAGE_SIZE + 1 {
+                entries.pop_last();
+            }
+        }
+        let mut page = Vec::new();
+        let mut cursor = None;
+        for (name, kind) in entries.iter().take(PAGE_SIZE) {
+            page.push(json!({"name":name,"kind":kind}));
+            cursor = Some(name);
+        }
+        Ok(json!({"entries":page,"next_after":cursor.filter(|_| entries.len() > PAGE_SIZE)}))
+    }
+
+    fn mkdir(&self, path: &str) -> io::Result<()> {
+        self.directory(components(path)?, true)?;
+        Ok(())
+    }
+
+    pub fn read(&self, path: &str, offset: u64, binary: bool) -> io::Result<Value> {
+        let (_, mut file) = self.open_file(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut data = Vec::new();
+        file.take(READ_BYTES as u64 + 1).read_to_end(&mut data)?;
+        let eof = data.len() <= READ_BYTES;
+        data.truncate(READ_BYTES);
+        let content = if binary {
+            STANDARD.encode(&data)
+        } else {
+            match std::str::from_utf8(&data) {
+                Ok(text) => text.to_owned(),
+                Err(error) if !eof && error.error_len().is_none() => {
+                    data.truncate(error.valid_up_to());
+                    String::from_utf8(data.clone()).expect("valid UTF-8 prefix")
+                }
+                Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+            }
+        };
+        Ok(json!({"data":content,"next_offset":offset + data.len() as u64,"eof":eof}))
+    }
+
+    pub fn open_file(&self, path: &str) -> io::Result<(String, File)> {
+        let mut parts = components(path)?;
+        let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = self.directory(parts, false)?;
+        let file = fs::openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        let stat = fs::fstat(&file)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok((name.to_owned(), File::from(file)))
+    }
+
+    pub fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        let staged = self.stage(path, data, false)?;
+        fs::renameat(
+            &staged.dir,
+            staged.temp.as_str(),
+            &staged.dir,
+            staged.name.as_str(),
+        )?;
+        Ok(())
+    }
+
+    pub fn valid_destination(path: &str) -> bool {
+        components(path).is_ok_and(|parts| !parts.is_empty())
+    }
+
+    pub fn stage_attachment(&self, path: &str, bytes: &[u8]) -> io::Result<StagedFile> {
+        self.stage(path, bytes, true)
+    }
+
+    fn stage(&self, path: &str, data: &[u8], new_file: bool) -> io::Result<StagedFile> {
+        let mut parts = components(path)?;
+        let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = self.directory(parts, new_file)?;
+        match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) if new_file => return Err(io::ErrorKind::AlreadyExists.into()),
+            Ok(stat)
+                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                    && stat.st_nlink == 1 => {}
+            Err(rustix::io::Errno::NOENT) => {}
+            Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            Err(error) => return Err(error.into()),
+        }
+        let temp = format!(".kira-tmp-{}", uuid::Uuid::new_v4());
+        let fd = fs::openat(
+            &dir,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let staged = StagedFile {
+            dir,
+            name: name.to_owned(),
+            temp,
+        };
+        let mut file = File::from(fd);
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+
+    pub fn archive_note(&self, path: &str) -> io::Result<()> {
+        let mut parts = components(path)?;
+        let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let source = self.directory(parts.clone(), false)?;
+        parts.insert(0, "archive");
+        let archive = self.directory(parts, true)?;
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        fs::renameat_with(&source, name, &archive, name, fs::RenameFlags::NOREPLACE)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        return Err(io::ErrorKind::Unsupported.into());
+        Ok(())
+    }
+
+    fn directory(&self, parts: Vec<&str>, create: bool) -> io::Result<OwnedFd> {
+        let mut dir = fs::openat(&self.0, ".", DIRECTORY, Mode::empty())?;
+        for part in parts {
+            if create {
+                match fs::mkdirat(&dir, part, Mode::RWXU) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            dir = fs::openat(&dir, part, DIRECTORY, Mode::empty())?;
+        }
+        Ok(dir)
+    }
+}
+
+fn components(path: &str) -> io::Result<Vec<&str>> {
+    if path.is_empty() || path == "." {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    if path.len() > 1024
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || part.len() > 255
+                || matches!(*part, "." | "..")
+                || part.starts_with(".kira-tmp-")
+                || part.contains(['\\', '\0'])
+        })
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn competing_attachment_saves_publish_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let first = workspace
+            .stage_attachment("nested/image.bin", &[0, 255])
+            .unwrap();
+        let second = workspace
+            .stage_attachment("nested/image.bin", b"other")
+            .unwrap();
+        first.publish_new().unwrap();
+        assert_eq!(
+            second.publish_new().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("nested/image.bin")).unwrap(),
+            [0, 255]
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("nested"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(workspace.stage_attachment("../escape", b"").is_err());
+    }
+
+    #[test]
+    fn shared_files_survive_reopening_and_stay_inside_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workspace");
+        let workspace = Workspace::open(&path).unwrap();
+        workspace.mkdir("notes/nested").unwrap();
+        let data = format!("{}中文", "a".repeat(2047));
+        workspace.write("notes/计划.txt", data.as_bytes()).unwrap();
+
+        let reopened = Workspace::open(&path).unwrap();
+        let first = reopened.read("notes/计划.txt", 0, false).unwrap();
+        assert_eq!(first["next_offset"], 2047);
+        assert_eq!(first["eof"], false);
+        let second = reopened.read("notes/计划.txt", 2047, false).unwrap();
+        assert_eq!(second["data"], "中文");
+        assert_eq!(second["eof"], true);
+
+        reopened.write("notes/bin", &[0, 255]).unwrap();
+        assert_eq!(
+            workspace.read("notes/bin", 0, true).unwrap()["data"],
+            "AP8="
+        );
+        assert_eq!(
+            workspace.list("notes", "").unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        std::fs::write(temp.path().join("secret"), b"private").unwrap();
+        symlink(temp.path(), path.join("outside")).unwrap();
+        symlink(temp.path().join("secret"), path.join("link")).unwrap();
+        std::fs::hard_link(temp.path().join("secret"), path.join("hardlink")).unwrap();
+        assert!(workspace.read("../secret", 0, false).is_err());
+        assert!(workspace.read("outside/secret", 0, false).is_err());
+        assert!(workspace.read("hardlink", 0, false).is_err());
+        assert!(workspace.write("link", b"replacement").is_err());
+        assert_eq!(
+            std::fs::read(temp.path().join("secret")).unwrap(),
+            b"private"
+        );
+    }
+}

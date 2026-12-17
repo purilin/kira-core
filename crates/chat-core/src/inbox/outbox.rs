@@ -196,7 +196,7 @@ impl Inbox {
     }
 
     pub async fn recover_actions(&self) -> Result<(), sqlx::Error> {
-        let mut txn = self.0.begin().await?;
+        let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE turns SET outcome = 'contact_interrupted' WHERE outcome = 'contact_claimed'",
         )
@@ -372,6 +372,14 @@ impl Inbox {
         Ok(changed.rows_affected() == 1)
     }
 
+    pub async fn release_search(&self, action_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM web_search_usage WHERE action_id=?1")
+            .bind(action_id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn reserve_image_generation(
         &self,
         action_id: i64,
@@ -392,6 +400,14 @@ impl Inbox {
         Ok(changed.rows_affected() == 1)
     }
 
+    pub async fn release_image_generation(&self, action_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM image_generation_usage WHERE action_id=?1")
+            .bind(action_id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn image_generation_used(&self, day: &str) -> Result<u32, sqlx::Error> {
         sqlx::query_scalar("SELECT count(*) FROM image_generation_usage WHERE utc_day=?")
             .bind(day)
@@ -406,7 +422,7 @@ impl Inbox {
         let receipts = &self.1.receipts;
         *receipts
             .lock()
-            .expect("receipt registry")
+            .unwrap_or_else(|e| e.into_inner())
             .entry(id)
             .or_default() += 1;
         let _pending = PendingReceipt { receipts, id };
@@ -457,7 +473,7 @@ impl Inbox {
         .fetch_all(&mut *txn)
         .await?;
         let abandoned = {
-            let receipts = self.1.receipts.lock().expect("receipt registry");
+            let receipts = self.1.receipts.lock().unwrap_or_else(|e| e.into_inner());
             expired
                 .into_iter()
                 .filter(|id| !receipts.contains_key(id))
@@ -497,11 +513,12 @@ struct PendingReceipt<'a> {
 
 impl Drop for PendingReceipt<'_> {
     fn drop(&mut self) {
-        let mut receipts = self.receipts.lock().expect("receipt registry");
-        let count = receipts.get_mut(&self.id).expect("registered receipt");
-        *count -= 1;
-        if *count == 0 {
-            receipts.remove(&self.id);
+        let mut receipts = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = receipts.get_mut(&self.id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                receipts.remove(&self.id);
+            }
         }
     }
 }

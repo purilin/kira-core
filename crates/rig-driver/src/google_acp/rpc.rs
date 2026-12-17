@@ -5,6 +5,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout},
 };
 
+pub(super) const ANTIGRAVITY_TOOL_ERROR: &str = "Google ACP attempted to use an Antigravity tool";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const AUTH_REQUIRED: &str =
@@ -13,6 +14,7 @@ const AUTH_REQUIRED: &str =
 pub(super) struct Client {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
     frame: Vec<u8>,
     next_id: u64,
     images: Option<bool>,
@@ -37,7 +39,7 @@ struct ImageTool {
 }
 
 pub(super) fn image_extension(ext: &str) -> bool {
-    ["png", "jpeg", "jpg", "webp"]
+    ["png", "jpeg", "jpg", "webp", "gif"]
         .iter()
         .any(|e| ext.eq_ignore_ascii_case(e))
 }
@@ -64,7 +66,10 @@ impl ImageTool {
         path == expected
             || (matches!(
                 relative,
-                "input/reference.png" | "input/reference.jpg" | "input/reference.webp"
+                "input/reference.png"
+                    | "input/reference.jpg"
+                    | "input/reference.webp"
+                    | "input/reference.gif"
             ) && std::path::Path::new(expected).ends_with(relative))
     }
 
@@ -219,15 +224,55 @@ fn acp_provider_failure_signals() {
 
 impl Client {
     pub(super) fn new(child: &mut Child) -> Result<Self, String> {
+        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let buf = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    if let Ok(mut guard) = buf.lock() {
+                        guard.push_str(&text);
+                        if guard.len() > 4096 {
+                            let trim = guard.len() - 4096;
+                            let mut idx = trim;
+                            while idx < guard.len() && !guard.is_char_boundary(idx) {
+                                idx += 1;
+                            }
+                            guard.drain(..idx);
+                        }
+                    }
+                }
+            });
+        }
         Ok(Self {
             input: child.stdin.take().ok_or("Google ACP stdin unavailable")?,
             output: BufReader::new(child.stdout.take().ok_or("Google ACP stdout unavailable")?),
+            stderr_tail,
             frame: Vec::new(),
             next_id: 0,
             images: None,
             sessions: Default::default(),
             image_tool: None,
         })
+    }
+
+    fn with_stderr(&self, base: &str) -> String {
+        let tail = self
+            .stderr_tail
+            .lock()
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        if tail.is_empty() {
+            base.to_owned()
+        } else {
+            let clipped: String = tail.chars().rev().take(400).collect::<String>().chars().rev().collect();
+            format!("{base} (stderr: {clipped})")
+        }
     }
 
     pub(super) async fn draw(
@@ -503,7 +548,7 @@ impl Client {
             }
             Some("tool_call" | "tool_call_update") => {
                 let Some(tool) = &mut self.image_tool else {
-                    return Err("Google ACP attempted to use an Antigravity tool".into());
+                    return Err(ANTIGRAVITY_TOOL_ERROR.into());
                 };
                 tool.observe(update)?;
             }
@@ -520,7 +565,7 @@ impl Client {
             .await
             .map_err(|_| "Google ACP stdout read failed")?;
         if size == 0 {
-            return Err("Google ACP exited before completing its response".into());
+            return Err(self.with_stderr("Google ACP exited before completing its response"));
         }
         if self.frame.last() != Some(&b'\n') {
             return Err("Google ACP returned an oversized or unterminated frame".into());

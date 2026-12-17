@@ -64,6 +64,7 @@ pub(crate) enum Effect {
     External(Box<(CatalogTool, Value)>),
     Found(Value),
     Failed(&'static str),
+    FailedWith(&'static str, Value),
     Watch(Watch),
     Focus { target: Scope, seconds: u32 },
     Activity(crate::inbox::life::Change, String, bool),
@@ -82,7 +83,7 @@ impl Effect {
         match self {
             Self::Send(_) | Self::External(_) => "pending",
             Self::Found(_) => "succeeded",
-            Self::Failed(code) => code,
+            Self::Failed(code) | Self::FailedWith(code, _) => code,
             Self::Watch(_)
             | Self::Focus { .. }
             | Self::Activity(..)
@@ -988,7 +989,12 @@ where
         );
         let accepted_count = decisions
             .iter()
-            .filter(|decision| !matches!(decision.effect, Effect::Skip(_) | Effect::Failed(_)))
+            .filter(|decision| {
+                !matches!(
+                    decision.effect,
+                    Effect::Skip(_) | Effect::Failed(_) | Effect::FailedWith(_, _)
+                )
+            })
             .count();
         let has_actions = decisions
             .iter()
@@ -998,6 +1004,7 @@ where
                 decision.effect,
                 Effect::Found(_)
                     | Effect::Failed(_)
+                    | Effect::FailedWith(_, _)
                     | Effect::External(_)
                     | Effect::Focus { .. }
                     | Effect::Activity(..)

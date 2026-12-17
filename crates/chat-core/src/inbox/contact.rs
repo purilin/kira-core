@@ -269,6 +269,7 @@ impl Inbox {
         )
         .await?;
         txn.commit().await?;
+        self.notify_admin("turn", None, "contact_claimed");
         Ok(Some(ContactClaim {
             trigger,
             pause: None,

@@ -195,15 +195,20 @@ impl ModelDriver for Discover {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
-        assert!(names.len() <= Turn::default().max_visible_tools);
+        assert!(names.len() <= 7);
         assert!(names.contains(&"message_send"));
         let id = request.context.trigger.external_event_id.as_str();
         let (name, args) = if id == "mute" {
             assert!(names.contains(&"contact_preference"), "{names:?}");
             ("contact_preference", json!({"action":"mute"}))
         } else if request.exchanges.is_empty() {
-            assert!(names.contains(&"tools_find"));
             assert!(names.contains(&"platform_docs"));
+            if id == "group" && !names.contains(&"tools_find") {
+                assert!(names.contains(&"history_search"));
+                assert!(!names.contains(&"contact_relationship"));
+                return Ok(ModelStep::default());
+            }
+            assert!(names.contains(&"tools_find"));
             ("tools_find", json!({"query":"contact_relationship"}))
         } else {
             let data = &request.exchanges[0].results[0]["data"];
@@ -259,7 +264,7 @@ async fn private_tools_remain_reachable_with_a_full_platform_menu() {
             &inbox,
             &Discover,
             &Budget::default(),
-            (&Turn::default(), &Attention::default()),
+            (&Turn { max_visible_tools: 7, ..Turn::default() }, &Attention::default()),
             ("day", false),
             &Connected,
             |_| async { panic!("builtins must never enter the outbox") },

@@ -93,6 +93,7 @@ impl GoogleImageGenerator {
                 ImageMime::Png => "reference.png",
                 ImageMime::Jpeg => "reference.jpg",
                 ImageMime::Webp => "reference.webp",
+                ImageMime::Gif => "reference.gif",
             });
             tokio::fs::write(&file, bytes)
                 .await

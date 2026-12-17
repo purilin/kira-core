@@ -21,6 +21,7 @@ pub enum ImageMime {
     Png,
     Jpeg,
     Webp,
+    Gif,
 }
 
 impl ImageMime {
@@ -29,6 +30,7 @@ impl ImageMime {
             "image/png" => Some(Self::Png),
             "image/jpeg" => Some(Self::Jpeg),
             "image/webp" => Some(Self::Webp),
+            "image/gif" => Some(Self::Gif),
             _ => None,
         }
     }
@@ -38,6 +40,7 @@ impl ImageMime {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
         }
     }
 }

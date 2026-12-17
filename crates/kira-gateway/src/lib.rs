@@ -1,0 +1,963 @@
+pub use chat_core::digest;
+mod auth_cache;
+pub mod clients;
+pub mod platforms;
+pub mod plugins;
+use crate::platforms::authorization::{Authorization, Decision};
+pub mod files;
+pub mod replies;
+
+use crate::{
+    platforms::{
+        ConversationGuidance, Dispatch, FILE_UPLOAD, PlatformSessions, Session, Transfer,
+        media::{MAX_ATTACHMENT_BYTES, MAX_CHUNK_BYTES, MediaCapabilities, MediaDispatch, Upload},
+    },
+};
+use axum::{
+    Router,
+    extract::{
+        State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use chat_core::{
+    catalog::{Scope, ToolSpec, matches_schema},
+    config::Config,
+    event::{Delivery, Event, Hint},
+    inbox::{ActorScope, Inbox},
+    media::{ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN},
+    plugin::PluginRegistry,
+    turn::ActionStatus,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Gateway {
+    pub inbox: Inbox,
+    pub platforms: PlatformSessions,
+    registrations: Arc<Mutex<()>>,
+    plugins: Arc<PluginRegistry>,
+    downloads: files::Downloads,
+    auth_cache: Arc<auth_cache::AuthCache>,
+    settings: tokio::sync::watch::Receiver<Config>,
+}
+
+// Reserved local identity, never usable as the SHA-256 digest of a bearer token.
+pub const WEB_CLIENT: &str = "kira-web";
+const WEB_DIGEST: &str = "internal:kira-web";
+
+impl Gateway {
+    pub fn new(
+        inbox: Inbox,
+        platforms: PlatformSessions,
+        plugins: Arc<PluginRegistry>,
+        settings: tokio::sync::watch::Receiver<Config>,
+    ) -> Self {
+        Self {
+            inbox,
+            platforms,
+            registrations: Arc::default(),
+            plugins,
+            downloads: files::Downloads::default(),
+            auth_cache: Arc::default(),
+            settings,
+        }
+    }
+    pub fn router(self) -> Router {
+        Router::new()
+            .route("/v1/connect", get(connect))
+            .route("/v1/files/{id}", get(files::download))
+            .with_state(self)
+    }
+    /// Serialize changes with final authentication, including delayed hello frames.
+    pub async fn change_client_token(
+        &self,
+        id: Uuid,
+        token: Option<&str>,
+    ) -> Result<bool, ()> {
+        let id = id.to_string();
+        let hash = token.map(digest);
+        let _guard = self.registrations.lock().await;
+        let changed = self
+            .inbox
+            .change_client_token(&id, hash.as_deref())
+            .await
+            .map_err(|_| ())?;
+        self.auth_cache.invalidate(&id);
+        if changed {
+            self.platforms.disconnect(&id).await;
+        }
+        Ok(changed)
+    }
+
+    pub async fn web_connect(self, upgrade: WebSocketUpgrade) -> Response {
+        let _lock = self.registrations.lock().await;
+        match self.inbox.authenticate(WEB_DIGEST).await {
+            Ok(Some(id)) if id == WEB_CLIENT => {}
+            Ok(None)
+                if self
+                    .inbox
+                    .issue(WEB_CLIENT, crate::clients::WEB_LABEL, WEB_DIGEST)
+                    .await
+                    .is_ok() => {}
+            _ => return StatusCode::CONFLICT.into_response(),
+        }
+        drop(_lock);
+        upgrade
+            .protocols(["kira.chat.v1"])
+            .max_message_size(1024 * 1024)
+            .on_upgrade(move |socket| {
+                connection(socket, self, WEB_CLIENT.into(), WEB_DIGEST.into())
+            })
+    }
+    /// Fast-path client authentication with short-TTL in-memory caching.
+    pub(crate) async fn verify_client(&self, client: &str, digest: &str) -> bool {
+        if self.auth_cache.is_fresh(client, digest) {
+            return true;
+        }
+        if self.inbox.authenticates_client(client, digest).await {
+            self.auth_cache.record_valid(client, digest);
+            true
+        } else {
+            self.auth_cache.invalidate(client);
+            false
+        }
+    }
+
+    pub async fn web_file(&self, id: Uuid) -> Response {
+        files::serve(self, id, WEB_CLIENT).await
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Frame {
+    Hello {
+        version: u32,
+        accounts: HashSet<String>,
+        #[serde(default)]
+        actor_scope: ActorScope,
+        #[serde(default)]
+        tools: HashSet<String>,
+        #[serde(default)]
+        capabilities: Vec<ToolSpec>,
+        #[serde(default)]
+        authorization: Option<Authorization>,
+        #[serde(default)]
+        media: MediaCapabilities,
+        #[serde(default)]
+        message_send: MessageSendCapabilities,
+        #[serde(default)]
+        processing: bool,
+        #[serde(default)]
+        turn_status: bool,
+        #[serde(default)]
+        conversation_guidance: ConversationGuidance,
+        #[serde(default)]
+        adapter_config: Value,
+    },
+    #[serde(rename = "config.result")]
+    ConfigResult {
+        request_id: Uuid,
+        #[serde(flatten)]
+        result: Value,
+    },
+    Event(Event),
+    #[serde(rename = "authz.result")]
+    AuthResult {
+        request_id: Uuid,
+        #[serde(flatten)]
+        decision: Decision,
+    },
+    #[serde(rename = "authz.changed")]
+    AuthChanged {
+        account: String,
+        revision: String,
+    },
+    Result {
+        action_id: i64,
+        ok: bool,
+        #[serde(default)]
+        data: Option<Value>,
+        #[serde(default)]
+        error: Option<Value>,
+    },
+    #[serde(rename = "media.begin")]
+    MediaBegin {
+        request_id: Uuid,
+        #[serde(default)]
+        mime: Value,
+        #[serde(default)]
+        size_bytes: Value,
+    },
+    #[serde(rename = "media.end")]
+    MediaEnd {
+        request_id: Uuid,
+    },
+    #[serde(rename = "media.error")]
+    MediaError {
+        request_id: Uuid,
+        #[serde(default)]
+        code: Value,
+    },
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+async fn connect(
+    State(gateway): State<Gateway>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let digest = digest(token);
+    match gateway.inbox.authenticate(&digest).await {
+        Ok(Some(client)) => upgrade
+            .max_message_size(1024 * 1024)
+            .on_upgrade(move |socket| connection(socket, gateway, client, digest)),
+        Ok(None) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn send(socket: &mut WebSocket, payload: Value) -> bool {
+    write_frame(socket, Message::Text(payload.to_string().into())).await
+}
+
+async fn write_frame(socket: &mut WebSocket, frame: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(default)]
+struct MessageSendCapabilities {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stickers: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    voice: bool,
+    parts: bool,
+    reply: bool,
+}
+
+struct PendingResult {
+    sender: oneshot::Sender<ActionStatus>,
+    schema: Option<Value>,
+    sent_message: Option<Value>,
+    _ticket: Option<files::Ticket>,
+}
+
+async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, digest: String) {
+    let hello = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
+    let Ok(Some(Ok(Message::Text(text)))) = hello else {
+        return;
+    };
+    let Ok(Frame::Hello {
+        version: 1,
+        accounts,
+        actor_scope,
+        tools,
+        capabilities,
+        media,
+        mut message_send,
+        processing,
+        turn_status,
+        conversation_guidance,
+        adapter_config,
+        authorization,
+    }) = serde_json::from_str(&text)
+    else {
+        send(&mut socket, json!({"type":"error","code":"invalid_hello"})).await;
+        return;
+    };
+    if let Some(field) = conversation_guidance.oversized_field() {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"invalid_conversation_guidance","field":field}),
+        )
+        .await;
+        return;
+    }
+    let valid_revision = |revision: &str| !revision.is_empty() && revision.len() <= 128;
+    let roles = authorization.is_some();
+    if client == WEB_CLIENT
+        && (accounts.len() != 1
+            || !accounts.contains("kira")
+            || !authorization.as_ref().is_some_and(|a| a.routes.is_empty()))
+    {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"invalid_web_session"}),
+        )
+        .await;
+        return;
+    }
+    let pinned = gateway.inbox.adapter_roles_required(&client).await;
+    if !matches!(pinned, Ok(false)) && !roles
+        || authorization.as_ref().is_some_and(|auth| {
+            auth.routes.len() > 8
+                || auth.conversation_results.len() > 64
+                || auth.version != 1
+                || !valid_revision(&auth.revision)
+                || auth.standard.keys().any(|tool| {
+                    !matches!(
+                        tool.as_str(),
+                        "message.send" | "file.upload" | "media.fetch"
+                    )
+                })
+                || capabilities.iter().any(|spec| spec.min_role.is_none())
+        })
+    {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"invalid_authorization"}),
+        )
+        .await;
+        return;
+    }
+    let mut available = HashMap::new();
+    if capabilities.len() > 64
+        || capabilities.iter().any(|spec| {
+            !spec.is_valid()
+                || matches!(spec.id.as_str(), "message.send" | FILE_UPLOAD)
+                || available.insert(spec.id.clone(), spec.clone()).is_some()
+        })
+    {
+        send(
+            &mut socket,
+            json!({"type":"error","code":"invalid_capabilities"}),
+        )
+        .await;
+        return;
+    }
+    let Ok(Some(label)) = gateway.inbox.client_label(&client).await else {
+        return;
+    };
+    let (signal_tx, mut signal_rx) = mpsc::channel(16);
+    let (authorization_tx, mut authorization_rx) = mpsc::channel(16);
+    let mut checks = HashMap::<Uuid, oneshot::Sender<Decision>>::new();
+    let session = Uuid::new_v4();
+    let (config, mut config_rx) = crate::platforms::config::Link::negotiate(
+        if client == WEB_CLIENT {
+            &Value::Null
+        } else {
+            &adapter_config
+        },
+        session,
+    );
+    let config_ack = config.as_ref().map(|link| link.declaration(None));
+    let mut config_results = HashMap::<Uuid, oneshot::Sender<Value>>::new();
+    let (sender, mut replaced) = oneshot::channel();
+    let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
+    let (media_requests, mut pending_media) = mpsc::channel::<MediaDispatch>(MAX_IMAGES_PER_TURN);
+    let mut uploads = HashMap::<Uuid, Upload>::new();
+    let mut results = HashMap::<i64, PendingResult>::new();
+    // Apply the durable declaration in the same order as session replacement.
+    let registration = gateway.registrations.lock().await;
+    // A token can be rotated after the HTTP upgrade but before hello.
+    if !gateway.inbox.authenticates_client(&client, &digest).await
+        || (roles && gateway.inbox.require_adapter_roles(&client).await.is_err())
+    {
+        gateway.auth_cache.invalidate(&client);
+        return;
+    }
+    gateway.auth_cache.record_valid(&client, &digest);
+    if let Err(error) = gateway
+        .inbox
+        .set_actor_scope(&client, &accounts, actor_scope)
+        .await
+    {
+        drop(registration);
+        tracing::warn!(event = "adapter.actor_scope_failed", client_id = %client, %error);
+        send(
+            &mut socket,
+            json!({"type":"error","code":"storage_unavailable"}),
+        )
+        .await;
+        return;
+    }
+    gateway
+        .platforms
+        .register(
+            client.clone(),
+            Session {
+                actor_scope,
+                turn_status: turn_status.then(|| signal_tx.clone()),
+                processing: processing.then_some(signal_tx),
+                message_send: tools.contains("message.send"),
+                reply_media: chat_core::turn::ReplyCapabilities {
+                    stickers: message_send.stickers,
+                    voice: message_send.voice,
+                    ..Default::default()
+                },
+                id: session,
+                replaced: sender,
+                actions,
+                media,
+                media_requests,
+                file_upload: tools.contains(FILE_UPLOAD),
+                label,
+                config,
+                conversation_guidance,
+                accounts: accounts.clone(),
+                capabilities: available.clone(),
+                authorization: authorization.map(|auth| (auth, authorization_tx)),
+            },
+        )
+        .await;
+    drop(registration);
+    let mut ack =
+        json!({"type":"hello_ack","version":1,"client_id":client,"actor_scope":actor_scope});
+    if let Some(info) = &config_ack {
+        ack["adapter_config"] = info.clone();
+    }
+    if turn_status {
+        ack["turn_status"] = json!(true);
+    }
+    if processing {
+        ack["processing"] = json!(true);
+    }
+    if !tools.contains("message.send") {
+        message_send = MessageSendCapabilities::default();
+    }
+    if message_send.parts || message_send.reply || message_send.stickers || message_send.voice {
+        ack["message_send"] = json!(message_send);
+    }
+    if media.enabled() {
+        ack["media"] = json!({
+            "version": 1,
+            "max_chunk_bytes": MAX_CHUNK_BYTES,
+        });
+        if media.fetch {
+            ack["media"]["max_image_bytes"] = json!(MAX_IMAGE_BYTES);
+        }
+        if media.attachments {
+            ack["media"]["attachments"] = json!(true);
+            ack["media"]["max_attachment_bytes"] = json!(MAX_ATTACHMENT_BYTES);
+        }
+    }
+    if roles {
+        ack["authorization"] = json!({"version":1});
+    }
+    if send(&mut socket, ack).await {
+        tracing::info!(event = "adapter.connected", client_id = %client, media_fetch = media.fetch, attachment_fetch = media.attachments);
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(15),
+            Duration::from_secs(15),
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_rx = tokio::time::Instant::now();
+        loop {
+            config_results.retain(|_, tx| !tx.is_closed());
+            checks.retain(|_, sender| !sender.is_closed());
+            results.retain(|_, result| !result.sender.is_closed());
+            uploads.retain(|_, upload| !upload.completion.is_closed());
+            let next_deadline = uploads.values().map(|upload| upload.deadline).min();
+            tokio::select! {
+                biased;
+                _ = &mut replaced => break,
+                _ = tokio::time::sleep_until(next_deadline.unwrap_or_else(tokio::time::Instant::now)), if next_deadline.is_some() => {
+                    let now = tokio::time::Instant::now();
+                    while let Some(id) = uploads.iter()
+                        .find_map(|(id, upload)| (upload.deadline <= now).then_some(*id))
+                    {
+                        fail_upload(&mut uploads, id, ImageStatus::Timeout);
+                    }
+                }
+                _ = timer.tick() => {
+                    if last_rx.elapsed() >= Duration::from_secs(60)
+                        || !gateway.verify_client(&client, &digest).await
+                        || !write_frame(&mut socket,Message::Ping(Default::default())).await {
+                        break;
+                    }
+                }
+                Some(frame)=signal_rx.recv(), if processing || turn_status => {
+                    if !send(&mut socket,frame).await {break;}
+                }
+                Some(query) = config_rx.recv(), if config_ack.is_some() => {
+                    if query.response.is_closed() {continue;}
+                    if !gateway.verify_client(&client, &digest).await
+                        || gateway.platforms.current(&client,session).await.is_none() {break;}
+                    if query.response.is_closed() {continue;}
+                    if !send(&mut socket,query.frame).await {break;}
+                    config_results.insert(query.id,query.response);
+                }
+                request = authorization_rx.recv(), if roles => {
+                    if let Some(query) = request {
+                        if query.reply.is_closed() || checks.len() >= 32 { continue; }
+                        if !send(&mut socket, json!({
+                            "type":"authz.check","request_id":query.id,"check":query.check
+                        })).await { break; }
+                        checks.insert(query.id, query.reply);
+                    }
+                }
+                outbound = pending_actions.recv() => {
+                    let Some(Dispatch { action, completion, upload, deadline }) = outbound else { break };
+                    if completion.is_closed() { continue; }
+                    if !accounts.contains(&action.account)
+                        || !gateway.verify_client(&client, &digest).await
+                        || gateway.platforms.current(&client, session).await.is_none() {
+                        let _ = completion.send(ActionStatus::Rejected);
+                        continue;
+                    }
+                    let mut ticket = None;
+                    let mut sent_message = None;
+                    let (tool, arguments, result_schema) = if let Some(Transfer::File(upload)) = upload {
+                        if !tools.contains(FILE_UPLOAD) || action.origin.as_ref() != Some(&action.target()) {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        }
+                        let length = upload.bytes.len();
+                        let issued = gateway.downloads.issue(client.clone(), session, deadline, upload.bytes);
+                        let arguments = json!({"filename":upload.name,"size_bytes":length,"download_path":issued.path()});
+                        ticket = Some(issued);
+                        (FILE_UPLOAD, arguments, None)
+                    } else if let Some(tool) = action.tool.as_deref() {
+                        let Some((spec, origin, arguments)) = available.get(tool)
+                            .zip(action.origin.as_ref()).zip(action.arguments)
+                            .map(|((spec, origin), args)| (spec, origin, args)) else {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        };
+                        let target = Scope { client_id: action.client_id, account: action.account.clone(), conversation: action.conversation.clone() };
+                        if action.operation_ref.as_ref().is_some_and(|reference|
+                            *reference != chat_core::platform_api::operation_ref(origin, &target, spec)) {
+                            let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"stale_operation"})));
+                            continue;
+                        }
+                        if Some(spec.effect) != action.effect || !matches_schema(&arguments, &spec.input_schema)
+                            || (!roles && !matches!(gateway.inbox.can_call_tool(origin, &target, tool, spec.effect).await, Ok(true))) {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        }
+                        (tool, arguments, Some(spec.output_schema.clone()))
+                    } else {
+                        if !tools.contains("message.send") {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        }
+                        let Ok(mut message) = replies::prepare(&gateway.inbox, &action, &message_send, upload).await else {
+                            let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"media_unavailable"})));
+                            continue;
+                        };
+                        sent_message = Some(message.receipt);
+                        if let Some((kind, bytes)) = message.media {
+                            let issued = gateway.downloads.issue(client.clone(), session, deadline, bytes);
+                            message.arguments[kind]["download_path"] = json!(issued.path());
+                            ticket = Some(issued);
+                        }
+                        let arguments = message.arguments;
+                        ("message.send", arguments, None)
+                    };
+                    let id = action.action_id;
+                    if completion.is_closed() { continue; }
+                    if !matches!(gateway.inbox.message_superseded(id).await, Ok(false)) {
+                        let _ = completion.send(ActionStatus::Rejected);
+                        continue;
+                    }
+                    let mut frame = json!({"type":"action", "tool":tool, "action_id":id,
+                       "account":action.account, "conversation":action.conversation, "arguments":arguments});
+                    if roles {
+                        let Some(authority) = action.authority else {
+                            let _ = completion.send(ActionStatus::Rejected);
+                            continue;
+                        };
+                        let target = Scope { client_id:client.clone(), account:action.account.clone(), conversation:action.conversation.clone() };
+                        if gateway.platforms.role_revision(&target).await.as_deref() != Some(&authority.revision) {
+                            let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"permission_changed"})));
+                            continue;
+                        }
+                        frame["authorization"] = json!(authority);
+                    }
+                    if completion.is_closed() || deadline <= tokio::time::Instant::now() { continue; }
+                    if !matches!(tokio::time::timeout_at(deadline,send(&mut socket,frame)).await,Ok(true)) {
+                        break;
+                    }
+                    tracing::info!(event = "action.dispatched", action_id = id, tool);
+                    results.insert(id, PendingResult { sender: completion, schema: result_schema, sent_message, _ticket: ticket });
+                }
+                outbound = pending_media.recv(), if media.enabled() => {
+                    let Some(dispatch) = outbound else { break };
+                    if dispatch.completion.is_closed() || dispatch.deadline <= tokio::time::Instant::now() {
+                        continue;
+                    }
+                    if uploads.len() >= MAX_IMAGES_PER_TURN
+                        || !accounts.contains(&dispatch.request.scope.account)
+                        || !gateway.verify_client(&client, &digest).await
+                        || gateway.platforms.current(&client, session).await.is_none_or(|current| {
+                            dispatch.authority.as_ref().is_some_and(|auth| !current.accepts_media_authority(&dispatch.request.scope, auth))
+                        })
+                    {
+                        let _ = dispatch.completion.send(Err(ImageStatus::Unavailable));
+                        continue;
+                    }
+                    let request_id = Uuid::new_v4();
+                    let frame = dispatch.frame(request_id);
+                    match tokio::time::timeout_at(dispatch.deadline, send(&mut socket, frame)).await {
+                        Ok(true) => {
+                            tracing::info!(event = "media.requested", request_id = %request_id, client_id = %client);
+                            uploads.insert(request_id, Upload::new(dispatch));
+                        }
+                        Ok(false) => break,
+                        Err(_) => {
+                            let _ = dispatch.completion.send(Err(ImageStatus::Timeout));
+                            break;
+                        }
+                    }
+                }
+                frame = socket.recv() => { last_rx=tokio::time::Instant::now(); match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str(&text) {
+                            Ok(Frame::Result { action_id, ok, data, error }) => {
+                                if let Some(PendingResult { sender: result, schema, sent_message, _ticket }) = results.remove(&action_id) {
+                                    drop(_ticket);
+                                    if gateway.platforms.current(&client, session).await.is_none() {
+                                        let _ = result.send(ActionStatus::Unknown);
+                                        continue;
+                                    }
+                                    let status = if ok && let Some(sent) = sent_message {
+                                        replies::receipt(sent, data.as_ref())
+                                    } else {
+                                        decode_result(ok, data, error, schema.as_ref())
+                                    };
+                                    let _ = result.send(status);
+                                }
+                            }
+                            Ok(Frame::ConfigResult {request_id,result}) if config_ack.is_some() => {
+                                if let Some(tx)=config_results.remove(&request_id) {
+                                    let _=tx.send(if text.len()<=crate::platforms::config::LIMIT {result} else {Value::Null});
+                                }
+                            }
+                            Ok(Frame::AuthResult { request_id, decision }) if roles => {
+                                if let Some(reply) = checks.remove(&request_id) {
+                                    let _ = reply.send(decision);
+                                }
+                            }
+                            Ok(Frame::AuthChanged { account, revision })
+                                if roles && accounts.contains(&account) && valid_revision(&revision) => {
+                                gateway.platforms.role_changed(&client, session, revision).await;
+                            }
+                            Ok(Frame::Event(mut event)) => {
+                                if !roles { event.conversation_options.authz = None; }
+                                let response = handle_event(&gateway, &client, &digest, session, &accounts, &event).await;
+                                if !send(&mut socket, response).await { break; }
+                            }
+                            Ok(Frame::MediaBegin { request_id, mime, size_bytes }) if media.enabled() => {
+                                if let Some(upload) = uploads.get_mut(&request_id) {
+                                    let result = size_bytes.as_u64()
+                                        .filter(|_| mime.is_string() || mime.is_null())
+                                        .ok_or(ImageStatus::Invalid)
+                                        .and_then(|size| upload.begin(mime.as_str(), size));
+                                    if let Err(reason) = result {
+                                        fail_upload(&mut uploads, request_id, reason);
+                                    }
+                                }
+                            }
+                            Ok(Frame::MediaEnd { request_id }) if media.enabled() => {
+                                if let Some(upload) = uploads.remove(&request_id) {
+                                    let active = gateway.platforms.current(&client, session).await;
+                                    if active.is_some() && gateway.verify_client(&client, &digest).await {
+                                        upload.end();
+                                    } else {
+                                        upload.fail(ImageStatus::Unavailable);
+                                    }
+                                }
+                            }
+                            Ok(Frame::MediaError { request_id, code }) if media.enabled() => {
+                                let reason = match code.as_str().unwrap_or("invalid") {
+                                    "expired" => ImageStatus::Expired,
+                                    "too_large" => ImageStatus::TooLarge,
+                                    "invalid" => ImageStatus::Invalid,
+                                    "unsupported" => ImageStatus::Unsupported,
+                                    "timeout" => ImageStatus::Timeout,
+                                    _ => ImageStatus::Unavailable,
+                                };
+                                fail_upload(&mut uploads, request_id, reason);
+                            }
+                            _ => {
+                                let event = serde_json::from_str::<Value>(&text).ok();
+                                let id = event.as_ref().filter(|frame| frame["type"] == "event")
+                                    .and_then(|frame| frame["external_event_id"].as_str());
+                                if !send(&mut socket, event_error("invalid_event", id)).await { break; }
+                            },
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) if media.enabled() => {
+                        receive_media_chunk(&mut uploads, &bytes);
+                    }
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    _ => {}
+                }},
+            }
+        }
+    }
+    gateway.auth_cache.invalidate(&client);
+    gateway.platforms.remove_if_current(&client, session).await;
+}
+
+fn fail_upload(uploads: &mut HashMap<Uuid, Upload>, request_id: Uuid, reason: ImageStatus) {
+    if let Some(upload) = uploads.remove(&request_id) {
+        upload.fail(reason);
+    }
+}
+
+fn receive_media_chunk(uploads: &mut HashMap<Uuid, Upload>, frame: &[u8]) {
+    let Some((id, payload)) = frame.split_first_chunk::<16>() else {
+        return;
+    };
+    let request_id = Uuid::from_bytes(*id);
+    let Some(upload) = uploads.get_mut(&request_id) else {
+        return;
+    };
+    let result = match payload.split_first_chunk::<4>() {
+        Some((number, bytes)) => upload.push(u32::from_be_bytes(*number), bytes),
+        None => Err(ImageStatus::Invalid),
+    };
+    if let Err(reason) = result {
+        fail_upload(uploads, request_id, reason);
+    }
+}
+
+async fn outgoing_arguments(
+    inbox: &Inbox,
+    action: &chat_core::turn::Action,
+    capabilities: &MessageSendCapabilities,
+) -> (Value, Vec<&'static str>) {
+    let mut arguments = json!({"text":action.text});
+    let mut degradation = Vec::new();
+    let scope = action.target();
+    if !action.parts.is_empty() {
+        use chat_core::turn::MessagePart;
+        let mut display_text = String::new();
+        let mut parts = Vec::new();
+        let mut names = HashMap::new();
+        for part in &action.parts {
+            match part {
+                MessagePart::Text { text } => {
+                    display_text.push_str(text);
+                    parts.push(json!(part));
+                }
+                MessagePart::Mention { actor } => {
+                    if !names.contains_key(actor) {
+                        let name = inbox
+                            .actor_display_name(&scope, actor)
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(|name| {
+                                !name.trim().is_empty()
+                                    && name.len() <= 256
+                                    && !name.chars().any(char::is_control)
+                            });
+                        names.insert(actor, name);
+                    }
+                    let name = names.get(actor).and_then(|name| name.as_deref());
+                    display_text.push('@');
+                    display_text.push_str(name.unwrap_or(actor));
+                    parts.push(match name {
+                        Some(name) => json!({"type":"mention","actor":actor,"name":name}),
+                        None => json!(part),
+                    });
+                }
+            }
+        }
+        if display_text.len() <= 16 * 1024 {
+            arguments["text"] = json!(display_text);
+        }
+        if capabilities.parts {
+            arguments["parts"] = json!(parts);
+        } else {
+            degradation.push("parts_unsupported");
+        }
+    }
+    if let Some(reply) = action.reply_to.as_deref() {
+        if !capabilities.reply {
+            degradation.push("reply_unsupported");
+        } else if matches!(inbox.can_quote(&scope, reply).await, Ok(true)) {
+            arguments["reply_to"] = json!(reply);
+        } else {
+            degradation.push("reply_unavailable");
+        }
+    }
+    (arguments, degradation)
+}
+
+fn valid_event_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+fn event_error(code: &str, id: Option<&str>) -> Value {
+    let mut response = json!({"type":"error","code":code});
+    if let Some(id) = id.filter(|id| valid_event_id(id)) {
+        response["external_event_id"] = json!(id);
+    }
+    response
+}
+
+async fn handle_event(
+    gateway: &Gateway,
+    client: &str,
+    digest: &str,
+    session: Uuid,
+    accounts: &HashSet<String>,
+    event: &Event,
+) -> Value {
+    let Some(_active_session) = gateway.platforms.current(client, session).await else {
+        return event_error("forbidden", Some(&event.external_event_id));
+    };
+    if !accounts.contains(&event.account) {
+        return event_error("forbidden", Some(&event.external_event_id));
+    }
+    if client == WEB_CLIENT && !matches!(event.conversation.as_str(), "direct" | "group") {
+        return event_error("forbidden", Some(&event.external_event_id));
+    }
+    if event.account.is_empty()
+        || event.conversation.is_empty()
+        || event.external_event_id.is_empty()
+        || event.kind.is_empty()
+        || event.actor.is_empty()
+        || event
+            .conversation_options
+            .actor_name
+            .as_ref()
+            .is_some_and(|name| name.len() > 256)
+        || event
+            .conversation_options
+            .conversation_title
+            .as_ref()
+            .is_some_and(|name| name.len() > 256)
+    {
+        return event_error("invalid_event", Some(&event.external_event_id));
+    }
+    let mut adjusted;
+    let keyword_wake =
+        event.matches_wake_keyword(&gateway.settings.borrow().attention.wake_keywords);
+    let hint = if keyword_wake {
+        Some(Hint::Wake)
+    } else if gateway.plugins.iter().next().is_none() {
+        None
+    } else {
+        // Only installed plugins see events before the atomic inbox check.
+        if !gateway.verify_client(client, digest).await {
+            return event_error("forbidden", Some(&event.external_event_id));
+        }
+        gateway.plugins.attention_hint(event)
+    };
+    let event = if let Some(hint) = hint {
+        adjusted = event.clone();
+        adjusted.hint = hint;
+        adjusted
+            .conversation_options
+            .delivery
+            .get_or_insert(Delivery::Conversational);
+        &adjusted
+    } else {
+        event
+    };
+    match gateway
+        .inbox
+        .publish_authenticated(client, digest, event)
+        .await
+    {
+        Ok(None) => event_error("forbidden", Some(&event.external_event_id)),
+        Ok(Some(receipt)) => {
+            json!({"type":"receipt","seq":receipt.seq,"external_event_id":event.external_event_id})
+        }
+        Err(error) => {
+            tracing::warn!(event="gateway.publish_failed",client_id=%client,%error);
+            event_error("storage_unavailable", Some(&event.external_event_id))
+        }
+    }
+}
+
+fn decode_result(
+    ok: bool,
+    data: Option<Value>,
+    error: Option<Value>,
+    schema: Option<&Value>,
+) -> ActionStatus {
+    if !ok {
+        return match error.filter(|error| error.to_string().len() <= ActionStatus::MAX_RESULT_BYTES)
+        {
+            Some(error) if schema.is_some() => ActionStatus::RejectedWith(error),
+            _ => ActionStatus::Rejected,
+        };
+    }
+    if let Some(schema) = schema {
+        return ActionStatus::checked_output(data.unwrap_or(Value::Null), schema);
+    }
+    ActionStatus::Succeeded
+}
+
+#[cfg(test)]
+mod structured_tests {
+    use super::*;
+    use chat_core::turn::Action;
+
+    #[tokio::test]
+    async fn quoted_mention_keeps_receipt_payload_and_supports_legacy_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::open(&dir.path().join("test.db")).await.unwrap();
+        let fixture: Vec<Value> =
+            include_str!("../../../examples/adapter/fixtures/structured-message-v1.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let event: Event = serde_json::from_value(fixture[2].clone()).unwrap();
+        inbox.publish("client", &event).await.unwrap();
+        let mut action: Action = serde_json::from_value(json!({
+            "action_id":73,"client_id":"client","account":"bot","conversation":"room",
+            "text":"@u1 这是陶杯吗？","reply_to":"m42","parts":[
+                {"type":"mention","actor":"u1"},{"type":"text","text":" 这是陶杯吗？"}
+            ],
+        }))
+        .unwrap();
+        let rich = MessageSendCapabilities {
+            stickers: false,
+            voice: false,
+            parts: true,
+            reply: true,
+        };
+        let (args, reasons) = outgoing_arguments(&inbox, &action, &rich).await;
+        assert!(reasons.is_empty());
+        assert_eq!(args, fixture[4]["arguments"]);
+        let (args, reasons) =
+            outgoing_arguments(&inbox, &action, &MessageSendCapabilities::default()).await;
+        assert_eq!(args, json!({"text":"@小雨 这是陶杯吗？"}));
+        assert_eq!(reasons, ["parts_unsupported", "reply_unsupported"]);
+        action.conversation = "other".into();
+        let (args, reasons) = outgoing_arguments(&inbox, &action, &rich).await;
+        assert_eq!(args["text"], "@u1 这是陶杯吗？");
+        assert!(args["reply_to"].is_null());
+        assert_eq!(reasons, ["reply_unavailable"]);
+        let mut retract = event;
+        retract.kind = "message.retract".into();
+        retract.external_event_id = "m43".into();
+        retract.conversation_options.relates_to = Some("m42".into());
+        inbox.publish("client", &retract).await.unwrap();
+        action.conversation = "room".into();
+        let (_, reasons) = outgoing_arguments(&inbox, &action, &rich).await;
+        assert_eq!(reasons, ["reply_unavailable"]);
+    }
+}

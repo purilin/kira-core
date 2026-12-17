@@ -105,24 +105,33 @@ impl Evaluation<'_> {
                     builtin_effect(call)
                 }
             } else if let Some(tool) = selection.iter().find(|tool| tool.model_name == call.name) {
-                call.arguments
-                    .as_ref()
-                    .filter(|args| {
-                        !json_size_exceeds(args, 16 * 1024)
-                            && matches_schema(args, &tool.spec.input_schema)
-                    })
-                    .map_or(Effect::Skip("invalid_arguments"), |args| {
-                        let mut args = args.clone();
-                        // Host-only provenance marker. Never accept this from a model.
-                        if tool.target.client_id == "host:web"
-                            && !args["url"]
-                                .as_str()
-                                .is_some_and(|url| tools::supplied_url(url, unread, exchanges))
-                        {
-                            args["_browse"] = json!(true);
+                match call.arguments.as_ref() {
+                    None => Effect::FailedWith(
+                        "invalid_arguments",
+                        json!({"detail": "missing arguments object"}),
+                    ),
+                    Some(args) if json_size_exceeds(args, 16 * 1024) => Effect::FailedWith(
+                        "invalid_arguments",
+                        json!({"detail": "arguments exceed 16 KiB limit"}),
+                    ),
+                    Some(args) => match crate::catalog::validate_schema(args, &tool.spec.input_schema) {
+                        Err(detail) => {
+                            Effect::FailedWith("invalid_arguments", json!({"detail": detail}))
                         }
-                        Effect::External(Box::new((tool.clone(), args)))
-                    })
+                        Ok(()) => {
+                            let mut args = args.clone();
+                            // Host-only provenance marker. Never accept this from a model.
+                            if tool.target.client_id == "host:web"
+                                && !args["url"]
+                                    .as_str()
+                                    .is_some_and(|url| tools::supplied_url(url, unread, exchanges))
+                            {
+                                args["_browse"] = json!(true);
+                            }
+                            Effect::External(Box::new((tool.clone(), args)))
+                        }
+                    },
+                }
             } else {
                 builtin_effect(call)
             };

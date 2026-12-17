@@ -76,6 +76,7 @@ fn user_message(request: &ModelRequest<'_>) -> Message {
                         ImageMime::Png => ImageMediaType::PNG,
                         ImageMime::Jpeg => ImageMediaType::JPEG,
                         ImageMime::Webp => ImageMediaType::WEBP,
+                        ImageMime::Gif => ImageMediaType::GIF,
                     };
                     UserContent::image_raw(bytes.clone(), Some(media_type), None)
                 }

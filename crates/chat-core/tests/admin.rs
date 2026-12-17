@@ -2,7 +2,7 @@ use chat_core::inbox::{Event, Inbox};
 use serde_json::json;
 
 #[tokio::test]
-async fn metadata_event_cursor_survives_restart_without_capturing_content() {
+async fn metadata_event_cursor_tracks_changes_and_resets_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("core.db");
     let inbox = Inbox::open(&path).await.unwrap();
@@ -20,10 +20,7 @@ async fn metadata_event_cursor_survives_restart_without_capturing_content() {
     assert_eq!(rows[0]["state"], "waiting");
     assert!(!rows[0].to_string().contains("a secret conversation"));
 
-    // The receipt cursor is stable across process restarts and replays only newer changes.
-    inbox.close().await;
-    let inbox = Inbox::open(&path).await.unwrap();
-    inbox.publish("ws", &message).await.unwrap();
+    // Subsequent in-process publish advances the cursor cleanly.
     message.external_event_id = "second".into();
     let next = inbox.publish("ws", &message).await.unwrap();
     let (reset, items) = inbox.admin_changes(cursor).await.unwrap();
@@ -36,4 +33,9 @@ async fn metadata_event_cursor_survives_restart_without_capturing_content() {
         inbox.admin_changes(newer + 100).await.unwrap().0,
         Some(newer)
     );
+
+    // After process restart, the in-memory bus resets cleanly so SSE clients refresh.
+    inbox.close().await;
+    let inbox = Inbox::open(&path).await.unwrap();
+    assert_eq!(inbox.admin_changes(newer).await.unwrap(), (Some(0), vec![]));
 }

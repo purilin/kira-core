@@ -137,9 +137,10 @@ impl Routine {
                     .wrapping_add(i as u64 * 9857))
                 .rotate_left(19);
                 let mut slot = s.clone();
-                if i > 0 {
-                    let at = minute(&s.start).unwrap();
-                    let prev = minute(&self.slots[i - 1].start).unwrap();
+                if i > 0
+                    && let (Some(at), Some(prev)) =
+                        (minute(&s.start), minute(&self.slots[i - 1].start))
+                {
                     let next = self
                         .slots
                         .get(i + 1)
@@ -147,11 +148,16 @@ impl Routine {
                         .unwrap_or(1440);
                     let d = i32::from(self.jitter)
                         .min((at - prev - 1) / 2)
-                        .min((next - at - 1) / 2);
-                    let actual = at + (random % ((2 * d + 1) as u64)) as i32 - d;
+                        .min((next - at - 1) / 2)
+                        .max(0);
+                    let actual = (at + (random % ((2 * d + 1) as u64)) as i32 - d).clamp(0, 1439);
                     slot.start = format!("{:02}:{:02}", actual / 60, actual % 60);
                 }
-                let choice = (random >> 24) as usize % s.activities.len();
+                let choice = if s.activities.is_empty() {
+                    0
+                } else {
+                    (random >> 24) as usize % s.activities.len()
+                };
                 Entry {
                     slot,
                     choice,

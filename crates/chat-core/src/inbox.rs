@@ -1,5 +1,6 @@
 //! SQLite entry point. The private modules share one pool and the existing turn transactions.
 mod admin;
+mod admin_bus;
 pub mod behavior;
 mod memory;
 mod schema;
@@ -41,7 +42,7 @@ pub use crate::event::{ConversationKind, ConversationOptions, Delivery, Event, H
 use serde::{Deserialize, Serialize};
 use sqlx::{
     SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
 use std::path::Path;
 
@@ -66,6 +67,7 @@ struct Wakeups {
     turns: tokio::sync::Notify,
     outbox: tokio::sync::Notify,
     receipts: std::sync::Mutex<std::collections::HashMap<i64, usize>>,
+    admin_bus: admin_bus::AdminEventBus,
 }
 
 impl Inbox {
@@ -76,6 +78,11 @@ impl Inbox {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-8000")
+            .pragma("mmap_size", "0")
             .foreign_keys(true);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(6)
@@ -150,7 +157,8 @@ impl Inbox {
             }
         };
         transaction.commit().await?;
-        if inserted.is_some() {
+        if let Some(seq) = inserted {
+            self.1.admin_bus.push("event", Some(seq), "waiting");
             self.1.turns.notify_one();
         }
         Ok(seq.map(|seq| Receipt { seq }))

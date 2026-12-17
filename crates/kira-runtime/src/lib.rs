@@ -1,0 +1,48 @@
+pub mod proactive;
+pub mod dispatcher;
+pub mod maintenance;
+pub mod scheduler;
+
+use kira_capabilities::{
+    ai::{credentials::ModelCredentials, runtime as model_runtime},
+    tools::ToolRuntime,
+};
+use chat_core::{config::Config, inbox::Inbox};
+use std::time::Duration;
+use tokio::{sync::watch, time::sleep};
+
+pub async fn run(
+    inbox: Inbox,
+    tools: ToolRuntime,
+    settings: watch::Receiver<Config>,
+    credentials: std::sync::Arc<ModelCredentials>,
+) {
+    let (models, reload) = model_runtime::subscribe(settings.clone(), credentials);
+    tokio::join!(
+        reload,
+        futures_util::future::join_all(
+            (0..chat_core::config::MAX_PARALLEL_CONVERSATIONS).map(|lane| scheduler::run_turns(
+                &inbox,
+                &tools,
+                models.clone(),
+                lane
+            ))
+        ),
+        dispatcher::dispatch(&inbox, &tools, settings.clone()),
+        dispatcher::dispatch(&inbox, &tools, settings.clone()),
+        dispatcher::dispatch(&inbox, &tools, settings.clone()),
+        dispatcher::dispatch(&inbox, &tools, settings.clone()),
+        recover_claims(&inbox),
+        tools.run_intents(models.clone()),
+        maintenance::maintain(&inbox, models.clone()),
+    );
+}
+
+async fn recover_claims(inbox: &Inbox) {
+    loop {
+        if let Err(reason) = inbox.expire_action_claims().await {
+            tracing::warn!(event = "outbox.recovery_failed", %reason);
+        }
+        sleep(Duration::from_secs(5)).await;
+    }
+}

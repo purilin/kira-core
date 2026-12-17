@@ -75,17 +75,42 @@ impl Menu<'_> {
             && slots >= 3 + usize::from(!selection.is_empty())
             && !legacy_platform_step;
         let local_slots = slots - 2 * usize::from(offer_platform);
-        let discover = self.has_local || (!private.is_empty() && private.len() + 2 > local_slots);
-        // Hints must not displace discovery when the initial guess is wrong.
+        let hidden_local = catalog.tools.iter().any(|tool| {
+            !tool.is_adapter()
+                && !selection
+                    .iter()
+                    .any(|selected| selected.model_name == tool.model_name)
+                && !private.iter().any(|p| {
+                    !crate::inbox::life::is_tool(&p.name) && p.name == tool.model_name
+                })
+        });
+        let private_extra = private
+            .iter()
+            .filter(|p| {
+                !crate::inbox::life::is_tool(&p.name)
+                    && !selection
+                        .iter()
+                        .any(|selected| selected.model_name == p.name)
+            })
+            .count();
+        let fixed_core = usize::from(self.allow_send) + usize::from(self.allow_wait);
+        let all_local_fit = !hidden_local
+            && catalog.blocked.is_empty()
+            && selection.len() + private_extra + fixed_core <= local_slots;
+        let discover = (self.has_local && !all_local_fit)
+            || (!private.is_empty() && private.len() + fixed_core > local_slots);
+        // Hints must not displace discovery, core reply/watch tools, or inline private tools.
         // Explicit search results still receive all available slots on the next step.
-        let candidates = if exchanges.is_empty() && discover && local_slots >= 3 {
+        let reserved = usize::from(discover) + fixed_core + private_extra;
+        let candidates = if exchanges.is_empty() && local_slots > reserved {
+            &selection[..selection.len().min(local_slots - reserved)]
+        } else if exchanges.is_empty() && discover && local_slots >= 3 {
             &selection[..selection.len().min(local_slots - 2)]
         } else {
             selection
         };
         let mut offered = offer_tools(candidates, local_slots, discover);
         replies.decorate(&mut offered);
-        tools::discovery_hints(catalog, &mut offered);
         tools::access_hints(catalog, unread, &mut offered);
         if offer_platform {
             offered.extend(platform_api::offered_tools());
@@ -114,6 +139,7 @@ impl Menu<'_> {
                 offered.push(tool.clone());
             }
         }
+        tools::discovery_hints(catalog, &mut offered);
 
         (offered, local_slots)
     }
