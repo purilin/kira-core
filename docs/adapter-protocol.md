@@ -1,5 +1,7 @@
 # Kira 平台接入
 
+> Rust 外部平台适配器可直接依赖独立的 `crates/kira-protocol` 获取编译期强类型帧、能力声明和媒体分片编解码，详见 [使用 `kira-protocol` 开发 Rust 平台适配器](kira-protocol-rust.md)。
+
 适配器连接 `/v1/connect`，HTTP 握手附 `Authorization: Bearer <token>`。可以在[管理台的「平台接入」](admin-api.md#平台接入)点击「接入新平台」并复制地址和令牌，也可以运行 `chatd clients issue <label>`。每个外部适配器使用独立令牌。连接后客户端先发 hello，再等待 hello_ack。平台凭据由适配器管理，模型凭据由 chatd 管理，参见[运行配置](architecture.md)和 [Google ACP](google-acp.md)。
 
 适配器可在 `hello` 中声明 `"media":{"fetch":true}`，用 `content.parts` 上报图文并响应 Core 的按需取图。握手、分块格式和模型配置见 [多模态接入](multimodal-protocol.md)。
