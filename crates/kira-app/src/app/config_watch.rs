@@ -43,16 +43,21 @@ pub fn initialize(path: &Path) -> AppResult<()> {
 }
 
 pub fn resolve_prompts_path(config_path: &Path, config: &Config) -> Option<PathBuf> {
-    config.persona.prompts_file.as_ref().map(|file| {
-        if file.is_absolute() {
+    if let Some(file) = config.persona.prompts_file.as_ref() {
+        return Some(if file.is_absolute() {
             file.clone()
         } else {
             config_path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join(file)
-        }
-    })
+        });
+    }
+    std::env::var("KIRA_PROMPTS_FILE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn apply_prompts(config_path: &Path, config: &Config) {

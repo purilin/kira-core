@@ -387,8 +387,6 @@ dialog .remember-login { display: flex; align-items: center; gap: 7px; font-weig
 .tool-indicator.good { color: var(--good); }
 .tool-indicator.warn { color: var(--warn); }
 .tool-details { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; padding: 13px 19px; border-top: 1px solid var(--border); color: var(--muted); }
-.terminal-mode { flex-basis: 100%; display: flex; align-items: center; gap: 8px; color: var(--ink); }
-.terminal-mode:not(:first-child) { margin-top: 6px; }
 .tool-details code { padding: 3px 6px; background: var(--rail); border-radius: 5px; color: var(--ink); font-size: 11px; }
 .tool-details p { flex-basis: 100%; margin: 2px 0 0; line-height: 1.65; }
 .save-bar:has(#discard:enabled) { position: sticky; border-color: var(--accent); color: var(--accent); box-shadow: 0 -3px 18px #0d463211; }

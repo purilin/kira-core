@@ -523,6 +523,7 @@ pub(super) async fn view(
     let mut redacted = vec!["model.base_url", "environment_credentials"];
     if !access.can_write {
         redacted.extend(READONLY_REDACTED);
+        redacted.push("prompt_layers");
     }
     Ok(view_response(
         json!({
@@ -536,7 +537,7 @@ pub(super) async fn view(
                 "permissions":match active.permissions.internal.mode {
                     chat_core::permissions::Mode::Roles=>"roles", _=>"legacy"
                 }},
-            "prompt_layers":kira_capabilities::ai::chat_prompt_layers(),
+            "prompt_layers":access.can_write.then(kira_capabilities::ai::chat_prompt_layers),
             "image_generation_usage":{"utc_day":day,"used":image_used,"workspace_enabled":active.workspace.enabled},
             "adapter_guidance":adapter_guidance,
             "configured_paths":configured_paths(&source),
