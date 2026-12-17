@@ -116,7 +116,7 @@ const lifePanel = (() => {
       const active = i === data.current_slot;
       const row = el("div","life-item" + (active ? " live" : ""));
       row.append(el("time","",entry.start),el("span","", active ? "当前" : modes[entry.mode]));
-      if (data.routine.enabled && (data.selected>data.today || (data.current_slot!=null && i>=data.current_slot)) && entry.activities.length>1) {
+      if (state.config?.can_write && data.routine.enabled && (data.selected>data.today || (data.current_slot!=null && i>=data.current_slot)) && entry.activities.length>1) {
         const choice = select(entry.activities,entry.choice,entry.start+" 活动");
         const change = n=>save("PATCH",{day:day.day,revision:day.revision,slot:i,choice:n});
         choice.onchange = () => {const value = Number(choice.value); choice.value=entry.choice; change(value);};
@@ -138,7 +138,7 @@ const lifePanel = (() => {
       timeline.append(row);
     }
     if (log.more) timeline.append(el("p","","仅列出这天最近的 50 项。"));
-    root.replaceChildren(...(data.today===data.selected?[behaviorPanel(data.zone)]:[]),editor(data),card,timeline);
+    root.replaceChildren(...(data.today===data.selected?[behaviorPanel(data.zone)]:[]),...(state.config?.can_write?[editor(data)]:[]),card,timeline);
   }
   async function load(next = date, saved = false) {
     if (!saved && !canLeave()) return;

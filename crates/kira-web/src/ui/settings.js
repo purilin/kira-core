@@ -124,7 +124,7 @@ function settingIndex() {
 }
 function resetSettingsNavigation() {
   state.review = false;
-  state.section = state.focusPath = state.focusExtra = null;
+  state.section = state.returnSection = state.focusPath = state.focusExtra = null;
   $("settings-search").value = "";
   $("modified-only").checked = false;
   $("subgroups").replaceChildren();
@@ -193,8 +193,10 @@ $("settings-picker").onchange = event=>{
   if (event.target.value) openSettings(...event.target.value.split("/"));
 };
 $("save-summary").onclick = ()=>{
-  if (state.review) return openSettings(state.group,state.section);
+  if (state.review) return openSettings(state.group,state.returnSection ?? state.section);
+  const savedSection = state.section;
   resetSettingsNavigation();
+  state.returnSection = savedSection;
   state.review=true;
   renderSettings();
   window.scrollTo(0,0);
@@ -227,7 +229,7 @@ function renderSettings() {
   if (filtering) {
     const summary = el("div","settings-results");
     summary.append(el("strong","",state.review ? "待保存的修改" : "找到 "+(matches.length+routes.length)+" 项"),
-      button(state.review ? "返回编辑" : "清除筛选","secondary small",()=>openSettings(active.id,state.section)));
+      button(state.review ? "返回编辑" : "清除筛选","secondary small",()=>openSettings(active.id,state.review ? (state.returnSection ?? state.section) : state.section)));
     contents.push(summary);
     for (const link of routes) {
       const route = el("a","settings-route");

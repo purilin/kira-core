@@ -10,7 +10,7 @@ function behaviorPanel(zone) {
     authorization:"需要重新授权或平台上线",budget:"为交谈保留额度，稍后再试",declined:"模型选择暂不处理",timeout:"等待超时",busy:"优先处理对话",
     collected:"资料已保存",baseline:"首次快照",unchanged:"没有变化",changed:"发现更新",web_disabled:"需要开启网页访问和自主浏览",
     fetch_failed:"无法读取来源",search_failed:"搜索暂时失败，最多尝试三次",search_limit:"今日搜索额度已用完，稍后再检查",search_unauthorized:"请检查搜索服务密钥",model_unavailable:"模型尚未配置",model_failed:"模型请求失败",search_disabled:"需要配置搜索"};
-  const clock=ms=>new Date(ms).toLocaleString("zh-CN",{timeZone:zone==="system"?undefined:zone,month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});
+  const clock=ms=>{const opts={month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false};try{return new Date(ms).toLocaleString("zh-CN",{...opts,timeZone:zone && zone!=="system"?zone:undefined});}catch{return new Date(ms).toLocaleString("zh-CN",opts);}};
   const write=state.config?.can_write;
   const tiny=(name,fn)=>button(name,"secondary small",fn);
   let tab="待办",data,token=0;

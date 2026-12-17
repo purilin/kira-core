@@ -44,16 +44,23 @@ function settingsHome(index) {
 function settingConflicts(value) {
   const errors=new Map();
   const total=value("budget.total_cloud_calls_per_day");
-  for (const path of ["budget.proactive_cloud_calls_per_day","memory.semantic_calls_per_day"]) {
-    if (value(path)>total) errors.set(path,"不能超过每日调用总额度（"+total+" 次）。");
+  if (typeof total === "number") {
+    for (const path of ["budget.proactive_cloud_calls_per_day","memory.semantic_calls_per_day"]) {
+      const n=value(path);
+      if (typeof n === "number" && n>total) errors.set(path,"不能超过每日调用总额度（"+total+" 次）。");
+    }
   }
   for (const [key,max] of [["attention.wait_minutes",60],["attention.max_checks",10]]) {
     const n=value(key);
     if (n!=null && (!Number.isInteger(n) || n<1 || n>max)) errors.set(key,"请输入 1 到 "+max+" 之间的整数。");
   }
   const max=value("attention.max_batch_wait_ms");
-  const required=Math.max(value("attention.direct_quiet_ms"),value("attention.group_quiet_ms"));
-  if (required>max) errors.set("attention.max_batch_wait_ms","最长等待至少需 "+required+" 毫秒，或缩短私聊、群聊等待。");
+  const direct=value("attention.direct_quiet_ms");
+  const group=value("attention.group_quiet_ms");
+  if (typeof max === "number" && typeof direct === "number" && typeof group === "number") {
+    const required=Math.max(direct,group);
+    if (required>max) errors.set("attention.max_batch_wait_ms","最长等待至少需 "+required+" 毫秒，或缩短私聊、群聊等待。");
+  }
   return errors;
 }
 

@@ -22,14 +22,15 @@ function resetOperations() {
   activityQuery = { days: 1 };
   overviewVersion = 0;
   logsVersion = 0;
-  clearInterval(logTimer);
+  clearTimeout(logTimer);
   logQuery = {};
 }
 
 function imageCredentials() {
   const endpoint = value => (value || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const canWrite = Boolean(state.config.can_write);
   const current = endpoint(state.config.effective["image_generation.base_url"]);
-  const path = "/images/credentials?base_url=" + encodeURIComponent(current);
+  const path = canWrite ? "/images/credentials?base_url=" + encodeURIComponent(current) : "/images/credentials";
   const token = state.token;
   const root = el("div", "model-credentials");
   const status = el("p", "operation-status", "正在读取认证状态…");
@@ -68,8 +69,8 @@ function imageCredentials() {
     }
   }
   request(path, { token }).then(({ data }) => show(data)).catch(error => { status.textContent = error.message; });
-  root.append(el("p","prompt-note","密钥仅用于已生效的地址 "+current),status);
-  if (state.config.can_write) {
+  root.append(el("p","prompt-note",canWrite ? "密钥仅用于已生效的地址 "+current : "密钥仅用于当前已生效的图像服务地址（只读模式已隐藏地址）"),status);
+  if (canWrite) {
     input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
     root.append(labeledControl("图像 API Key", input), save, clear);
   }
@@ -379,16 +380,26 @@ function scopeControls(page, selected, change, known = []) {
       change({ client_id, account, conversation });
     });
     root.replaceChildren(platform, account, room);
-    if (page.next_cursor) root.append(button("更多会话", "secondary small", async () => {
-      try {
-        const { data } = await request("/memory/scopes?cursor=" + page.next_cursor);
-        entries = [...new Map([...entries, ...data.items].map(item => [scopeKey(item), item])).values()];
-        page = { items: entries, next_cursor: data.next_cursor };
-        draw();
-      } catch (error) {
-        setNotice(error.message, "danger");
-      }
-    }));
+    if (page.next_cursor) {
+      const more = button("更多会话", "secondary small", async () => {
+        const token = state.token;
+        more.disabled = true;
+        try {
+          const { data } = await request("/memory/scopes?cursor=" + page.next_cursor, { token });
+          if (state.token !== token || !root.isConnected) return;
+          entries = [...new Map([...entries, ...data.items].map(item => [scopeKey(item), item])).values()];
+          page = { items: entries, next_cursor: data.next_cursor };
+          scopeRequest = Promise.resolve(page);
+          draw();
+        } catch (error) {
+          if (state.token === token && root.isConnected) {
+            more.disabled = false;
+            setNotice(error.message, "danger");
+          }
+        }
+      });
+      root.append(more);
+    }
   }
   draw();
   return root;
@@ -555,7 +566,7 @@ async function showOverview() {
     const { data } = activity.value;
     const { points, conversations, bucket_ms } = data;
     const change = slot => {
-      activityQuery = { ...activityQuery, until: data.until, slot };
+      activityQuery = { ...activityQuery, until: slot === undefined ? undefined : data.until, slot };
       showOverview();
     };
     if (catalog.status === "fulfilled") filters.append(scopeControls(catalog.value, activityQuery, scope => {
@@ -651,23 +662,26 @@ async function showLogs() {
   more.hidden = true;
   const follow = el("input");
   follow.type = "checkbox";
-  follow.addEventListener("change", () => {
-    clearInterval(logTimer);
-    if (follow.checked) logTimer = setInterval(async () => {
-      if (!current()) return clearInterval(logTimer);
-      try {
-        const { data } = await request("/logs?" + query());
-        if (current() && data.items.length && JSON.stringify(data.items[0]) !== newest) {
-          if (window.scrollY < 25 && !document.activeElement?.closest(".log-list")) {
-            load();
-          } else {
-            alert.replaceChildren(button("有新记录，查看最新", "secondary small", () => load()));
-          }
+  const pollLogs = async () => {
+    if (!current() || !follow.checked) return;
+    try {
+      const { data } = await request("/logs?" + query());
+      if (current() && follow.checked && data.items.length && JSON.stringify(data.items[0]) !== newest) {
+        if (window.scrollY < 25 && !document.activeElement?.closest(".log-list")) {
+          await load();
+        } else {
+          alert.replaceChildren(button("有新记录，查看最新", "secondary small", () => load()));
         }
-      } catch (error) {
-        if (current()) alert.textContent = error.message;
       }
-    }, 5000);
+    } catch (error) {
+      if (current()) alert.textContent = error.message;
+    } finally {
+      if (current() && follow.checked) logTimer = setTimeout(pollLogs, 5000);
+    }
+  };
+  follow.addEventListener("change", () => {
+    clearTimeout(logTimer);
+    if (follow.checked) logTimer = setTimeout(pollLogs, 5000);
   });
   const followLabel = el("label", "check");
   followLabel.append(follow, "跟随最新日志");

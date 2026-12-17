@@ -25,6 +25,7 @@ function expressionError(error) {
     tts_unauthorized:"服务拒绝了此密钥，请检查授权。",tts_rate_limited:"服务额度不足或请求过于频繁。",
     tts_bad_request:"请检查合成地址、音色与模型。",tts_invalid_audio:"未收到有效的 MP3 音频。",
     tts_connection_failed:"未能连接合成服务。",tts_too_large:"音频超过 5 MB，请缩短文本。",
+    tts_invalid_text:"试听文本为空、过长或包含不支持的字符。",read_only:"当前令牌为只读权限，无法修改或试听。",
     stale_config:"服务已变更，请刷新后重试。",invalid_api_key:"密钥格式不正确。",
     workspace_disabled:"请先启用工作区。",file_unavailable:"无法读取此文件，请检查工作区路径和大小。",
     invalid_sticker:"请选择有效的 PNG、JPEG 或 WebP 图片。",invalid_description:"请填写 1 到 96 字的单行说明。"
@@ -52,11 +53,13 @@ function speechControls(settings) {
   audio.controls = true;
   audio.hidden = true;
   let active, busy = false;
+  const canWrite = Boolean(state.config?.can_write);
   const row = el("div","expression-row");
   row.append(key,save,clear);
   box.append(line);
-  if (settings) box.append(row);
-  box.append(text,preview,status,audio);
+  if (settings && canWrite) box.append(row);
+  if (canWrite) box.append(text,preview,status,audio);
+  else box.append(status);
   const reset = () => {
     if (audio.src) URL.revokeObjectURL(audio.src);
     audio.removeAttribute("src");
@@ -108,7 +111,8 @@ function speechControls(settings) {
         headers:{Authorization:"Bearer "+state.token,"Content-Type":"application/json"},
         body:JSON.stringify({binding:active.binding,text:text.value.trim()})});
       if (!response.ok) {
-        const problem = await response.json();
+        let problem = {};
+        try { problem = await response.json(); } catch {}
         throw {code:problem.error?.code,message:"合成失败，请检查服务设置。"};
       }
       const blob = await response.blob();
@@ -136,7 +140,7 @@ function speechControls(settings) {
       : !active.limit ? "每日合成次数为 0，当前暂停合成。"
       : active.source==="missing" ? "请先在「语音与表情」中保存密钥。"
       : !active.ready ? "请检查音色 ID 和语音服务设置。"
-      : "试听消耗一次合成额度，不写入聊天记录。";
+      : canWrite ? "试听消耗一次合成额度，不写入聊天记录。" : "当前为只读令牌，无法保存密钥或合成试听。";
   }).catch(error=>{ line.textContent = expressionError(error); });
   return box;
 }
@@ -150,7 +154,8 @@ function stickerLibrary() {
   note.setAttribute("role","status");
   const list = el("div","sticker-list");
   const next = button("加载更多","secondary small",()=>load(before));
-  let before;
+  const canWrite = Boolean(state.config?.can_write);
+  let before, loadVersion = 0;
   const row = el("div","expression-row");
   const add = button("共享收藏","secondary small",async()=>{
     if (!path.value.trim() || !description.value.trim()) {
@@ -167,30 +172,37 @@ function stickerLibrary() {
   });
   row.append(path,description,add);
   next.hidden = true;
-  box.append(el("p","expression-note","手动导入会开放给所有支持表情的会话。聊天中收藏的图片仅用于原会话。移除收藏会保留原文件。"),row,note,list,next);
+  box.append(el("p","expression-note","手动导入会开放给所有支持表情的会话。聊天中收藏的图片仅用于原会话。移除收藏会保留原文件。"),...(canWrite?[row]:[]),note,list,next);
   async function load(cursor) {
+    const version = ++loadVersion;
     next.disabled = true;
     try {
       const {data} = await request("/stickers"+(cursor ? "?before="+cursor : ""));
+      if (version !== loadVersion || !box.isConnected) return;
       if (!cursor) list.replaceChildren();
       for (const item of data.items) {
         const entry = el("div","expression-row");
         const labels = el("div");
         const scope = item.shared ? "全部会话" : [item.client_id,item.account,item.conversation].join(" / ");
         labels.append(el("strong","",item.description),el("p","expression-note",scope+" · 已用 "+item.uses+" 次 · "+item.path));
-        const remove = button("移除","secondary small",async()=>{
-          if (!confirm("移除收藏「"+item.description+"」？原文件将保留。")) return;
-          try { await request("/stickers/"+item.id,{method:"DELETE"}); await load(); }
-          catch(error) { note.textContent = expressionError(error); }
-        });
-        entry.append(labels,remove);
+        if (canWrite) {
+          const remove = button("移除","secondary small",async()=>{
+            if (!confirm("移除收藏「"+item.description+"」？原文件将保留。")) return;
+            remove.disabled = true;
+            try { await request("/stickers/"+item.id,{method:"DELETE"}); await load(); }
+            catch(error) { remove.disabled = false; note.textContent = expressionError(error); }
+          });
+          entry.append(labels,remove);
+        } else {
+          entry.append(labels);
+        }
         list.append(entry);
         before = item.id;
       }
       note.textContent = list.childElementCount ? "" : "还没有收藏。可从工作区导入已有的表情包。";
       next.hidden = data.items.length < 40;
-    } catch(error) { note.textContent = expressionError(error); }
-    finally { next.disabled = false; }
+    } catch(error) { if (version === loadVersion && box.isConnected) note.textContent = expressionError(error); }
+    finally { if (version === loadVersion && box.isConnected) next.disabled = false; }
   }
   load();
   return box;

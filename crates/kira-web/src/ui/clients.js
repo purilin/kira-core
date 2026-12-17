@@ -25,14 +25,16 @@ const clientPanel = (() => {
   function copyRow(label, value) {
     const row = el("div", "client-copy");
     const code = el("code", "", value);
+    let resetTimer;
     const copy = button("复制", "secondary small", async () => {
-      try {
-        await navigator.clipboard.writeText(value);
+      clearTimeout(resetTimer);
+      if (await copyText(value)) {
         copy.replaceChildren(icon("check"), "已复制");
-        setTimeout(() => copy.replaceChildren(icon("copy"), "复制"), 1800);
-      } catch {
+        resetTimer = setTimeout(() => copy.replaceChildren(icon("copy"), "复制"), 1800);
+      } else {
         window.getSelection()?.selectAllChildren(code);
         copy.textContent = "请手动复制";
+        resetTimer = setTimeout(() => copy.replaceChildren(icon("copy"), "复制"), 3000);
       }
     });
     copy.prepend(icon("copy"));

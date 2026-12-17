@@ -111,7 +111,7 @@ test("Google login cancels only the pending flow on fold, navigation or sign-out
   const controls=new Map();
   const login=runInNewContext(read("ui/operations.js")+
     "\n({googleAccountLogin,resetOperations,leave:()=>closeGoogleLogin?.()})",{
-    window,state,clearInterval,el:element,labeledControl:element,
+    window,state,clearInterval,clearTimeout,el:element,labeledControl:element,
     button(label,style,click){ controls.set(label,click);return element(); },
     async request(path,{method,body}){
       calls.push([method,body.id]);

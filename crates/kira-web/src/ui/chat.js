@@ -38,7 +38,7 @@ const chatPanel = (() => {
       status === "connecting" ? "连接中…" : "已断开 · 点击重连";
     control.title = status === "ready" ? "断开网页适配器" : "连接网页适配器";
     if (status === "closed") {
-      for (const r of Object.values(rooms)) r.processing = false;
+      for (const r of Object.values(rooms)) { clearTimeout(r.timer); r.processing = false; }
       for (const {message} of pending.values()) Object.assign(message,{changing:false, status:"未收到回执"});
       pending.clear();
       draw();
@@ -102,7 +102,7 @@ const chatPanel = (() => {
       if (frame.active) r.timer = setTimeout(() => {
         r.processing = false;
         if (r === room() && adapter.ready) connection("ready");
-      },frame.ttl_ms);
+      }, Math.max(1000, Number(frame.ttl_ms) || 30000));
       if (r === room()) connection("ready");
       return;
     }
@@ -191,7 +191,7 @@ const chatPanel = (() => {
       r.loaded = true;
       r.cursor = data.next_before;
       if (id === current) {
-        draw(!older);
+        draw(!older, false, null, older);
         if (older) scroll.scrollTop += scroll.scrollHeight - top;
       }
     } catch (error) {
@@ -286,7 +286,7 @@ const chatPanel = (() => {
     return row;
   }
   function excerpt(m) { return (m.text || m.file?.name || "互动").slice(0,64); }
-  function draw(force=false,arrival=false,changed=null) {
+  function draw(force=false,arrival=false,changed=null,preserveScroll=false) {
     const r = room();
     const bottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
     $("chat-welcome").hidden = !!r.messages.length || !r.loaded;
@@ -296,7 +296,7 @@ const chatPanel = (() => {
     if (arrival) list.append(bubble(r.messages.at(-1)));
     else if (changed?.row?.parentNode === list) changed.row.replaceWith(bubble(changed));
     else list.replaceChildren(...r.messages.map(bubble));
-    if (force || bottom) goBottom();
+    if (!preserveScroll && (force || bottom)) goBottom();
     else if (arrival) $("chat-new").hidden = false;
   }
   function goBottom() {
@@ -421,7 +421,7 @@ const chatPanel = (() => {
     if (mention) parts.push({type:"mention",actor:"kira",name:"Kira"});
     if (text) parts.push({type:"text",text});
     if (file) parts.push({type:imageType(file) ? "image" : "file", name:file.name, mime:file.type || "application/octet-stream",
-      media_ref:crypto.randomUUID(),size_bytes:file.size,...(collect ? {sticker:true} : {})});
+      media_ref:WebAdapter.randomId(),size_bytes:file.size,...(collect ? {sticker:true} : {})});
     const content = interaction ||
       {text:(mention ? "@Kira " : "")+text,parts,reply_to:r.reply?.id};
     const event = adapter.publish(current,r.actor,interaction ? "interaction" : "message",content,{
@@ -462,7 +462,7 @@ const chatPanel = (() => {
       && WebAdapter.roles.indexOf(ceiling) < WebAdapter.roles.indexOf(role);
     $("chat-role-info").textContent = limited ? "平台上报" + roleLabels[role] + "，内部工具最多按" + roleLabels[ceiling] + "处理。可在配置 → 全部权限调整 kira-web。" : role === "admin" ? "同账号生效。宿主仍按内部工具权限校验。" :
       role === "guest" ? "可聊天和查看成员，不能取附件或添加表情。" : "可使用表情和附件。宿主工具另按配置授权。";
-    const enabled = state.config.effective["tts.enabled"];
+    const enabled = Boolean(active?.["tts.enabled"]);
     $("chat-voice").disabled = !enabled;
     $("chat-voice").checked = !!r.voice && enabled;
     $("chat-voice-info").textContent = enabled ? "本会话的短回复优先朗读，需满足角色与额度要求。" : "可在配置的「语音与表情」中启用。";

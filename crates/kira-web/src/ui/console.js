@@ -245,17 +245,36 @@ function showView() {
   }
 }
 
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* fall back to execCommand on HTTP or restricted contexts */ }
+  }
+  const area = el("textarea", "", text);
+  area.setAttribute("readonly", "");
+  area.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
+  document.body.append(area);
+  area.select();
+  area.setSelectionRange(0, area.value.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  area.remove();
+  return ok;
+}
+
 function loadView() {
   const name = location.hash.slice(1);
   const view = Object.hasOwn(views, name) ? name : "overview";
   if (view !== state.view && ["memories", "relationships"].includes(state.view) && !leaveMemoryEditor()) {
-    location.hash = state.view;
+    history.replaceState(null, "", "#" + state.view);
     return;
   }
-  if(state.view==="library" && view!=="library"){if(!libraryPanel.leave()){location.hash="library";return;}libraryPanel.reset();}
-  if (state.view === "life" && view !== "life") { if (!lifePanel.canLeave()) {location.hash = "life"; return;} lifePanel.reset(); }
+  if(state.view==="library" && view!=="library"){if(!libraryPanel.leave()){history.replaceState(null, "", "#library");return;}libraryPanel.reset();}
+  if (state.view === "life" && view !== "life") { if (!lifePanel.canLeave()) {history.replaceState(null, "", "#life"); return;} lifePanel.reset(); }
   if (state.view === "clients" && view !== "clients") {
-    if (!adapterEditor.canLeave()) { location.hash = "clients"; return; }
+    if (!adapterEditor.canLeave()) { history.replaceState(null, "", "#clients"); return; }
     clientPanel.reset();
   }
   if (state.view==="settings" && view!=="settings") closeGoogleLogin?.();
@@ -275,10 +294,12 @@ function loadView() {
     state.jumpEvent = null;
     state.jumpTurn = null;
     if (source) {
+      const token = state.token;
       $("event-id").value = String(source);
-      loadTurns(false,false).then(() => { if (state.view === "turns") inspectIncoming(String(source)); });
+      loadTurns(false,false).then(() => { if (state.view === "turns" && state.token === token) inspectIncoming(String(source)); });
     } else if (turn) {
-      loadTurns(false,false).then(() => { if (state.view === "turns") inspectTurn(turn); });
+      const token = state.token;
+      loadTurns(false,false).then(() => { if (state.view === "turns" && state.token === token) inspectTurn(turn); });
     } else loadTurns();
   }
   else if (state.view === "settings") renderSettings();
@@ -299,7 +320,7 @@ function mustDiscard() {
 
 $("connect-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (mustDiscard()) return;
+  if (!adapterEditor.canLeave() || mustDiscard()) return;
   const token = $("token").value.trim();
   if (!token) return;
   $("connect-submit").disabled = true;
@@ -356,7 +377,7 @@ function applyConfig(response, reset = false) {
 }
 
 $("disconnect").addEventListener("click", () => {
-  if (state.saving || !lifePanel.canLeave() || mustDiscard()) return;
+  if (state.saving || !lifePanel.canLeave() || !adapterEditor.canLeave() || mustDiscard()) return;
   chatPanel.reset();
   lifePanel.reset();
   libraryPanel.reset();
@@ -592,6 +613,7 @@ function bindServiceKey(control,path,endpoint,effective) {
   const status=el("p","setting-origin");
   const save=button("保存密钥","secondary small",()=>store(false));
   const clear=button("移除密钥","reset",()=>store(true));
+  const token = state.token;
   let active, busy=false, error="";
   function reflect(){
     const dirty=!effective || endpoint.value!==effective || (active && active.endpoint!==effective);
@@ -606,16 +628,18 @@ function bindServiceKey(control,path,endpoint,effective) {
     if (!active || endpoint.value!==effective || busy || (remove && !confirm("移除当前地址的密钥？"))) return;
     busy=true;error="";reflect();
     try {
-      active=(await request(route,{method:"PUT",body:{binding:active.binding,api_key:remove?"":key.value.trim()}})).data;
+      const res=await request(route,{method:"PUT",body:{binding:active.binding,api_key:remove?"":key.value.trim()},token});
+      if (state.token !== token || !control.isConnected) return;
+      active=res.data;
       key.value="";
-    } catch {error="未能保存，请检查地址和密钥后刷新。"}
-    finally{busy=false;reflect();}
+    } catch { if (state.token === token && control.isConnected) error="未能保存，请检查地址和密钥后刷新。"; }
+    finally{ busy=false; if (state.token === token && control.isConnected) reflect(); }
   }
   endpoint.addEventListener("input",()=>{key.value="";reflect();});
   key.addEventListener("input",reflect);
   control.append(key,save,clear,status);
   reflect();
-  if(effective)request(route).then(({data})=>{active=data;reflect();}).catch(()=>{error="密钥状态不可用";reflect();});
+  if(effective)request(route,{token}).then(({data})=>{ if (state.token!==token || !control.isConnected) return; active=data;reflect();}).catch(()=>{ if (state.token!==token || !control.isConnected) return; error="密钥状态不可用";reflect();});
 }
 
 function renderField(path) {
@@ -1302,11 +1326,13 @@ async function inspectTurn(id) {
     const raw = JSON.stringify(data, null, 2);
     const copyRow = el("div", "timeline-row");
     const copy = button("复制元数据", "secondary small", async () => {
-      try {
-        await navigator.clipboard.writeText(raw);
+      if (await copyText(raw)) {
         setNotice("已复制回合元数据。", "good");
-      } catch {
-        setNotice("剪贴板不可用，可以从原始元数据中选中复制。", "warn");
+      } else {
+        pre.hidden = false;
+        rawToggle.textContent = "收起 JSON";
+        rawToggle.setAttribute("aria-expanded", "true");
+        setNotice("剪贴板不可用，已展开原始元数据，可手动选中复制。", "warn");
       }
     });
     copy.prepend(icon("copy"));
@@ -1365,7 +1391,7 @@ window.addEventListener("hashchange", () => {
   loadView();
 });
 window.addEventListener("beforeunload", (event) => {
-  if (state.draft.size || memoryConsole.dirty || lifePanel.dirty) event.preventDefault();
+  if (state.draft.size || memoryConsole.dirty || lifePanel.dirty || libraryPanel.dirty) event.preventDefault();
 });
 document.addEventListener("keydown", (event) => {
   const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);

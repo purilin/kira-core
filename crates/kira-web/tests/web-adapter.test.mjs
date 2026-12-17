@@ -3,6 +3,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInThisContext } from "node:vm";
+import { webcrypto } from "node:crypto";
+import { File } from "node:buffer";
+
+globalThis.crypto ??= webcrypto;
+globalThis.WebSocket ??= { OPEN: 1 };
+globalThis.File ??= File;
 
 const source = readFileSync(new URL("../src/ui/web-adapter.js", import.meta.url), "utf8");
 const WebAdapter = runInThisContext(source + "\nWebAdapter");

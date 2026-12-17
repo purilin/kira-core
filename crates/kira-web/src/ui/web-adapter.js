@@ -15,10 +15,22 @@ class WebAdapter {
     "core.role": "guest", "room.info": "guest", "message.react": "user",
   };
 
+  static randomId() {
+    const c = globalThis.crypto;
+    if (typeof c?.randomUUID === "function") return c.randomUUID();
+    const bytes = new Uint8Array(16);
+    if (typeof c?.getRandomValues === "function") c.getRandomValues(bytes);
+    else for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+  }
+
   constructor(ui) {
     this.ui = ui;
     this.people = structuredClone(WebAdapter.people);
-    this.revision = crypto.randomUUID();
+    this.revision = WebAdapter.randomId();
     this.files = new Map();
     this.ready = false;
   }
@@ -47,7 +59,7 @@ class WebAdapter {
 
   async connect() {
     this.close();
-    const attempt = this.attempt = crypto.randomUUID();
+    const attempt = this.attempt = WebAdapter.randomId();
     this.ui.connection("connecting");
     try {
       const {data} = await request("/chat/ticket", {method:"POST"});
@@ -94,7 +106,7 @@ class WebAdapter {
 
   setRole(actor, role) {
     this.people[actor].role = role;
-    this.revision = crypto.randomUUID();
+    this.revision = WebAdapter.randomId();
     if (this.ready) this.send({type:"authz.changed",account:"kira",revision:this.revision});
   }
 
@@ -147,7 +159,8 @@ class WebAdapter {
       if (ext) return new File([blob],"表情-"+item.id+"."+ext,{type:item.mime});
     }
     if (kind !== "file") throw new Error("unsupported_media");
-    const mime = images[item.filename.split(".").pop().toLowerCase()];
+    const dot = item.filename.lastIndexOf(".");
+    const mime = dot > 0 ? images[item.filename.slice(dot + 1).toLowerCase()] : undefined;
     return new File([blob],item.filename,{type:mime || "application/octet-stream"});
   }
 
@@ -207,7 +220,7 @@ class WebAdapter {
     const person = this.people[actor];
     const event = {type:"event",account:"kira",conversation:room,...WebAdapter.route(room,mode),conversation_title:WebAdapter.rooms[room],
       actor,actor_name:person.name,authz:{revision:this.revision,role:person.role},kind,content,
-      sent_at_ms:Date.now(),external_event_id:crypto.randomUUID(),relates_to:related};
+      sent_at_ms:Date.now(),external_event_id:WebAdapter.randomId(),relates_to:related};
     if (preferVoice) event.prefer_voice = true;
     if (!this.send(event)) return;
     if (file) {
@@ -228,10 +241,10 @@ class WebAdapter {
       frame.kind !== "attachment" && file.type === frame.mime && this.people[item.actor].role !== "guest";
     if (!allowed()) return fail("unavailable");
     if (file.size>frame.max_bytes) return fail("too_large");
-    this.send({type:"media.begin",request_id,mime:file.type || "application/octet-stream",size_bytes:file.size});
-    const uuid = request_id.replaceAll("-","").match(/../g).map(s=>parseInt(s,16));
     const step = this.limits?.max_chunk_bytes;
     if (!step) return fail("unavailable");
+    this.send({type:"media.begin",request_id,mime:file.type || "application/octet-stream",size_bytes:file.size});
+    const uuid = request_id.replaceAll("-","").match(/../g).map(s=>parseInt(s,16));
     try {
       for (let offset=0;offset<file.size;offset+=step) {
         const data = new Uint8Array(await file.slice(offset,offset+step).arrayBuffer());

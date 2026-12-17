@@ -70,7 +70,7 @@ const adapterEditor = (() => {
       if (rows.length < 64 && !field.read_only) box.append(button(table ? "添加一行" : "添加一项","secondary small",() => {
         rows.push(table ? Object.fromEntries(columns.map(c => [c.key,initial(c)])) : "");
         change(rows); draw();
-        box.querySelector(".ac-row:nth-last-child(2) input, .ac-row:nth-last-child(2) select")?.focus();
+        box.querySelectorAll(".ac-row")[rows.length - 1]?.querySelector("input, select")?.focus();
       }));
     }
     draw();
@@ -230,7 +230,7 @@ const adapterEditor = (() => {
     }
     async function submit() {
       if (save.disabled) return;
-      const invalid = body.querySelector("input:invalid,select:invalid,textarea:invalid");
+      const invalid = [...body.querySelectorAll("input:invalid,select:invalid,textarea:invalid")].find(el => !el.closest("[hidden]"));
       if (invalid) {
         search.value=""; update();
         invalid.reportValidity();
@@ -252,8 +252,12 @@ const adapterEditor = (() => {
         if (e.code === "stale_config") {
           try {
             const fresh = await request(endpoint());
+            if (!dialog.isConnected) return;
             for (const f of fresh.data.groups.flatMap(g=>g.fields)) {
-              if (draft.has(f.path) && f.type !== "secret") rows.get(f.path).querySelector(".ac-info").append(el("p","ac-pending","最新保存值 · "+display(f,f.value)));
+              const info = rows.get(f.path)?.querySelector(".ac-info");
+              if (!info) continue;
+              info.querySelector(".ac-conflict")?.remove();
+              if (draft.has(f.path) && f.type !== "secret") info.append(el("p","ac-pending ac-conflict","最新保存值 · "+display(f,f.value)));
             }
           } catch { /* Keep the original draft and conflict notice. */ }
         }
