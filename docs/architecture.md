@@ -4,15 +4,15 @@ Kira 运行在一个 Rust 进程 `chatd` 里。外部适配器负责连接真实
 
 ```mermaid
 flowchart LR
-    A["外部适配器"] -->|事件、能力、角色| G["chatd 网关"]
+    A["外部适配器"] -->|事件、能力、角色| G["kira-gateway 网关"]
     G -->|持久化后确认| I[("SQLite 收件箱")]
     I --> S["本地注意力与合批"]
     S --> T["chat-core 回合"]
     M[("画像、关系、情景、近期观察")] -->|按需召回| T
-    T <-->|上下文、工具、模型选择| D["rig-driver"]
+    T <-->|上下文、工具、模型选择| D["kira-ai"]
     D <--> P["OpenAI 兼容端点或 Google ACP"]
     T -->|回合与动作同事务提交| O[("SQLite 待发动作")]
-    O --> R["chatd 权限复核与派发"]
+    O --> R["kira-runtime + kira-capabilities 权限复核与派发"]
     R -->|操作| A
     R --> H["插件、工作区、检索、绘图"]
     A -->|回执| B["动作结果"]
@@ -26,17 +26,21 @@ flowchart LR
 | 模块 | 负责什么 | 改动入口 |
 | --- | --- | --- |
 | 适配器 | 平台登录、事件映射、媒体传输、平台角色、实际执行及回执 | [接入协议](adapter-protocol.md) · [多模态](multimodal-protocol.md) |
-| `apps/chatd` | 连接和凭据、配置与日志、后台任务、插件、工具执行、管理台 | [启动](../apps/chatd/src/main.rs) · [调度](../apps/chatd/src/worker.rs) · [管理](admin-api.md) |
 | `crates/chat-core` | 事件和模型契约、何时阅读、回合状态、工具选择、记忆与持久化 | [回合](../crates/chat-core/src/turn.rs) · [存储](../crates/chat-core/src/inbox/) · [迁移](../crates/chat-core/migrations/) |
-| `crates/rig-driver` | 按场景组装提示词、编码图文及工具调用、解析模型结果 | [提示词](../crates/rig-driver/src/prompts.rs) · [Rig](../crates/rig-driver/src/request.rs) · [Google ACP](google-acp.md) |
+| `crates/kira-ai` | 按能力划分的无状态 AI 调用层（聊天、生图、TTS、STT） | [聊天](../crates/kira-ai/src/chat/mod.rs) · [提示词](../crates/kira-ai/src/chat/prompts.rs) · [生图](../crates/kira-ai/src/image.rs) · [语音](../crates/kira-ai/src/speech.rs) · [转写](../crates/kira-ai/src/transcription.rs) · [Google ACP](google-acp.md) |
+| `crates/kira-gateway` | 外部适配器 WebSocket 接入、凭据校验、媒体协商与文件传输 | [网关](../crates/kira-gateway/src/lib.rs) · [平台会话](../crates/kira-gateway/src/platforms/mod.rs) · [插件](../crates/kira-gateway/src/plugins.rs) |
+| `crates/kira-capabilities` | 宿主能力治理：配额、密钥存储、工具目录与权限复核、工作区、网页抓取/搜索 | [AI 治理](../crates/kira-capabilities/src/ai/mod.rs) · [工具运行时](../crates/kira-capabilities/src/tools/mod.rs) · [工作区](../crates/kira-capabilities/src/workspace/mod.rs) |
+| `crates/kira-runtime` | 回合并发调度、动作派发、主动联系、后台任务与空闲记忆维护 | [运行循环](../crates/kira-runtime/src/lib.rs) · [回合调度](../crates/kira-runtime/src/scheduler.rs) · [后台任务](../crates/kira-runtime/src/intents.rs) |
+| `crates/kira-web` | 本地管理 HTTP/WebSocket、网页聊天适配器与配置热更新 | [管理台](../crates/kira-web/src/lib.rs) · [管理接口](admin-api.md) |
+| `crates/kira-app` | `chatd` 进程入口、CLI 诊断、路径与日志初始化及全层装配 | [入口](../crates/kira-app/src/main.rs) · [装配](../crates/kira-app/src/app/bootstrap.rs) |
 
 ## 一条消息如何经过系统
 
 1. 适配器经 `/v1/connect` 提交事件。网关检查当前连接和账号，应用插件的注意力提示。SQLite 提交事件后才返回 `receipt`。相同客户端、账号、外部事件 ID 的重投沿用第一次的回执。[接入协议](adapter-protocol.md) · [事件类型](../crates/chat-core/src/event.rs) · [入箱](../crates/chat-core/src/inbox.rs)
 2. 工作者在本地选取到期的未读批次，考虑唤醒、关注、焦点和静默窗口。回合可以直接等待。每次真正调用模型前，Core 先在 SQLite 中占用当天额度。[批次查询](../crates/chat-core/src/inbox/batches.rs) · [注意力决策](../crates/chat-core/src/attention.rs) · [回合调度](../crates/chat-core/src/turn.rs)
-3. Core 提供触发事件、按顺序排列的未读事件、会话历史和本步可见工具。启用图片输入时，Core 在额度预留后通过适配器按需取图。Rig 将正文和图片与工具定义、先前的工具调用和结果编码为供应商请求。[模型接口](../crates/chat-core/src/model.rs) · [多模态接入](multimodal-protocol.md) · [Rig 编码](../crates/rig-driver/src/request.rs)
+3. Core 提供触发事件、按顺序排列的未读事件、会话历史和本步可见工具。启用图片输入时，Core 在额度预留后通过适配器按需取图。Rig 将正文和图片与工具定义、先前的工具调用和结果编码为供应商请求。[模型接口](../crates/chat-core/src/model.rs) · [多模态接入](multimodal-protocol.md) · [请求编码](../crates/kira-ai/src/chat/request.rs)
 4. 模型可保持沉默、设置关注或请求多个工具。标明为同一人的普通私聊里，模型直接写出的完整最终正文会作为一条回复入队，首轮和工具续轮都适用。空白、截断、明确等待，以及已请求发送后重复给出的正文不会产生额外消息。Core 按返回顺序记录每次调用，每个待派发动作获得独立的 `action_id`。模型步骤、待发动作和后续步骤的恢复信息在同一事务提交。[回合写入与恢复](../crates/chat-core/src/inbox/turns.rs)
-5. 工具运行时在宿主内执行本地插件，或将动作交给对应的在线平台。平台操作在发送前再次检查会话和权限，平台按 `action_id` 回执。重启时已派发但未确认的动作标记为 `unknown`，以免重复发送。[工具运行时](../apps/chatd/src/tool_runtime.rs) · [在线平台](../apps/chatd/src/platforms.rs) · [动作记录](../crates/chat-core/src/inbox/outbox.rs)
+5. 工具运行时在宿主内执行本地插件，或将动作交给对应的在线平台。平台操作在发送前再次检查会话和权限，平台按 `action_id` 回执。重启时已派发但未确认的动作标记为 `unknown`，以免重复发送。[工具运行时](../crates/kira-capabilities/src/tools/mod.rs) · [在线平台](../crates/kira-gateway/src/platforms/mod.rs) · [动作记录](../crates/chat-core/src/inbox/outbox.rs)
 
 工具执行期间，同一会话接着发来的聊天消息会保留在收件箱。Core 拿到工具结果后，按接收顺序把这些补充交给模型，提示它合在一条回复里处理。若新消息到达时模型正在生成，Core 在写入动作前检查收件箱，在本轮预算内用新上下文重新判断。已完成的工具沿用原回执。需要核对线上某次连发时，可用 `chatd inspect action ID` 查看每条发送的 `turn_id`，再用 `chatd inspect turn ID` 对照该轮读到的 `event_seqs` 和各步调用。
 
@@ -44,7 +48,7 @@ flowchart LR
 
 [会话回复选项](../crates/chat-core/src/turn/reply.rs) 依据本轮权限和平台能力裁剪 `message_send`。本地筛选收藏只向模型展示少量编号与用途，普通工作区图片不会进入候选。聊天收藏继承来源会话和原消息的有效性。管理员可以显式共享工作区中已有的图片。
 
-[发送前处理](../apps/chatd/src/tool_runtime/expression.rs) 在动作通过授权后核对表情文件指纹或调用[语音合成服务](../apps/chatd/src/speech.rs)。语音合成最多并发两次，网页试听使用相同服务和额度。网关复核连接、权限与撤回状态，再签发临时下载票据。数据库保留文字、实际送达的媒体描述和降级原因。原始语音仅供本次传输。详见[平台接入](adapter-protocol.md#表情与语音回复)及[管理台设置](admin-api.md#语音与表情)。
+[发送前处理](../crates/kira-capabilities/src/tools/expression.rs) 在动作通过授权后核对表情文件指纹或调用[语音合成服务](../crates/kira-capabilities/src/ai/speech.rs)。语音合成最多并发两次，网页试听使用相同服务和额度。网关复核连接、权限与撤回状态，再签发临时下载票据。数据库保留文字、实际送达的媒体描述和降级原因。原始语音仅供本次传输。详见[平台接入](adapter-protocol.md#表情与语音回复)及[管理台设置](admin-api.md#语音与表情)。
 
 ## 注意力和回合边界
 
@@ -54,7 +58,7 @@ flowchart LR
 - 每个会话只为可合批消息计算一次静默窗口。从待办索引按触发序号向前和向后各取最多 31 条兼容候选，按距离选满至多 32 条，再按顺序读取内容。总调用额度用尽后，工作线程降低重试频率，配置修改或跨 UTC 日可恢复。单独用尽主动额度不妨碍直接互动。
 - 同一轮最多因新消息刷新一次。工具执行后只追加身份、会话类型和角色修订兼容的消息。超过批次容量或在刷新后到达的消息留给后续回合。模型仍可明确要求多条发送。
 - 默认两个会话可同时推理。`turn.parallel_conversations` 可热调为 1–4，调低后已有请求完成再收缩。一个 chatd 进程管理一份数据库。进程内只在选取和登记会话时加锁，模型等待期间其他会话可继续。相同客户端、账号和会话的推理串行，取消时释放登记。后台抽查和主动问候只有一个调度入口，所有会话沿用同一份每日额度。四个派发循环、回执超时回收和空闲整理独立运行。
-- [模型运行时](../apps/chatd/src/model_runtime.rs)在配置或认证更新时发布一份匹配的配置和驱动。聊天、主动联系、日程、记忆整理和后台文字任务共享连接池，每个请求单独组装上下文。ACP 可复用空闲进程，每次调用仍创建新会话。更换模型、人格、时区或重新登录时更新驱动，普通预算和工具配置变更沿用已有连接。运行时不持有跨请求的模型锁。
+- [模型运行时](../crates/kira-capabilities/src/ai/runtime.rs)在配置或认证更新时发布一份匹配的配置和驱动。聊天、主动联系、日程、记忆整理和后台文字任务共享连接池，每个请求单独组装上下文。ACP 可复用空闲进程，每次调用仍创建新会话。更换模型、人格、时区或重新登录时更新驱动，普通预算和工具配置变更沿用已有连接。运行时不持有跨请求的模型锁。
 - 活跃群在五分钟内至少有 30 条普通后台消息，连续三次明确略过或完整返回空白后，默认休眠 15 分钟。请求失败和截断不算沉默。休眠中的普通消息保留原始记录，唤醒后不会逐条补答。
 
 ## 工具与权限
@@ -69,12 +73,12 @@ flowchart LR
 4. 关注、记忆和主动联系偏好随回合写入。需要执行的外部动作进入出站队列。派发前复核权限，适配器返回成功后才能确认送达。已派发但没有回执的动作在重启或租期到期时标记为 `unknown`，不自动重发。
 5. `attachment_save` 从当前会话下载原件。`image_generate` 使用[独立绘图配置](image-generation.md)，成功后返回共享工作区的路径。发送文件还需要工作区读取和上传权限以及平台的 `file.upload`。适配器未声明上传能力时，保存成功也不代表已发送。
 
-[工具选择](../crates/chat-core/src/turn/tools.rs) · [目录与派发](../apps/chatd/src/tool_runtime.rs) · [权限检查](../apps/chatd/src/tool_runtime/authorization.rs)
+[工具选择](../crates/chat-core/src/turn/tools.rs) · [目录与派发](../crates/kira-capabilities/src/tools/mod.rs) · [权限检查](../crates/kira-capabilities/src/tools/authorization.rs)
 
 ## 代码边界
 
 - [回合调度](../crates/chat-core/src/turn.rs) 驱动模型续轮和中断恢复。[准备上下文](../crates/chat-core/src/turn/prepare.rs)、[选择工具](../crates/chat-core/src/turn/menu.rs)、[解释调用](../crates/chat-core/src/turn/decision.rs) 和 [提交决策](../crates/chat-core/src/turn/commit.rs) 各自独立。最后一次模型调用或剩一个工具位置时，只提供有权使用的发送动作和单独结束本轮的 `turn_silent`。批量查询不能挤掉最后的回复位置。
-- [工具目录](../apps/chatd/src/tool_runtime.rs) 负责可见性和运行时能力。[声明](../apps/chatd/src/tool_runtime/specs.rs) 定义参数，[派发](../apps/chatd/src/tool_runtime/dispatch.rs) 处理授权后的调用和附件传输。平台通信仍通过适配器完成。
+- [工具目录](../crates/kira-capabilities/src/tools/mod.rs) 负责可见性和运行时能力。[声明](../crates/kira-capabilities/src/tools/specs.rs) 定义参数，[派发](../crates/kira-capabilities/src/tools/dispatch.rs) 处理授权后的调用和附件传输。平台通信仍通过适配器完成。
 - [记忆维护](../crates/chat-core/src/inbox/memory/maintenance.rs) 负责后台任务和整理事务。[联想](../crates/chat-core/src/inbox/memory/association.rs) 在读取时做本地评分，[依赖](../crates/chat-core/src/inbox/memory/dependencies.rs) 跟踪失效来源。[日程联动](../crates/chat-core/src/inbox/life/continuity.rs) 只投影短时活动或候选序号。
 
 ## 改功能从哪里入手
@@ -82,7 +86,7 @@ flowchart LR
 | 需求 | 修改入口 | 验证重点 |
 | --- | --- | --- |
 | 接入新平台或新增平台操作 | 在外部适配器映射事件，握手时声明工具的参数、返回值和读写类型，给需要的来源会话授权。[平台接入协议](adapter-protocol.md) | 已授权会话能发现并执行该工具，回执只归属发出动作的连接。 |
-| 新增本地能力 | 实现 `Plugin` 的工具或钩子，在宿主注册并按配置启用。[插件接口](../crates/chat-core/src/plugin.rs) · [本地插件示例](../apps/chatd/src/plugins.rs) | 可在没有在线客户端的进程内发现并执行，参数和返回值符合声明。 |
+| 新增本地能力 | 实现 `Plugin` 的工具或钩子，在宿主注册并按配置启用。[插件接口](../crates/chat-core/src/plugin.rs) · [本地插件示例](../crates/kira-gateway/src/plugins.rs) | 可在没有在线客户端的进程内发现并执行，参数和返回值符合声明。 |
 | 新增一种消息内容 | 先定义平台中立的事件表示，再确定未读和历史中分别给模型看什么，最后在驱动里编码供应商支持的输入形式。[事件](../crates/chat-core/src/event.rs) · [内容段与选图](../crates/chat-core/src/media.rs) · [历史读取](../crates/chat-core/src/inbox/history.rs) | 核对供应商实际收到的内容段和顺序，单个附件失败时其余内容照常处理。 |
 | 调整阅读节奏 | 修改批次选择或注意力决策，外部适配器继续使用 `hint` 和 `delivery` 表达紧急程度与交互方式。[注意力测试](../crates/chat-core/tests/attention.rs) | 后台预算为零时仍能响应唤醒，连续消息合并，撤回能抑制待发回复。 |
 

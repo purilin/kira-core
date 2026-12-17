@@ -1,15 +1,15 @@
 //! One immutable model/config pair per generation. All lanes can run requests
 //! concurrently without holding the settings lock or sharing chat history.
-use crate::model_credentials::ModelCredentials;
+use super::credentials::ModelCredentials;
 use chat_core::config::Config;
-use rig_driver::RigDriver;
+use kira_ai::ChatDriver;
 use std::sync::Arc;
 use tokio::sync::watch;
 
 pub type Models = watch::Receiver<Arc<ModelRuntime>>;
 pub struct ModelRuntime {
     pub config: Config,
-    pub driver: Option<Arc<RigDriver>>,
+    pub driver: Option<Arc<ChatDriver>>,
 }
 
 impl ModelRuntime {
@@ -29,10 +29,10 @@ impl ModelRuntime {
                     .service_key(&ModelCredentials::openai_binding(&config.model))
                     .map_err(|_| "Stored chat credential cannot be read".to_owned())
                     .and_then(|key| {
-                        RigDriver::from_settings_with_credentials(&config.model, None, key)
+                        ChatDriver::from_settings_with_credentials(&config.model, None, key)
                     })
             } else {
-                RigDriver::from_settings_with_google_auth(&config.model, credentials.auth())
+                ChatDriver::from_settings_with_google_auth(&config.model, credentials.auth())
             };
             match driver {
                 Ok(driver) => Some(Arc::new(

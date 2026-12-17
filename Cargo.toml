@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/chat-core",
-    "crates/rig-driver",
+    "crates/kira-ai",
     "crates/kira-gateway",
     "crates/kira-capabilities",
     "crates/kira-runtime",

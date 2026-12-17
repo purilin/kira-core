@@ -1,6 +1,6 @@
 use axum::{Json, Router, routing::post};
 use chat_core::{inbox::Event, turn::ModelDriver};
-use rig_driver::RigDriver;
+use kira_ai::ChatDriver;
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -26,7 +26,7 @@ async fn rig_reads_event_and_reports_provider_usage() {
     });
     let config = rig_core::providers::openai::OpenAIConfig::new("test-key")
         .with_base_url(format!("http://{address}/v1"));
-    let driver = RigDriver::new(config.client().chat("mock-model").erase());
+    let driver = ChatDriver::new(config.client().chat("mock-model").erase());
     let result = driver
         .step(&Event {
             account: "a".into(),
@@ -83,7 +83,7 @@ async fn model_input_preserves_event_order_and_bounds_only_oversized_content() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let provider = rig_core::providers::openai::OpenAIConfig::new("test-key")
         .with_base_url(format!("http://{address}/v1"));
-    let driver = RigDriver::new(provider.client().chat("mock-model").erase());
+    let driver = ChatDriver::new(provider.client().chat("mock-model").erase());
 
     let event = |id: &str, content: Value| -> Event {
         serde_json::from_value(
@@ -153,7 +153,7 @@ async fn keeps_all_calls_in_provider_order_and_marks_truncation() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let provider = rig_core::providers::openai::OpenAIConfig::new("test-key")
         .with_base_url(format!("http://{address}/v1"));
-    let driver = RigDriver::new(provider.client().chat("mock-model").erase());
+    let driver = ChatDriver::new(provider.client().chat("mock-model").erase());
     let event = Event {
         account: "account".into(),
         conversation: "room".into(),
@@ -224,7 +224,7 @@ async fn sends_ordered_native_images_before_replayed_tool_results() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let provider = rig_core::providers::openai::OpenAIConfig::new("test-key")
         .with_base_url(format!("http://{address}/v1"));
-    let driver = RigDriver::new(provider.client().chat("mock-model").erase());
+    let driver = ChatDriver::new(provider.client().chat("mock-model").erase());
     let trigger = serde_json::from_value::<Event>(json!({
         "account":"a","conversation":"room","external_event_id":"1",
         "kind":"message","actor":"person","content":{"text":"Compare these two"}

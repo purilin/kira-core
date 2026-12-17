@@ -2,7 +2,7 @@
 //! and no reuse of the chat provider's credentials.
 mod mcp;
 mod transcription;
-pub use transcription::WhisperStt;
+pub use transcription::quota_key as transcription_quota_key;
 use super::*;
 use chat_core::config::Tools;
 use serde_json::Value;
@@ -311,7 +311,7 @@ mod tests {
     #[tokio::test]
     async fn bearer_is_private_and_scoped_to_provider_and_endpoint() {
         let temp = tempfile::tempdir().unwrap();
-        let store = crate::model_credentials::ModelCredentials::load(&temp.path().join("db"));
+        let store = crate::ai::credentials::ModelCredentials::load(&temp.path().join("db"));
         let mut t = Tools::default();
         let key = Service::Transcription.binding(&t);
         store.save_service_key(&key, "test").await.unwrap();

@@ -13,9 +13,9 @@ const TTL: Duration = Duration::from_secs(300);
 pub struct WebSearch {
     http: std::sync::LazyLock<Option<reqwest::Client>>,
     key: reqwest::header::HeaderValue,
-    pub stored: bool,
+    stored: bool,
     // Last real provider response for this credential only. Never retain the query here.
-    pub last_check: Mutex<Option<(i64, &'static str)>>,
+    last_check: Mutex<Option<(i64, &'static str)>>,
     cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
 }
 
@@ -42,6 +42,14 @@ pub enum SearchSource<'a> {
 }
 
 impl WebSearch {
+    pub fn is_stored(&self) -> bool {
+        self.stored
+    }
+
+    pub fn last_check(&self) -> Option<(i64, &'static str)> {
+        *self.last_check.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(saved: Option<String>) -> Option<Self> {
         let stored = saved.is_some();
         let secret = saved.or_else(|| std::env::var("BRAVE_SEARCH_API_KEY").ok())?;

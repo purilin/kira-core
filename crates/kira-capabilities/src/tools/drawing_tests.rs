@@ -147,7 +147,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
             let tool = request
                 .tools
                 .iter()
-                .find(|t| t.name == crate::image_generation::TOOL)
+                .find(|t| t.name == crate::ai::image::TOOL)
                 .expect("draw tool");
             let args = self.1.lock().unwrap().clone();
             if let Some(id) = args["image_id"].as_str() {
@@ -160,7 +160,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
             Ok(ModelStep {
                 calls: vec![RequestedCall {
                     id: Some("draw".into()),
-                    name: crate::image_generation::TOOL.into(),
+                    name: crate::ai::image::TOOL.into(),
                     arguments: Some(args),
                 }],
                 ..ModelStep::default()
@@ -172,7 +172,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("test.db");
     let inbox = Inbox::open(&database).await.unwrap();
-    let credentials = Arc::new(crate::model_credentials::ModelCredentials::load(&database));
+    let credentials = Arc::new(crate::ai::credentials::ModelCredentials::load(&database));
     let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
     let config = Config::parse(&format!("[image_generation]\nenabled=true\nprovider='openai'\ndaily_limit=3\nbase_url='http://{addr}/v1'")).unwrap();
     credentials
@@ -206,7 +206,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
         catalog
             .tools
             .iter()
-            .any(|tool| tool.spec.id == crate::image_generation::TOOL)
+            .any(|tool| tool.spec.id == crate::ai::image::TOOL)
     };
     assert!(!visible(
         runtime.for_turn(&origin, &[event("before")]).await.unwrap()
@@ -289,7 +289,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
     let fields = &restricted
         .tools
         .iter()
-        .find(|t| t.model_name == crate::image_generation::TOOL)
+        .find(|t| t.model_name == crate::ai::image::TOOL)
         .unwrap()
         .spec
         .input_schema["properties"];

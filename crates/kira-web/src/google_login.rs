@@ -51,7 +51,7 @@ pub(super) async fn complete(
 ) -> ApiResponse {
     let id = uuid::Uuid::parse_str(&input.id).map_err(|_| login_error("agy_login_expired"))?;
     let code = input.code.trim();
-    if !crate::model_credentials::valid_key(code) {
+    if !crate::credentials::valid_key(code) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_agy_login_code",

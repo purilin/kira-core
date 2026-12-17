@@ -62,7 +62,7 @@ impl GoogleLogin {
             .map_err(|_| "agy_login_in_progress")?;
         ensure_private_directory(home).map_err(|_| "agy_login_storage")?;
         let workspace = tempfile::tempdir().map_err(|_| "agy_login_unavailable")?;
-        let mut command = crate::google_acp_login_command(home, workspace.path())
+        let mut command = super::discovery::google_acp_login_command(home, workspace.path())
             .map_err(|_| "agy_login_unavailable")?;
         let (terminal, input, output, errors) =
             login_terminal().map_err(|_| "agy_login_terminal")?;

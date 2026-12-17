@@ -1,8 +1,8 @@
 pub(crate) use chat_core::digest;
 pub(crate) use kira_capabilities::{
-    ai::{credentials as model_credentials, speech},
-    tools::{self as tool_runtime, web_search},
-    workspace::{self, stickers},
+    ai::{credentials, speech},
+    tools::{self, web_search},
+    workspace,
 };
 pub(crate) use kira_gateway::{self as gateway, platforms};
 
@@ -24,7 +24,7 @@ mod observability;
 mod services;
 mod ui;
 
-use crate::{model_credentials::ModelCredentials, platforms::PlatformSessions};
+use crate::{credentials::ModelCredentials, platforms::PlatformSessions};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},

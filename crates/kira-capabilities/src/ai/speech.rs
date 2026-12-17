@@ -1,26 +1,21 @@
 //! One shared, bounded speech service for chat deliveries and console previews.
 //! Never include response bodies, text, headers or download URLs in diagnostics.
-use crate::model_credentials::{read_private, valid_key, write_private};
+use super::credentials::{read_private, valid_key, write_private};
 use chat_core::{
     config::{SpeechProvider, Tts},
     inbox::Inbox,
+    turn::MAX_VOICE_CHARS,
 };
-use reqwest::header::HeaderValue;
-use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 use tokio::sync::{Mutex, Semaphore};
 
-use chat_core::turn::MAX_VOICE_CHARS;
-const MAX_BYTES: usize = 5 * 1024 * 1024;
 pub struct Speech {
     database: PathBuf,
     http: std::sync::LazyLock<Option<reqwest::Client>>,
     slots: Semaphore,
     lock: Mutex<()>,
 }
+
 impl Speech {
     pub fn new(db: &Path) -> Self {
         Self {
@@ -83,24 +78,7 @@ impl Speech {
     fn request(&self, c: &Tts, text: &str) -> Result<reqwest::Request, &'static str> {
         let (key, _) = self.key(c).ok_or("tts_key_missing")?;
         let http = self.http.as_ref().ok_or("tts_unavailable")?;
-        let (path, body) = payload(c, text)?;
-        let (header, value) = if c.provider == SpeechProvider::Elevenlabs {
-            ("xi-api-key", key)
-        } else {
-            ("authorization", format!("Bearer {key}"))
-        };
-        let mut value = HeaderValue::from_str(&value).map_err(|_| "tts_invalid_key")?;
-        value.set_sensitive(true);
-        let mut req = http
-            .post(format!("{}{path}", c.endpoint()))
-            .header(header, value)
-            .header("accept", "audio/mpeg")
-            .timeout(Duration::from_secs(c.timeout_secs))
-            .json(&body);
-        if c.provider == SpeechProvider::FishAudio {
-            req = req.header("model", c.fish_model());
-        }
-        req.build().map_err(|_| "tts_bad_request")
+        kira_ai::speech::build_request(http, c, &key, text)
     }
     pub async fn synthesize(
         &self,
@@ -125,46 +103,10 @@ impl Speech {
         {
             return Err("tts_budget_exhausted");
         }
-        let outcome: Result<Vec<u8>, &'static str> = async {
-            let mut result = self
-                .http
-                .as_ref()
-                .ok_or("tts_unavailable")?
-                .execute(request)
-                .await
-                .map_err(|err| {
-                    if err.is_timeout() {
-                        "tts_timeout"
-                    } else {
-                        "tts_connection_failed"
-                    }
-                })?;
-            match result.status().as_u16() {
-                200 => {}
-                401 | 403 => return Err("tts_unauthorized"),
-                402 | 429 => return Err("tts_rate_limited"),
-                400 | 404 | 422 => return Err("tts_bad_request"),
-                _ => return Err("tts_provider_failed"),
-            }
-            if result
-                .content_length()
-                .is_some_and(|n| n > MAX_BYTES as u64)
-            {
-                return Err("tts_too_large");
-            }
-            let mut bytes = vec![];
-            while let Some(chunk) = result.chunk().await.map_err(|_| "tts_stream_failed")? {
-                if bytes.len() + chunk.len() > MAX_BYTES {
-                    return Err("tts_too_large");
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if !looks_like_mp3(&bytes) {
-                return Err("tts_invalid_audio");
-            }
-            Ok(bytes)
-        }
-        .await;
+        let outcome = match self.http.as_ref() {
+            Some(http) => kira_ai::speech::execute_request(http, request).await,
+            None => Err("tts_unavailable"),
+        };
         if outcome.is_err() {
             let _ = inbox.release_speech(&day).await;
         }
@@ -172,106 +114,17 @@ impl Speech {
     }
 }
 
-/// Capability adapter binding `Speech` with runtime `Inbox` and live `Config`
-/// so callers can invoke TTS through `rig_driver::ai::TtsCapability`.
-#[derive(Clone)]
-pub struct BoundSpeech {
-    service: std::sync::Arc<Speech>,
-    inbox: Inbox,
-    settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
-}
-
-impl BoundSpeech {
-    pub fn new(
-        service: std::sync::Arc<Speech>,
-        inbox: Inbox,
-        settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
-    ) -> Self {
-        Self {
-            service,
-            inbox,
-            settings,
-        }
-    }
-}
-
-impl rig_driver::ai::TtsCapability for BoundSpeech {
-    fn synthesize_speech<'a>(
-        &'a self,
-        text: &'a str,
-    ) -> rig_driver::ai::BoxFuture<'a, Result<Vec<u8>, String>> {
-        Box::pin(async move {
-            let tts = self.settings.borrow().tts.clone();
-            self.service
-                .synthesize(&self.inbox, &tts, text)
-                .await
-                .map_err(str::to_owned)
-        })
-    }
-}
-
-fn looks_like_mp3(bytes: &[u8]) -> bool {
-    let start = if bytes.starts_with(b"ID3") && bytes.len() >= 10 {
-        if bytes[6..10].iter().any(|x| *x > 127) {
-            return false;
-        }
-        let end = 10
-            + bytes[6..10]
-                .iter()
-                .fold(0usize, |n, b| n * 128 + *b as usize);
-        if bytes[3] == 4 && bytes[5] & 0x10 != 0 {
-            if bytes.get(end..end + 3) != Some(b"3DI") {
-                return false;
-            }
-            end + 10
-        } else {
-            end
-        }
-    } else {
-        0
-    };
-    bytes.get(start..).is_some_and(|b| {
-        let padding = b.iter().take(4096).take_while(|c| **c == 0).count();
-        let b = &b[padding..];
-        b.len() >= 24
-            && b[0] == 255
-            && b[1] & 0xe6 == 0xe2
-            && b[2] & 0xf0 != 0xf0
-            && b[2] & 0xc != 0xc
-    })
-}
-fn payload(c: &Tts, text: &str) -> Result<(String, Value), &'static str> {
-    let model = c.model.as_deref();
-    Ok(match c.provider {
-        SpeechProvider::FishAudio => {
-            let mut body = json!({"text":text,"format":"mp3","prosody":{"speed":c.speed}});
-            if let Some(id) = &c.voice {
-                body["reference_id"] = json!(id)
-            }
-            ("/tts".into(), body)
-        }
-        SpeechProvider::Openai => (
-            "/audio/speech".into(),
-            json!({"input":text,"model":model.unwrap_or("gpt-4o-mini-tts"),
-            "voice":c.voice.as_deref().unwrap_or("coral"),"response_format":"mp3","speed":c.speed}),
-        ),
-        SpeechProvider::Elevenlabs => {
-            let id = c.voice.as_deref().ok_or("tts_voice_missing")?;
-            (
-                format!("/text-to-speech/{id}?output_format=mp3_44100_128"),
-                json!({"text":text,"model_id":model.unwrap_or("eleven_multilingual_v2"),"voice_settings":{"speed":c.speed.clamp(0.7,1.2)}}),
-            )
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use chat_core::config::Config;
+    use kira_ai::speech::{looks_like_mp3, payload};
+    use serde_json::{Value, json};
+
     fn body(request: &reqwest::Request) -> Value {
         serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap()
     }
+
     #[tokio::test]
     async fn provider_requests_and_credentials_are_bound_to_their_service() {
         let dir = tempfile::tempdir().unwrap();
@@ -349,18 +202,6 @@ mod tests {
         assert_ne!(a.unwrap(), b.unwrap());
         assert_eq!(db.speech_used("first").await.unwrap(), 1);
         assert!(db.reserve_speech("next", 1).await.unwrap());
-    }
-
-    #[test]
-    fn id3_footer_and_zero_padding_precede_the_frame() {
-        let mut b = b"ID3\x04\x00\x10\0\0\0\0".to_vec();
-        b.extend(b"3DI\x04\x00\x10\0\0\0\0\0\0\xff\xfb\x90");
-        b.extend([0; 24]);
-        assert!(looks_like_mp3(&b));
-        b[15] = 0; // Some encoders do not mirror the header flags.
-        assert!(looks_like_mp3(&b));
-        b[10] = 0;
-        assert!(!looks_like_mp3(&b));
     }
 
     #[test]

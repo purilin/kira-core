@@ -1,5 +1,5 @@
 use crate::web_search::WebSearch;
-use rig_driver::GoogleAuthentication;
+use kira_ai::GoogleAuthentication;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -10,10 +10,34 @@ use std::{
 use tokio::sync::{Mutex, watch};
 
 pub type GoogleAuth = Option<GoogleAuthentication>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct KeyStatus {
+    pub saved: bool,
+    pub environment: bool,
+    pub source: &'static str,
+}
+
+impl KeyStatus {
+    fn new(saved: bool, environment: bool) -> Self {
+        let source = if saved {
+            "stored_key"
+        } else if environment {
+            "environment_key"
+        } else {
+            "missing"
+        };
+        Self {
+            saved,
+            environment,
+            source,
+        }
+    }
+}
 const ACCOUNT_MARKER: &str = "agy-account\n";
 
 pub struct ModelCredentials {
-    pub speech: crate::speech::Speech,
+    pub speech: super::speech::Speech,
     database: PathBuf,
     // A key rotation swaps the client and its result cache as a unit.
     search: watch::Sender<Option<Arc<WebSearch>>>,
@@ -61,7 +85,7 @@ impl ModelCredentials {
             database: database.to_owned(),
             search: watch::channel(Self::load_search(database)).0,
             openai_updates: watch::channel(()).0,
-            speech: crate::speech::Speech::new(database),
+            speech: super::speech::Speech::new(database),
             path,
             auth: watch::channel(value).0,
             account_home,
@@ -85,8 +109,38 @@ impl ModelCredentials {
         self.search.borrow().clone()
     }
 
+    pub fn google_auth_source(&self) -> &'static str {
+        if let Some(auth) = self.auth() {
+            match auth {
+                GoogleAuthentication::ApiKey(_) => "stored_key",
+                GoogleAuthentication::AccountHome(_) => "stored_account",
+            }
+        } else if std::env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty()) {
+            "environment_key"
+        } else if std::env::var_os("KIRA_GOOGLE_ACP_HOME").is_some_and(|path| !path.is_empty()) {
+            "account_directory"
+        } else {
+            "missing"
+        }
+    }
+
+    pub fn search_status(&self) -> (KeyStatus, Option<(i64, &'static str)>) {
+        let client = self.search();
+        let last_check = client.as_ref().and_then(|c| c.last_check());
+        let saved = client.is_some_and(|c| c.is_stored());
+        let environment =
+            std::env::var("BRAVE_SEARCH_API_KEY").is_ok_and(|k| valid_key(k.trim()));
+        (KeyStatus::new(saved, environment), last_check)
+    }
+
+    pub fn openai_key_status(&self, binding: &str) -> io::Result<KeyStatus> {
+        let saved = self.service_key(binding)?.is_some();
+        let environment = std::env::var("OPENAI_API_KEY").is_ok_and(|k| valid_key(k.trim()));
+        Ok(KeyStatus::new(saved, environment))
+    }
+
     pub fn openai_binding(model: &chat_core::config::Model) -> String {
-        crate::digest(&format!("openai|{}", rig_driver::openai_endpoint(model)))
+        crate::digest(&format!("openai|{}", kira_ai::openai_endpoint(model)))
     }
 
     fn service_path(database: &Path, binding: &str) -> PathBuf {

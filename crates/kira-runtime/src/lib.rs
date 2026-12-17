@@ -1,13 +1,14 @@
-pub mod proactive;
 pub mod dispatcher;
+pub mod intents;
 pub mod maintenance;
+pub mod proactive;
 pub mod scheduler;
 
+use chat_core::{config::Config, inbox::Inbox};
 use kira_capabilities::{
     ai::{credentials::ModelCredentials, runtime as model_runtime},
     tools::ToolRuntime,
 };
-use chat_core::{config::Config, inbox::Inbox};
 use std::time::Duration;
 use tokio::{sync::watch, time::sleep};
 
@@ -33,7 +34,7 @@ pub async fn run(
         dispatcher::dispatch(&inbox, &tools, settings.clone()),
         dispatcher::dispatch(&inbox, &tools, settings.clone()),
         recover_claims(&inbox),
-        tools.run_intents(models.clone()),
+        intents::run_intents(&inbox, &tools, models.clone()),
         maintenance::maintain(&inbox, models.clone()),
     );
 }

@@ -1,15 +1,15 @@
-//! Higher-level agent background tasks built on top of `RigDriver::invoke`:
+//! Higher-level agent background tasks built on top of `ChatDriver::invoke`:
 //! proactive contact generation, background intent research, daily life planning,
 //! and semantic memory consolidation.
 
-use crate::{RigDriver, prompts, request};
+use super::{ChatDriver, prompts, request};
 use chat_core::{
     contact_turn::ContactRequest,
     inbox::Consolidation,
     model::ModelStep,
 };
 
-impl RigDriver {
+impl ChatDriver {
     /// Generates a proactive contact or private check-in step.
     pub(crate) async fn run_contact(&self, request: &ContactRequest) -> Result<ModelStep, String> {
         use rig_core::serde_json;
@@ -35,7 +35,8 @@ impl RigDriver {
             )
         };
         if request.memory.iter().any(|i| i.role == "daily_schedule") {
-            prompt.push_str(prompts::SCHEDULE);
+            prompt.push_str("\n\n");
+            prompt.push_str(prompts::prompt_text("schedule", prompts::SCHEDULE).as_ref());
         }
         #[derive(serde::Serialize)]
         struct ContactInput<'a> {

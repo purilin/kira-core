@@ -1,7 +1,7 @@
 use kira_capabilities::tools::ToolRuntime;
 use crate::scheduler::current_mode;
 use chat_core::{config::Config, inbox::Inbox, turn::{CatalogProvider, TurnOutcome}};
-use rig_driver::RigDriver;
+use kira_capabilities::ai::ChatDriver;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -10,7 +10,7 @@ pub async fn check_contacts(
     inbox: &Inbox,
     tools: &ToolRuntime,
     config: &Config,
-    driver: &RigDriver,
+    driver: &ChatDriver,
     last_social_check: &mut Instant,
 ) -> Result<TurnOutcome, String> {
     let outcome = TurnOutcome::Idle;

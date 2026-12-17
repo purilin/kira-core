@@ -43,6 +43,15 @@ impl ImageMime {
             Self::Gif => "image/gif",
         }
     }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+            Self::Gif => "gif",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

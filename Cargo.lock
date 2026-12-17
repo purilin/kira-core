@@ -1337,6 +1337,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kira-ai"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chat-core",
+ "reqwest",
+ "rig-core",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "kira-app"
 version = "0.1.0"
 dependencies = [
@@ -1370,9 +1390,9 @@ dependencies = [
  "chat-core",
  "futures-util",
  "image",
+ "kira-ai",
  "kira-gateway",
  "reqwest",
- "rig-driver",
  "rustix",
  "scraper",
  "serde",
@@ -1409,7 +1429,6 @@ dependencies = [
  "chat-core",
  "futures-util",
  "kira-capabilities",
- "rig-driver",
  "time",
  "tokio",
  "tracing",
@@ -2152,25 +2171,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "rig-driver"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chat-core",
- "rig-core",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "url",
- "uuid",
 ]
 
 [[package]]

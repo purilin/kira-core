@@ -89,12 +89,7 @@ impl GoogleImageGenerator {
             tokio::fs::create_dir(&input)
                 .await
                 .map_err(|_| "Drawing input directory unavailable")?;
-            let file = input.join(match mime {
-                ImageMime::Png => "reference.png",
-                ImageMime::Jpeg => "reference.jpg",
-                ImageMime::Webp => "reference.webp",
-                ImageMime::Gif => "reference.gif",
-            });
+            let file = input.join(format!("reference.{}", mime.extension()));
             tokio::fs::write(&file, bytes)
                 .await
                 .map_err(|_| "Could not stage drawing input")?;

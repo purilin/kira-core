@@ -1,6 +1,6 @@
 //! Separate secrets per integration and endpoint. Never return the secret itself.
 use super::*;
-use crate::tool_runtime::integrations::Service;
+use crate::tools::integrations::Service;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,7 +13,7 @@ impl Input {
     fn key(&self) -> Result<&str, ApiError> {
         let key = self.api_key.trim();
         // Only the explicit empty string is a deletion. Pasted whitespace is an error.
-        if !self.api_key.is_empty() && !crate::model_credentials::valid_key(key) {
+        if !self.api_key.is_empty() && !crate::credentials::valid_key(key) {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_api_key"));
         }
         Ok(key)
@@ -73,9 +73,10 @@ async fn handle(
     let mut data = json!({"binding":binding,"saved":saved,"endpoint":endpoint});
     if matches!(service, Service::Transcription) {
         let day = time::OffsetDateTime::now_utc().date().to_string();
+        let quota_key = kira_capabilities::tools::integrations::transcription_quota_key(&day);
         data["used"] = json!(
             s.inbox
-                .speech_used(&format!("stt:{day}"))
+                .speech_used(&quota_key)
                 .await
                 .map_err(ApiError::internal)?
         );
@@ -88,17 +89,15 @@ async fn handle(
 async fn provider(s: &AdminState, kind: &str, input: Option<Input>) -> ApiResponse {
     let search = kind == "web-search";
     let model = s.active.borrow().0.model.clone();
-    let (binding, endpoint, env) = if search {
+    let (binding, endpoint) = if search {
         (
             ModelCredentials::search_binding(),
             crate::web_search::ENDPOINT.to_owned(),
-            "BRAVE_SEARCH_API_KEY",
         )
     } else {
         (
             ModelCredentials::openai_binding(&model),
             kira_capabilities::ai::openai_endpoint(&model),
-            "OPENAI_API_KEY",
         )
     };
     let url = url::Url::parse(&endpoint)
@@ -129,35 +128,22 @@ async fn provider(s: &AdminState, kind: &str, input: Option<Input>) -> ApiRespon
         }
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "api_key_save_failed"))?;
     }
-    let environment =
-        std::env::var(env).is_ok_and(|k| crate::model_credentials::valid_key(k.trim()));
-    let (saved, last_check) = if search {
-        let client = s.models.search();
-        let check = client
-            .as_ref()
-            .and_then(|c| *c.last_check.lock().unwrap_or_else(|e| e.into_inner()));
+    let (status, last_check) = if search {
+        let (status, check) = s.models.search_status();
         (
-            client.is_some_and(|c| c.stored),
-            check.map(|(at, result)| json!({"at":at,"result":result})),
+            status,
+            check.map(|(at, result)| json!({"at": at, "result": result})),
         )
     } else {
         (
             s.models
-                .service_key(&binding)
-                .map_err(ApiError::internal)?
-                .is_some(),
+                .openai_key_status(&binding)
+                .map_err(ApiError::internal)?,
             None,
         )
     };
-    let source = if saved {
-        "stored_key"
-    } else if environment {
-        "environment_key"
-    } else {
-        "missing"
-    };
     Ok(Json(
         json!({"binding":binding,"origin":url.origin().ascii_serialization(),"secure":secure,
-        "saved":saved,"source":source,"environment":environment,"last_check":last_check}),
+        "saved":status.saved,"source":status.source,"environment":status.environment,"last_check":last_check}),
     ))
 }

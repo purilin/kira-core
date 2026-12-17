@@ -61,7 +61,7 @@ Core 用 `action_id` 关联结果并在续步交给模型。模型读到 `{"stat
 
 ## 和当前实现衔接
 
-Core 从当前会话的授权目录生成分类和明细。站内历史、Web 搜索、工作目录与 Rust 插件继续通过 `tools_find` 使用。正常聊天至少保留一个发送工具槽位。有已授权的在线平台能力且当步剩余至少三个工具槽位时，Core 同时提供 `platform_docs` 和 `platform_call`。代码入口在 [平台工具](../../crates/chat-core/src/platform_api.rs)、[回合](../../crates/chat-core/src/turn.rs)和[动作执行](../../apps/chatd/src/tool_runtime.rs)。
+Core 从当前会话的授权目录生成分类和明细。站内历史、Web 搜索、工作目录与 Rust 插件继续通过 `tools_find` 使用。正常聊天至少保留一个发送工具槽位。有已授权的在线平台能力且当步剩余至少三个工具槽位时，Core 同时提供 `platform_docs` 和 `platform_call`。代码入口在 [平台工具](../../crates/chat-core/src/platform_api.rs)、[回合](../../crates/chat-core/src/turn.rs)和[动作执行](../../crates/kira-capabilities/src/tools/mod.rs)。
 
 回归测试覆盖分类分页、唯一命中、操作级 JSON 校验、跨会话引用和目录变更。网关集成测试让模型查出跨适配器的投票 API，再调用它并接收结果。续轮测试覆盖已确认查询后的恢复。
 

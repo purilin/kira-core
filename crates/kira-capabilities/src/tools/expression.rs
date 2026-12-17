@@ -1,6 +1,6 @@
 //! Negotiated presentation on the normal message outbox, never a generic file send.
 use super::ToolRuntime;
-use crate::{platforms::Transfer, stickers};
+use crate::{platforms::Transfer, workspace::stickers};
 use chat_core::{
     catalog::Scope,
     event::Event,

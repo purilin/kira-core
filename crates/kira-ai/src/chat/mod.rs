@@ -1,19 +1,17 @@
-pub mod ai;
 mod discovery;
-mod google_acp;
 mod google_login;
 mod prompts;
 mod request;
 mod tasks;
+
 pub(crate) use tasks::json_body;
 
-pub use discovery::{
-    google_acp_login_command, google_acp_models, google_acp_models_with_auth,
-    google_acp_models_with_key,
-};
-pub use google_acp::{GoogleImageGenerator, google_acp_thinking_levels};
+pub use crate::google_acp::google_acp_thinking_levels;
+pub use discovery::google_acp_models_with_auth;
 pub use google_login::GoogleLogin;
+pub use prompts::reload_prompts;
 
+use crate::google_acp;
 use chat_core::{
     catalog::offer_tools,
     config::{DEFAULT_PERSONA, ImageReadMode, Model},
@@ -30,8 +28,6 @@ use rig_core::{
 };
 
 /// Built-in chat instructions for read-only inspection by operators.
-pub use prompts::reload_prompts;
-
 pub fn chat_prompt_layers() -> rig_core::serde_json::Value {
     prompts::chat_prompt_layers()
 }
@@ -42,7 +38,7 @@ pub enum GoogleAuthentication {
     AccountHome(std::path::PathBuf),
 }
 
-pub struct RigDriver {
+pub struct ChatDriver {
     backend: Backend,
     pub(crate) persona: String,
     pub(crate) timezone: String,
@@ -70,7 +66,7 @@ pub fn openai_endpoint(settings: &Model) -> String {
         .unwrap_or_else(|| OpenAIConfig::new("").base_url)
 }
 
-impl RigDriver {
+impl ChatDriver {
     pub fn new(model: DynModel<Completion>) -> Self {
         Self::with_backend(Backend::Rig(model))
     }
@@ -95,26 +91,6 @@ impl RigDriver {
     pub fn with_persona(mut self, prompt: &str) -> Self {
         self.persona = prompt.to_owned();
         self
-    }
-
-    pub fn capabilities(&self) -> ai::ModelCapabilities {
-        ai::ModelCapabilities::multimodal(
-            <Self as ModelDriver>::supports_images(self),
-            false,
-            false,
-            true,
-        )
-    }
-
-    pub fn from_settings(settings: &Model) -> Result<Self, String> {
-        Self::from_settings_with_google_key(settings, None)
-    }
-
-    pub fn from_settings_with_google_key(
-        settings: &Model,
-        google_key: Option<std::sync::Arc<str>>,
-    ) -> Result<Self, String> {
-        Self::from_settings_with_google_auth(settings, google_key.map(GoogleAuthentication::ApiKey))
     }
 
     pub fn from_settings_with_google_auth(
@@ -224,7 +200,7 @@ impl RigDriver {
     }
 }
 
-impl ModelDriver for RigDriver {
+impl ModelDriver for ChatDriver {
     fn timezone(&self) -> &str {
         &self.timezone
     }
@@ -272,40 +248,5 @@ impl ModelDriver for RigDriver {
 
     async fn contact(&self, request: &ContactRequest) -> Result<ModelStep, String> {
         self.run_contact(request).await
-    }
-}
-
-impl ai::ChatCapability for RigDriver {
-    fn capabilities(&self) -> ai::ModelCapabilities {
-        self.capabilities()
-    }
-
-    fn complete_turn<'a>(
-        &'a self,
-        request: &'a ModelRequest<'a>,
-    ) -> ai::BoxFuture<'a, Result<ModelStep, String>> {
-        Box::pin(async move { <Self as ModelDriver>::complete(self, request).await })
-    }
-}
-
-impl ai::ImageCapability for GoogleImageGenerator {
-    fn generate_image<'a>(
-        &'a self,
-        prompt: &'a str,
-        aspect_ratio: Option<&'a str>,
-        name: &'a str,
-        max_bytes: usize,
-        reference: Option<(chat_core::media::ImageMime, &'a [u8])>,
-    ) -> ai::BoxFuture<'a, Result<Vec<u8>, String>> {
-        Box::pin(async move {
-            self.generate_with_reference(
-                prompt,
-                aspect_ratio.unwrap_or("1:1"),
-                name,
-                max_bytes,
-                reference,
-            )
-            .await
-        })
     }
 }

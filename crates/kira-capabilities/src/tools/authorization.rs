@@ -213,7 +213,7 @@ impl ToolRuntime {
         let internal = is_internal_target(&target.client_id);
         let policy = self.settings.borrow().permissions.internal.clone();
         let tool = action.tool.as_deref().unwrap_or("message.send").to_owned();
-        let drawing = target.client_id == crate::image_generation::TARGET;
+        let drawing = target.client_id == crate::ai::image::TARGET;
         let chat_reference = drawing
             && action
                 .arguments
@@ -392,7 +392,7 @@ impl ToolRuntime {
         policy: &chat_core::permissions::InternalPermissions,
     ) -> bool {
         let tool = action.tool.as_deref().unwrap_or_default();
-        if tool != crate::image_generation::TOOL
+        if tool != crate::ai::image::TOOL
             || !self.image_allowed(&origin.client_id, origin_role)
             || (action
                 .arguments

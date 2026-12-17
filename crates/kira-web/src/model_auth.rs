@@ -1,5 +1,5 @@
 use super::{AdminAccess, AdminState, ApiError, ApiResponse};
-use crate::model_credentials;
+use crate::credentials;
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -9,19 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub(super) async fn status(State(state): State<AdminState>) -> ApiResponse {
-    let source = if let Some(auth) = state.models.auth() {
-        match auth {
-            kira_capabilities::ai::GoogleAuthentication::ApiKey(_) => "stored_key",
-            kira_capabilities::ai::GoogleAuthentication::AccountHome(_) => "stored_account",
-        }
-    } else if std::env::var_os("GEMINI_API_KEY").is_some_and(|key| !key.is_empty()) {
-        "environment_key"
-    } else if std::env::var_os("KIRA_GOOGLE_ACP_HOME").is_some_and(|path| !path.is_empty()) {
-        "account_directory"
-    } else {
-        "missing"
-    };
-    Ok(Json(json!({"source":source})))
+    Ok(Json(json!({"source": state.models.google_auth_source()})))
 }
 
 #[derive(Deserialize)]
@@ -34,7 +22,7 @@ pub(super) async fn update(
     Json(input): Json<Update>,
 ) -> ApiResponse {
     let key = input.api_key.trim();
-    if !model_credentials::valid_key(key) {
+    if !credentials::valid_key(key) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_api_key"));
     }
     state
@@ -89,7 +77,7 @@ pub(super) async fn image_update(
     Json(input): Json<Update>,
 ) -> ApiResponse {
     let key = input.api_key.trim();
-    if !model_credentials::valid_key(key) {
+    if !credentials::valid_key(key) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_api_key"));
     }
     let config = endpoint.check(&state)?;

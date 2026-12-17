@@ -31,7 +31,7 @@ impl ToolRuntime {
         match action.client_id.as_str() {
             integrations::TARGET => self.integration(action).await,
             chat_core::inbox::behavior::TARGET => self.intent(action).await,
-            crate::image_generation::TARGET => self.dispatch_drawing(action).await,
+            crate::ai::image::TARGET => self.dispatch_drawing(action).await,
             crate::web_fetch::TARGET => {
                 let browse = self.settings.borrow().tools.web_browse;
                 crate::web_fetch::run(action, browse).await
@@ -398,7 +398,7 @@ impl ToolRuntime {
             Err(reason) => return reject(reason.as_str()),
         };
         let (bytes, approval) = if let Some(description) = favorite {
-            let Ok((bytes, digest, mime)) = crate::stickers::validate(bytes).await else {
+            let Ok((bytes, digest, mime)) = crate::workspace::stickers::validate(bytes).await else {
                 return reject("invalid_sticker");
             };
             (bytes, Some((digest, mime, description)))

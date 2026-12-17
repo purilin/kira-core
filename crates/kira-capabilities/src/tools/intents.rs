@@ -1,7 +1,7 @@
 //! Isolated job runner. Never holds the interactive lane, a DB lease transaction
 //! or a platform connection while waiting on a web/model response.
 use super::*;
-use crate::model_runtime::{ModelRuntime, Models};
+use crate::ai::runtime::ModelRuntime;
 use chat_core::inbox::behavior::{Change, Job, Progress};
 
 pub(super) fn specs() -> [ToolSpec; 2] {
@@ -70,60 +70,12 @@ impl ToolRuntime {
         }
     }
 
-    pub async fn run_intents(&self, mut models: Models) {
-        loop {
-            tokio::select! {
-                _=tokio::time::sleep(Duration::from_secs(12)), if models.borrow().config.tools.background_tasks=>{},
-                r=models.changed()=>if r.is_err(){return}
-            }
-            let active = models.borrow_and_update().clone();
-            let config = &active.config;
-            if !config.tools.background_tasks || self.busy().await {
-                continue;
-            }
-            let ms = now();
-            if !config.social_contact.allows_time(ms)
-                || self
-                    .inbox
-                    .life_now(ms, &config.social_contact.timezone)
-                    .await
-                    .map_or(true, |v| {
-                        v.is_some_and(|(day, clock)| {
-                            matches!(
-                                day.mode(&clock),
-                                chat_core::inbox::life::Mode::Sleep
-                                    | chat_core::inbox::life::Mode::Meal
-                            )
-                        })
-                    })
-            {
-                continue;
-            }
-            let mut job = match self.inbox.claim_intent(ms).await {
-                Ok(Some(job)) => job,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(event="intent.claim_failed",%error);
-                    continue;
-                }
-            };
-            let progress = tokio::select! {
-                _=models.changed()=>Progress::Defer("busy"),
-                r=tokio::time::timeout(Duration::from_secs(120),self.work(&mut job,&active))=>r.unwrap_or(Progress::Retry("timeout"))
-            };
-            match self.inbox.finish_intent(&job, progress, now()).await {
-                Ok(applied) => tracing::info!(event = "intent.step", id = job.id, applied),
-                Err(error) => tracing::warn!(event="intent.commit_failed",id=job.id,%error),
-            }
-        }
-    }
-
-    async fn busy(&self) -> bool {
+    pub async fn busy(&self) -> bool {
         self.inbox.has_interactive_work().await.unwrap_or(true)
             || self.inbox.has_delivery_backlog().await.unwrap_or(true)
     }
 
-    async fn work(&self, job: &mut Job, active: &ModelRuntime) -> Progress {
+    pub async fn execute_intent_step(&self, job: &mut Job, active: &ModelRuntime) -> Progress {
         let cfg = &active.config;
         if let Some(action) = &mut job.action
             && !self.authorize_action(action).await

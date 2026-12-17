@@ -54,12 +54,12 @@ pub(super) async fn browse(
     }
     if q.preview && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         let file = tokio::task::spawn_blocking(move || {
-            ws.snapshot_bounded::<{ crate::stickers::LIMIT }>(&q.path)
+            ws.snapshot_bounded::<{ crate::workspace::stickers::LIMIT }>(&q.path)
         })
         .await
         .map_err(ApiError::internal)?
         .map_err(unavailable)?;
-        let (bytes, _, mime) = crate::stickers::validate(file.bytes.to_vec())
+        let (bytes, _, mime) = crate::workspace::stickers::validate(file.bytes.to_vec())
             .await
             .map_err(unavailable)?;
         return Ok(Json(
@@ -121,7 +121,7 @@ pub(super) async fn edit(
     let saved = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         if let Some(rev) = q.revision {
             let file = ws.snapshot_bounded::<32768>(&q.path)?;
-            if rev != crate::stickers::checksum(&file.bytes) {
+            if rev != crate::workspace::stickers::checksum(&file.bytes) {
                 return Ok(false);
             }
             if q.archive {

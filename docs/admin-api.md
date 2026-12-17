@@ -130,7 +130,7 @@
 
 固定客户端为 `kira-web`，账号为 `kira`，会话为 `direct` 和 `group`，不声明跨会话路由。管理写令牌可通过 `GET /admin/v1/chat/history?room=direct` 读取最近一页，按 `next_before` 设置下一次的 `before`。每页最多 20 条，沿用历史查询的字节预算和撤回过滤。响应中的 `turns` 提供这一页相关的终态[回合结果](adapter-protocol.md#回合结果通知)，刷新后仍能区分已收件和已处理。`GET /admin/v1/chat/files/{id}` 只读取本网页适配器当前连接尚未确认且未过期的文件快照。外部适配器继续使用原有的连接和文件接口。
 
-开发时可用 Node.js 22 或更高版本运行 `node apps/chatd/tests/web-adapter.test.mjs` 检查浏览器端的授权、消息回执和附件分块。部署不需要 Node.js。
+开发时可用 Node.js 22 或更高版本运行 `node --test crates/kira-web/tests/settings.test.mjs` 检查浏览器端的授权、消息回执和附件分块。部署不需要 Node.js。
 
 ## 管理接口与诊断
 

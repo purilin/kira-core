@@ -1,6 +1,6 @@
 use kira_capabilities::ai::runtime::Models;
 use chat_core::{config::Config, inbox::Inbox};
-use rig_driver::RigDriver;
+use kira_capabilities::ai::ChatDriver;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -34,7 +34,7 @@ pub async fn maintain(inbox: &Inbox, mut models: Models) {
 async fn maintain_once(
     inbox: &Inbox,
     config: &Config,
-    driver: Option<&RigDriver>,
+    driver: Option<&ChatDriver>,
     last_prune: &mut Option<Instant>,
 ) -> Result<bool, String> {
     if inbox

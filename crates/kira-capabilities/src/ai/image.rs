@@ -1,9 +1,8 @@
 use crate::{
-    model_credentials::ModelCredentials,
+    ai::credentials::ModelCredentials,
     platforms::{PlatformSessions, media::validate_image},
     workspace::Workspace,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use chat_core::{
     catalog::{EffectKind, ToolSpec, matches_schema},
     config::{ImageGeneration, ImageProvider},
@@ -11,6 +10,7 @@ use chat_core::{
     media::{ImageMime, MAX_IMAGE_BYTES},
     turn::{Action, ActionStatus},
 };
+use kira_ai::image::{GoogleImageGenerator, ImageReference, OpenaiImageOutput};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, watch};
@@ -74,15 +74,6 @@ fn image_mime(bytes: &[u8]) -> Option<ImageMime> {
         image::ImageFormat::Jpeg => Some(ImageMime::Jpeg),
         image::ImageFormat::WebP => Some(ImageMime::Webp),
         _ => None,
-    }
-}
-
-fn extension(mime: ImageMime) -> &'static str {
-    match mime {
-        ImageMime::Png => "png",
-        ImageMime::Jpeg => "jpg",
-        ImageMime::Webp => "webp",
-        ImageMime::Gif => "gif",
     }
 }
 
@@ -220,7 +211,7 @@ pub struct Drawing {
 }
 
 enum Backend {
-    Google(rig_driver::GoogleImageGenerator),
+    Google(GoogleImageGenerator),
     Openai {
         url: reqwest::Url,
         model: String,
@@ -245,7 +236,7 @@ impl Drawing {
 
     fn backend(&self, config: &ImageGeneration, edit: bool) -> Result<Backend, &'static str> {
         match config.provider {
-            ImageProvider::GoogleAcp => rig_driver::GoogleImageGenerator::new(
+            ImageProvider::GoogleAcp => GoogleImageGenerator::new(
                 config.agy_model.as_deref(),
                 self.credentials.auth(),
             )
@@ -266,17 +257,7 @@ impl Drawing {
                         .filter(|key| key.len() > 7)
                         .ok_or("image_provider_not_configured")?;
                 key.set_sensitive(true);
-                let url = config.endpoint();
-                let url = reqwest::Url::parse(&format!(
-                    "{}/images/{}",
-                    url.trim_end_matches('/'),
-                    if edit { "edits" } else { "generations" }
-                ))
-                .ok()
-                .filter(|url| {
-                    url.host().is_some() && url.username().is_empty() && url.password().is_none()
-                })
-                .ok_or("image_endpoint_invalid")?;
+                let url = kira_ai::image::openai_image_url(&config.endpoint(), edit)?;
                 Ok(Backend::Openai {
                     url,
                     model: config.model.clone().unwrap_or_else(|| "gpt-image-1".into()),
@@ -368,9 +349,15 @@ impl Drawing {
             match backend {
                 Backend::Google(backend) => {
                     let input = reference.as_ref().map(|r| (r.mime, r.bytes.as_slice()));
-                    backend.generate_with_reference(prompt, ratio, &name, MAX_IMAGE_BYTES, input)
-                        .await.map_err(|reason| {
-                            tracing::warn!(event = "image.generation_failed", action_id = action.action_id, %reason);
+                    backend
+                        .generate_with_reference(prompt, ratio, &name, MAX_IMAGE_BYTES, input)
+                        .await
+                        .map_err(|reason| {
+                            tracing::warn!(
+                                event = "image.generation_failed",
+                                action_id = action.action_id,
+                                %reason
+                            );
                             "image_provider_failed"
                         })
                 }
@@ -378,7 +365,8 @@ impl Drawing {
                     self.openai(url, key, &model, prompt, ratio, reference).await
                 }
             }
-        }).await;
+        })
+        .await;
         let bytes = match result {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(code)) => {
@@ -410,7 +398,7 @@ impl Drawing {
             let _ = inbox.release_image_generation(action.action_id).await;
             return reject("reference_unavailable");
         }
-        let extension = extension(mime);
+        let extension = mime.extension();
         let full_id = name.strip_prefix("kira_").unwrap_or(&name);
         let short_id = &full_id[..6.min(full_id.len())];
         let (title, filename) = build_image_filename(
@@ -436,7 +424,10 @@ impl Drawing {
                 .publish_new()
             {
                 Ok(()) => Ok(primary_path),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && fallback_path != primary_path => {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && fallback_path != primary_path =>
+                {
                     workspace
                         .stage_attachment(&fallback_path, &bytes)?
                         .publish_new()?;
@@ -478,137 +469,36 @@ impl Drawing {
         ratio: &str,
         reference: Option<Reference>,
     ) -> Result<Vec<u8>, &'static str> {
-        let dalle = matches!(model, "dall-e-2" | "dall-e-3");
-        let size = match ratio {
-            "3:2" if model == "dall-e-3" => "1792x1024",
-            "2:3" if model == "dall-e-3" => "1024x1792",
-            _ if dalle => "1024x1024",
-            "3:2" => "1536x1024",
-            "2:3" => "1024x1536",
-            _ => "1024x1024",
-        };
         let client = self.http.as_ref().ok_or("image_provider_not_configured")?;
-        let request = client
-            .post(url.clone())
-            .header(reqwest::header::AUTHORIZATION, key);
-        let edit = reference.is_some();
-        let request = if let Some(reference) = reference {
-            use reqwest::multipart::{Form, Part};
-            let part = Part::bytes(reference.bytes)
-                .file_name(format!("reference.{}", extension(reference.mime)))
-                .mime_str(reference.mime.as_str())
-                .map_err(|_| "reference_invalid")?;
-            let form = Form::new();
-            let form = if dalle {
-                form.text("response_format", "b64_json")
-            } else {
-                form
-            };
-            request.multipart(
-                form.text("model", model.to_owned())
-                    .text("prompt", prompt.to_owned())
-                    .text("size", size)
-                    .text("n", "1")
-                    .part("image", part),
-            )
-        } else {
-            let mut data = json!({"model":model,"prompt":prompt,"size":size,"n":1});
-            if dalle {
-                data["response_format"] = json!("b64_json");
-            }
-            request.json(&data)
-        };
-        let mut response = request.send().await.map_err(|_| "image_provider_failed")?;
-        match response.status().as_u16() {
-            200..=299 => {}
-            401 | 403 => return Err("image_provider_auth"),
-            429 => return Err("image_provider_rate_limited"),
-            404 | 405 | 501 if edit => return Err("image_edit_unavailable"),
-            400 | 415 | 422 if edit => return Err("image_edit_rejected"),
-            _ => return Err("image_provider_failed"),
-        }
-        const LIMIT: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4 + 64 * 1024;
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "image_provider_failed")?
+        let reference = reference.map(|r| ImageReference {
+            bytes: r.bytes,
+            mime: r.mime,
+        });
+        match kira_ai::image::generate_openai(
+            client,
+            url,
+            key,
+            model,
+            prompt,
+            ratio,
+            MAX_IMAGE_BYTES,
+            reference,
+        )
+        .await?
         {
-            if body.len() + chunk.len() > LIMIT {
-                return Err("image_output_too_large");
+            OpenaiImageOutput::Bytes(bytes) => Ok(bytes),
+            OpenaiImageOutput::ExternalUrl(link) => {
+                let response = crate::web_fetch::public_image(&link).await?;
+                kira_ai::image::read_bounded_image(response, MAX_IMAGE_BYTES).await
             }
-            body.extend_from_slice(&chunk);
         }
-        let body: Value = serde_json::from_slice(&body).map_err(|_| "image_output_invalid")?;
-        let image = &body["data"][0];
-        let Some(encoded) = image["b64_json"].as_str().filter(|v| !v.is_empty()) else {
-            let link = image["url"].as_str().ok_or("image_output_invalid")?;
-            return download_image(client, &url, link).await;
-        };
-        if encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
-            return Err("image_output_too_large");
-        }
-        let bytes = STANDARD
-            .decode(encoded)
-            .map_err(|_| "image_output_invalid")?;
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err("image_output_too_large");
-        }
-        Ok(bytes)
     }
-}
-
-// Trust the configured origin only. A new GET carries no bearer key, and
-// the drawing client never follows redirects. Other hosts must be public.
-async fn download_image(
-    client: &reqwest::Client,
-    provider: &reqwest::Url,
-    link: &str,
-) -> Result<Vec<u8>, &'static str> {
-    let url = if link.starts_with('/') && !link.starts_with("//") {
-        provider.join(link)
-    } else {
-        reqwest::Url::parse(link)
-    }
-    .map_err(|_| "image_url_denied")?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("image_url_denied");
-    }
-    let mut response = if url.origin() == provider.origin() {
-        client
-            .get(url)
-            .header("Accept", "image/png,image/jpeg,image/webp")
-            .send()
-            .await
-            .map_err(|_| "image_download_failed")?
-    } else {
-        crate::web_fetch::public_image(link).await?
-    };
-    if response.status() != reqwest::StatusCode::OK {
-        return Err("image_download_failed");
-    }
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_IMAGE_BYTES as u64)
-    {
-        return Err("image_output_too_large");
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "image_download_failed")?
-    {
-        if chunk.len() > MAX_IMAGE_BYTES - data.len() {
-            return Err("image_output_too_large");
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn build_image_filename_sanitizes_title_and_falls_back_to_prompt() {
         let (title, name) = build_image_filename(
@@ -631,12 +521,12 @@ mod tests {
         assert_eq!(title, "赛博朋克东京雨夜");
         assert_eq!(name, "2026-12-17_赛博朋克东京雨夜_deadbe.jpg");
 
-        let (title, name) = build_image_filename(Some("///:::"), "???", "2026-12-17", "123456", "webp");
+        let (title, name) =
+            build_image_filename(Some("///:::"), "???", "2026-12-17", "123456", "webp");
         assert_eq!(title, "kira_123456");
         assert_eq!(name, "kira_123456.webp");
     }
 
-    use super::*;
     #[tokio::test]
     async fn local_provider_can_return_absolute_or_relative_images_without_leaking_auth() {
         use axum::{

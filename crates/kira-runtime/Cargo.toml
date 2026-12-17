@@ -5,9 +5,8 @@ edition.workspace = true
 
 [dependencies]
 chat-core = { path = "../chat-core" }
-rig-driver = { path = "../rig-driver" }
 kira-capabilities = { path = "../kira-capabilities" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "sync", "time"] }
 futures-util = "0.3"
 time = "0.3"
 tracing = "0.1"

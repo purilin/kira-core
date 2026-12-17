@@ -52,7 +52,7 @@ async fn credentials(
         return Err(ApiError::new(StatusCode::CONFLICT, "stale_config"));
     }
     let key = input.api_key.trim();
-    if !key.is_empty() && !crate::model_credentials::valid_key(key) {
+    if !key.is_empty() && !crate::credentials::valid_key(key) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_api_key"));
     }
     state
@@ -132,12 +132,12 @@ async fn import(State(state): State<AdminState>, Json(input): Json<Import>) -> A
     };
     let path = input.path.clone();
     let file = tokio::task::spawn_blocking(move || {
-        workspace.snapshot_bounded::<{ crate::stickers::LIMIT }>(&path)
+        workspace.snapshot_bounded::<{ crate::workspace::stickers::LIMIT }>(&path)
     })
     .await
     .map_err(ApiError::internal)?
     .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "file_unavailable"))?;
-    let (_, digest, mime) = crate::stickers::validate(file.bytes.to_vec())
+    let (_, digest, mime) = crate::workspace::stickers::validate(file.bytes.to_vec())
         .await
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_sticker"))?;
     let id = state

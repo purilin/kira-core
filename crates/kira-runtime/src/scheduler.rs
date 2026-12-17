@@ -8,7 +8,7 @@ use chat_core::{
     inbox::Inbox,
     turn::{TurnOutcome, run_with_catalog},
 };
-use rig_driver::RigDriver;
+use kira_capabilities::ai::ChatDriver;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -105,7 +105,7 @@ async fn step(
     inbox: &Inbox,
     tools: &ToolRuntime,
     config: &Config,
-    driver: &RigDriver,
+    driver: &ChatDriver,
     last_proactive: &mut Instant,
     last_social_check: &mut Instant,
     background: bool,

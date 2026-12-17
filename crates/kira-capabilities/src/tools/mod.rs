@@ -37,8 +37,8 @@ pub struct ToolRuntime {
     plugins: Arc<PluginRegistry>,
     workspace: Option<Arc<Workspace>>,
     image_cache: std::sync::Mutex<image_cache::ImageCache>,
-    drawing: crate::image_generation::Drawing,
-    credentials: Arc<crate::model_credentials::ModelCredentials>,
+    drawing: crate::ai::image::Drawing,
+    credentials: Arc<crate::ai::credentials::ModelCredentials>,
     settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
     upload_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -50,13 +50,13 @@ impl ToolRuntime {
         plugins: Arc<PluginRegistry>,
         workspace: Option<Arc<Workspace>>,
         settings: tokio::sync::watch::Receiver<chat_core::config::Config>,
-        credentials: Arc<crate::model_credentials::ModelCredentials>,
+        credentials: Arc<crate::ai::credentials::ModelCredentials>,
     ) -> Self {
         Self {
             inbox,
             platforms,
             plugins,
-            drawing: crate::image_generation::Drawing::new(credentials.clone()),
+            drawing: crate::ai::image::Drawing::new(credentials.clone()),
             credentials,
             settings,
             workspace,
@@ -333,7 +333,7 @@ impl CatalogProvider for ToolRuntime {
         for mut tool in catalog.tools {
             let allowed = if tool.target.client_id == GLOBAL_MEMORY_TARGET {
                 self.global_memory_enabled()
-            } else if tool.target.client_id == crate::image_generation::TARGET {
+            } else if tool.target.client_id == crate::ai::image::TARGET {
                 let chat = policy.allows(&scope.client_id, role, "image_open")
                     && self.platforms.supports_attachment_fetch(scope).await
                     && (!managed
@@ -344,7 +344,7 @@ impl CatalogProvider for ToolRuntime {
                                 .await
                                 .is_some_and(|min| role >= min)));
                 let files = self.local_allowed(&scope.client_id, role, "workspace.read", direct);
-                crate::image_generation::limit_references(&mut tool.spec, chat, files);
+                crate::ai::image::limit_references(&mut tool.spec, chat, files);
                 self.image_allowed(&scope.client_id, role)
             } else if tool.target.client_id.starts_with("host:")
                 || tool.target.client_id.starts_with("plugin:")
@@ -552,7 +552,7 @@ impl CatalogProvider for ToolRuntime {
         if self.workspace.is_some() {
             let drawing = self.settings.borrow().image_generation.clone();
             if drawing.available() {
-                use crate::image_generation::{TARGET, TOOL, spec};
+                use crate::ai::image::{TARGET, TOOL, spec};
                 tools.push(CatalogTool {
                     model_name: TOOL.into(),
                     platform: "images".into(),
@@ -629,7 +629,7 @@ impl CatalogProvider for ToolRuntime {
         }
         if !settings.image_generation.available() || self.workspace.is_none() {
             blocked.insert(
-                crate::image_generation::TOOL.into(),
+                crate::ai::image::TOOL.into(),
                 if !settings.image_generation.enabled {
                     "disabled"
                 } else if self.workspace.is_none() {
@@ -696,7 +696,7 @@ mod tests {
         let db = dir.path().join("state.db");
         let mut config = Config::default();
         config.tools.web_search_enabled = true;
-        let credentials = Arc::new(crate::model_credentials::ModelCredentials::load(&db));
+        let credentials = Arc::new(crate::ai::credentials::ModelCredentials::load(&db));
         let plugins = Arc::new(kira_gateway::plugins::registry(&config).unwrap());
         let (changes, settings) = tokio::sync::watch::channel(config);
         let runtime = ToolRuntime::new(
@@ -728,9 +728,9 @@ mod tests {
         credentials.save_search_key("brave-two").await.unwrap();
         assert!(!Arc::ptr_eq(&old, &credentials.search().unwrap()));
         assert!(
-            crate::model_credentials::ModelCredentials::load_search(&db)
+            crate::ai::credentials::ModelCredentials::load_search(&db)
                 .unwrap()
-                .stored
+                .is_stored()
         );
         changes.send_modify(|cfg| cfg.tools.web_search_enabled = false);
         assert!(!visible().await);
@@ -754,7 +754,7 @@ mod tests {
             plugins,
             None,
             settings,
-            Arc::new(crate::model_credentials::ModelCredentials::load(
+            Arc::new(crate::ai::credentials::ModelCredentials::load(
                 &dir.path().join("state.sqlite3"),
             )),
         );
@@ -809,7 +809,7 @@ mod tests {
             plugins,
             None,
             tokio::sync::watch::channel(config).1,
-            Arc::new(crate::model_credentials::ModelCredentials::load(
+            Arc::new(crate::ai::credentials::ModelCredentials::load(
                 &dir.path().join("state.sqlite3"),
             )),
         );

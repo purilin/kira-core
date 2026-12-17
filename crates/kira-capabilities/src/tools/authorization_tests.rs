@@ -140,7 +140,7 @@ async fn visibility_checks_both_sides_of_transfers_and_batches_internal_role_loo
         Default::default(),
         Some(Arc::new(Workspace::open(dir.path()).unwrap())),
         settings,
-        Arc::new(crate::model_credentials::ModelCredentials::load(&path)),
+        Arc::new(crate::ai::credentials::ModelCredentials::load(&path)),
     );
     let origin = Scope {
         client_id: "source".into(),
@@ -321,7 +321,7 @@ async fn cross_platform_counts_require_a_visible_operation() {
         Default::default(),
         None,
         watch::channel(Config::default()).1,
-        Arc::new(crate::model_credentials::ModelCredentials::load(&path)),
+        Arc::new(crate::ai::credentials::ModelCredentials::load(&path)),
     );
     for allow in [false, true] {
         let respond = async {
