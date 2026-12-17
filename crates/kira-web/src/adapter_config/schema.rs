@@ -324,4 +324,111 @@ mod tests {
             assert!(Fields::parse(&data).is_none());
         }
     }
+
+    #[test]
+    fn accepts_typed_kira_protocol_config_snapshot() {
+        use kira_protocol::{
+            ConfigColumn, ConfigField, ConfigFieldType, ConfigGetResult, ConfigGroup,
+            ConfigReload, ConfigSnapshot,
+        };
+
+        let snapshot = ConfigSnapshot {
+            revision: "rev-1".into(),
+            groups: vec![ConfigGroup {
+                id: "general".into(),
+                title: "General".into(),
+                description: None,
+                fields: vec![
+                    ConfigField {
+                        path: "enabled".into(),
+                        field_type: ConfigFieldType::Boolean,
+                        title: "Enabled".into(),
+                        description: None,
+                        value: Some(json!(true)),
+                        active_value: None,
+                        default: Some(json!(true)),
+                        configured: None,
+                        read_only: None,
+                        reload: ConfigReload::Hot,
+                        min: None,
+                        max: None,
+                        unit: None,
+                        multiline: None,
+                        choices: None,
+                        columns: None,
+                        show_if: None,
+                    },
+                    ConfigField {
+                        path: "interval".into(),
+                        field_type: ConfigFieldType::Integer,
+                        title: "Interval".into(),
+                        description: Some("Polling interval".into()),
+                        value: Some(json!(30)),
+                        active_value: Some(json!(30)),
+                        default: Some(json!(15)),
+                        configured: None,
+                        read_only: None,
+                        reload: ConfigReload::Hot,
+                        min: Some(5.0),
+                        max: Some(300.0),
+                        unit: Some("s".into()),
+                        multiline: None,
+                        choices: None,
+                        columns: None,
+                        show_if: Some(json!({"path": "enabled", "equals": true})),
+                    },
+                    ConfigField {
+                        path: "token".into(),
+                        field_type: ConfigFieldType::Secret,
+                        title: "Token".into(),
+                        description: None,
+                        value: None,
+                        active_value: None,
+                        default: None,
+                        configured: Some(true),
+                        read_only: None,
+                        reload: ConfigReload::Restart,
+                        min: None,
+                        max: None,
+                        unit: None,
+                        multiline: None,
+                        choices: None,
+                        columns: None,
+                        show_if: None,
+                    },
+                    ConfigField {
+                        path: "roles".into(),
+                        field_type: ConfigFieldType::Table,
+                        title: "Roles".into(),
+                        description: None,
+                        value: Some(json!([{"user": "u1"}])),
+                        active_value: None,
+                        default: None,
+                        configured: None,
+                        read_only: None,
+                        reload: ConfigReload::Hot,
+                        min: None,
+                        max: None,
+                        unit: None,
+                        multiline: None,
+                        choices: None,
+                        columns: Some(vec![ConfigColumn {
+                            key: "user".into(),
+                            title: "User".into(),
+                            field_type: ConfigFieldType::String,
+                            min: None,
+                            max: None,
+                            unit: None,
+                            choices: None,
+                        }]),
+                        show_if: None,
+                    },
+                ],
+            }],
+        };
+        let wire = serde_json::to_value(ConfigGetResult::ok(snapshot)).unwrap();
+        let parsed = Fields::parse(&wire["snapshot"]).expect("typed snapshot must pass schema");
+        assert!(parsed.check(&json!({"enabled": true, "interval": 60})));
+        assert!(!parsed.check(&json!({"enabled": false, "interval": 60})));
+    }
 }

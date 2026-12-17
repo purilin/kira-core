@@ -512,7 +512,7 @@ pub(super) async fn view(
     } else {
         None
     };
-    let day = time::OffsetDateTime::now_utc().date().to_string();
+    let day = chat_core::clock::utc_today();
     let image_used = state
         .inbox
         .image_generation_used(&day)

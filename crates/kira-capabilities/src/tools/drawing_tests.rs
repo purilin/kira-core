@@ -214,7 +214,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
     update.send_modify(|c| c.image_generation.min_role = Role::Guest);
     std::fs::write(dir.path().join("not-an-image.png"), b"no").unwrap();
     let driver = TestDriver::default();
-    let day = time::OffsetDateTime::now_utc().date().to_string();
+    let day = chat_core::clock::utc_today();
     let (responder, fetch) = mock_adapter(&runtime.platforms, &inbox, original).await;
     for id in [
         "first", "missing", "invalid", "both", "chat", "file", "limit",

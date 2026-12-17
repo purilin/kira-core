@@ -14,9 +14,8 @@ pub async fn check_contacts(
     last_social_check: &mut Instant,
 ) -> Result<TurnOutcome, String> {
     let outcome = TurnOutcome::Idle;
-    let day = time::OffsetDateTime::now_utc().date().to_string();
-    let now = time::OffsetDateTime::now_utc();
-    let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    let now_ms = chat_core::clock::now_ms();
+    let day = chat_core::clock::utc_day(now_ms);
     if config.social_contact.allows_time(now_ms) {
         for follow in inbox
             .due_follow_ups(now_ms)
@@ -110,8 +109,8 @@ pub async fn check_contacts(
         if !tools.contact_available(&route.person, &route.scope).await {
             continue;
         }
-        let now = time::OffsetDateTime::now_utc();
-        let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+        let now_ms = chat_core::clock::now_ms();
+        let contact_day = chat_core::clock::utc_day(now_ms);
         let Some(_active) = inbox.start_contact(&route.scope).await else {
             continue;
         };
@@ -120,7 +119,7 @@ pub async fn check_contacts(
                 &route.person,
                 &route.scope,
                 now_ms,
-                &now.date().to_string(),
+                &contact_day,
                 &config.budget,
                 config.social_contact.pace,
             )

@@ -8,9 +8,7 @@ use chat_core::{inbox::Inbox, inbox::behavior::Progress};
 use kira_capabilities::{ai::runtime::Models, tools::ToolRuntime};
 use std::time::Duration;
 
-fn now_ms() -> i64 {
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
-}
+use chat_core::clock::now_ms;
 
 pub async fn run_intents(inbox: &Inbox, tools: &ToolRuntime, mut models: Models) {
     loop {

@@ -95,7 +95,7 @@ impl Speech {
         }
         let _slot = self.slots.try_acquire().map_err(|_| "tts_busy")?;
         let request = self.request(c, text)?;
-        let day = time::OffsetDateTime::now_utc().date().to_string();
+        let day = chat_core::clock::utc_today();
         if !inbox
             .reserve_speech(&day, c.daily_limit)
             .await

@@ -332,50 +332,42 @@ impl IntoResponse for ApiError {
 type ApiResponse = Result<Json<Value>, ApiError>;
 
 async fn status(State(state): State<AdminState>) -> ApiResponse {
-    let now = time::OffsetDateTime::now_utc();
+    let now_ms = chat_core::clock::now_ms();
     let mut metrics = state
         .inbox
-        .admin_status(&now.date().to_string())
+        .admin_status(&chat_core::clock::utc_day(now_ms))
         .await
         .map_err(ApiError::internal)?;
     let active = state.active.borrow();
     metrics["oldest_pending_age_ms"] = json!(
         metrics["oldest_pending_received_ms"]
             .as_i64()
-            .map(|at| now_ms().saturating_sub(at).max(0))
+            .map(|at| now_ms.saturating_sub(at).max(0))
     );
     metrics["version"] = json!(env!("CARGO_PKG_VERSION"));
     metrics["config_revision"] = json!(&active.1);
     metrics["timezone"] = json!(&active.0.social_contact.timezone);
-    add_budget_limits(&mut metrics["budget"], &active.0, now);
+    add_budget_limits(&mut metrics["budget"], &active.0, now_ms);
     Ok(Json(metrics))
 }
 
 async fn budget(State(state): State<AdminState>) -> ApiResponse {
-    let now = time::OffsetDateTime::now_utc();
+    let now_ms = chat_core::clock::now_ms();
     let mut result = state
         .inbox
-        .admin_budget(&now.date().to_string())
+        .admin_budget(&chat_core::clock::utc_day(now_ms))
         .await
         .map_err(ApiError::internal)?;
-    add_budget_limits(&mut result, &state.active.borrow().0, now);
+    add_budget_limits(&mut result, &state.active.borrow().0, now_ms);
     Ok(Json(result))
 }
 
-fn add_budget_limits(result: &mut Value, config: &Config, now: time::OffsetDateTime) {
+fn add_budget_limits(result: &mut Value, config: &Config, now_ms: i64) {
     result["limit"] = json!(config.budget.total_cloud_calls_per_day);
     result["memory_limit"] = json!(config.memory.semantic_calls_per_day);
     result["observation_limit"] = json!(config.attention.group_observation_calls_per_day);
     result["proactive_limit"] = json!(config.budget.proactive_cloud_calls_per_day);
-    result["reset_at_ms"] = json!(
-        now.date()
-            .next_day()
-            .unwrap()
-            .midnight()
-            .assume_utc()
-            .unix_timestamp()
-            * 1000
-    );
+    result["reset_at_ms"] = json!(chat_core::clock::next_utc_midnight_ms(now_ms));
 }
 
 async fn set_conversation_block(
@@ -540,9 +532,7 @@ async fn record_mutation(inbox: &Inbox, kind: &str, id: Option<i64>, changed: bo
     }
 }
 
-fn now_ms() -> i64 {
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
-}
+use chat_core::clock::now_ms;
 
 async fn forget(State(state): State<AdminState>, Path(id): Path<i64>) -> ApiResponse {
     let changed = state

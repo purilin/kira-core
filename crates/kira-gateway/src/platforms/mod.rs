@@ -85,7 +85,7 @@ impl Session {
     ) -> bool {
         authority.origin == *scope
             && self.authorization.as_ref().is_some_and(|(auth, _)| {
-                auth.revision == authority.revision && auth.standard.contains_key("media.fetch")
+                auth.revision == authority.revision && auth.standard.contains_key(kira_protocol::TOOL_MEDIA_FETCH)
             })
     }
 }
@@ -379,7 +379,7 @@ impl PlatformSessions {
         let sessions = self.sessions.lock().await;
         let session = sessions.get(&scope.client_id)?;
         let auth = &session.authorization.as_ref()?.0;
-        if matches!(tool, "media.fetch" | "message.send" | FILE_UPLOAD) {
+        if matches!(tool, kira_protocol::TOOL_MEDIA_FETCH | kira_protocol::TOOL_MESSAGE_SEND | FILE_UPLOAD) {
             return auth.standard.get(tool).copied();
         }
         session

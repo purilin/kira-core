@@ -380,23 +380,7 @@ impl Config {
             if name == "mcp_url" && endpoint.is_empty() {
                 continue;
             }
-            if endpoint.len() > 1024
-                || endpoint.chars().any(char::is_whitespace)
-                || url::Url::parse(endpoint).ok().is_none_or(|url| {
-                    let local = match url.host() {
-                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                        Some(url::Host::Domain("localhost")) => true,
-                        _ => false,
-                    };
-                    !url.has_host()
-                        || !url.username().is_empty()
-                        || url.password().is_some()
-                        || url.query().is_some()
-                        || url.fragment().is_some()
-                        || !(url.scheme() == "https" || local && url.scheme() == "http")
-                })
-            {
+            if endpoint.len() > 1024 || !super::valid_api_base_url(endpoint, false) {
                 return Err(format!(
                     "tools.{name}: use HTTPS or loopback HTTP without credentials, query or fragment"
                 ));

@@ -94,7 +94,7 @@ impl WebSearch {
         if self.http.is_none() {
             return reject("search_unavailable");
         }
-        let day = time::OffsetDateTime::now_utc().date().to_string();
+        let day = chat_core::clock::utc_today();
         let reservation = match source {
             SearchSource::Action(id) => inbox.reserve_search(id, &day).await,
             SearchSource::Research(job) => inbox.reserve_intent_search(job, &day).await,
@@ -132,7 +132,7 @@ impl WebSearch {
     ) -> Result<serde_json::Value, &'static str> {
         let result = self.request(endpoint, query).await;
         *self.last_check.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-            time::OffsetDateTime::now_utc().unix_timestamp(),
+            chat_core::clock::now_secs(),
             result.as_ref().map(|_| "ok").unwrap_or_else(|code| *code),
         ));
         result

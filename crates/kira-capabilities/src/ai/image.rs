@@ -334,7 +334,7 @@ impl Drawing {
         if edit && !settings.borrow().image_generation.available() {
             return reject("image_generation_disabled");
         }
-        let day = time::OffsetDateTime::now_utc().date().to_string();
+        let day = chat_core::clock::utc_today();
         match inbox
             .reserve_image_generation(action.action_id, &day, config.daily_limit)
             .await

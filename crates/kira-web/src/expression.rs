@@ -21,7 +21,7 @@ async fn status(
     Extension(access): Extension<AdminAccess>,
 ) -> ApiResponse {
     let c = state.active.borrow().0.tts.clone();
-    let day = time::OffsetDateTime::now_utc().date().to_string();
+    let day = chat_core::clock::utc_today();
     let used = state
         .inbox
         .speech_used(&day)

@@ -72,7 +72,7 @@ async fn handle(
         .is_some();
     let mut data = json!({"binding":binding,"saved":saved,"endpoint":endpoint});
     if matches!(service, Service::Transcription) {
-        let day = time::OffsetDateTime::now_utc().date().to_string();
+        let day = chat_core::clock::utc_today();
         let quota_key = kira_capabilities::tools::integrations::transcription_quota_key(&day);
         data["used"] = json!(
             s.inbox

@@ -5,11 +5,7 @@
 //! without 500ms database polling.
 
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::VecDeque, sync::Mutex};
 use tokio::sync::broadcast;
 
 const MAX_EVENTS: usize = 1024;
@@ -63,10 +59,7 @@ impl AdminEventBus {
     }
 
     pub(crate) fn push(&self, kind: &str, object_id: Option<i64>, state: &str) -> i64 {
-        let recorded_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let recorded_ms = crate::clock::now_ms();
         let id = {
             let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
             let id = guard.next_id;

@@ -19,7 +19,7 @@ pub(super) async fn run(
             .and_then(|r| r.ok())
             .ok_or("file_unavailable_or_too_large")?;
     let (ext, mime) = kira_ai::transcription::detect_audio(&file.bytes)?;
-    let day = quota_key(&time::OffsetDateTime::now_utc().date().to_string());
+    let day = quota_key(&chat_core::clock::utc_today());
     if !rt
         .inbox
         .reserve_speech(&day, t.transcription_daily_limit)

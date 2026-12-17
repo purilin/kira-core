@@ -42,14 +42,14 @@ pub async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut models: Models, l
                     retry_delay = 1;
                     // Only the total cap stops interactive work. Don't rebuild
                     // history every 250 ms while all model calls are blocked.
-                    let now = time::OffsetDateTime::now_utc();
+                    let now_ms = chat_core::clock::now_ms();
                     if matches!(
                         inbox
-                            .total_budget_spent(&now.date().to_string(), &config.budget)
+                            .total_budget_spent(&chat_core::clock::utc_day(now_ms), &config.budget)
                             .await,
                         Ok(true)
                     ) {
-                        let until_reset = 86_400 - now.unix_timestamp().rem_euclid(86_400);
+                        let until_reset = 86_400 - (now_ms / 1_000).rem_euclid(86_400);
                         tokio::select! {
                             _ = sleep(Duration::from_secs(until_reset.min(60) as u64)) => {},
                             changed = models.changed() => if changed.is_err() { return; },
@@ -115,7 +115,7 @@ async fn step(
     if proactive_due {
         *last_proactive = Instant::now();
     }
-    let day = time::OffsetDateTime::now_utc().date().to_string();
+    let day = chat_core::clock::utc_today();
     let contact_due = background && config.budget.proactive_cloud_calls_per_day > 0;
     let first = contact_due
         && proactive_due
@@ -156,7 +156,7 @@ async fn step(
 }
 
 pub async fn current_mode(inbox: &Inbox, config: &Config) -> Option<chat_core::inbox::life::Mode> {
-    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let now = chat_core::clock::now_ms();
     inbox
         .life_now(now, &config.social_contact.timezone)
         .await
@@ -172,7 +172,7 @@ async fn allow_observation(inbox: &Inbox, config: &Config, interval: Duration) -
     }
     match current_mode(inbox, config).await {
         Some(Mode::Sleep) => false,
-        Some(Mode::Focus) => (time::OffsetDateTime::now_utc().unix_timestamp() as u64
+        Some(Mode::Focus) => (chat_core::clock::now_secs() as u64
             / interval.as_secs().max(1))
         .is_multiple_of(3),
         _ => true,

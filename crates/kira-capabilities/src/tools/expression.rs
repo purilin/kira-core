@@ -35,7 +35,7 @@ impl ToolRuntime {
         } else if !self.credentials.speech.ready(&config) {
             Some("not_configured")
         } else {
-            let day = time::OffsetDateTime::now_utc().date().to_string();
+            let day = chat_core::clock::utc_today();
             match self.inbox.speech_used(&day).await {
                 Ok(used) if used < config.daily_limit => None,
                 Ok(_) => Some("daily_limit"),

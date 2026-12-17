@@ -130,7 +130,7 @@ impl CatalogProvider for ToolRuntime {
         let (configured, automatic) = {
             let config = self.settings.borrow();
             let now_ms =
-                (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+                chat_core::clock::now_ms();
             if config.budget.proactive_cloud_calls_per_day == 0
                 || !config.social_contact.allows_time(now_ms)
             {
@@ -154,7 +154,7 @@ impl CatalogProvider for ToolRuntime {
         }
         if let Some(suffix) = person.strip_prefix("followup:") {
             let now_ms =
-                (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+                chat_core::clock::now_ms();
             if !matches!(
                 self.inbox.follow_up_available(person, scope, now_ms).await,
                 Ok(true)
@@ -261,7 +261,7 @@ impl CatalogProvider for ToolRuntime {
             if !managed {
                 return true;
             }
-            let Some(minimum) = self.platforms.minimum(scope, "message.send").await else {
+            let Some(minimum) = self.platforms.minimum(scope, chat_core::TOOL_MESSAGE_SEND).await else {
                 return false;
             };
             return self.platforms.role_revision(scope).await.is_some()
@@ -340,7 +340,7 @@ impl CatalogProvider for ToolRuntime {
                         || (revision.is_some()
                             && self
                                 .platforms
-                                .minimum(scope, "media.fetch")
+                                .minimum(scope, chat_core::TOOL_MEDIA_FETCH)
                                 .await
                                 .is_some_and(|min| role >= min)));
                 let files = self.local_allowed(&scope.client_id, role, "workspace.read", direct);

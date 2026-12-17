@@ -155,7 +155,7 @@ pub async fn run() -> AppResult<()> {
                 let revision = inbox
                     .update_guidance(
                         &update,
-                        (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+                        chat_core::clock::now_ms(),
                     )
                     .await
                     .map_err(|err| format!("{err:?}"))?;
@@ -164,7 +164,7 @@ pub async fn run() -> AppResult<()> {
         }
         ["inspect", "status"] => {
             let inbox = bootstrap::open_inbox(&mut paths).await?;
-            let day = time::OffsetDateTime::now_utc().date().to_string();
+            let day = chat_core::clock::utc_today();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&inbox.admin_status(&day).await?)?

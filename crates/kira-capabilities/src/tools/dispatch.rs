@@ -210,7 +210,7 @@ impl ToolRuntime {
         {
             return ActionStatus::RejectedWith(json!({"code":"invalid_tool_call"}));
         }
-        let day = time::OffsetDateTime::now_utc().date().to_string();
+        let day = chat_core::clock::utc_today();
         let config = self.settings.borrow().clone();
         match self.inbox.runtime_status(&day, &config).await {
             Ok(data) => ActionStatus::checked_output(data, &json!({"type":"object"})),

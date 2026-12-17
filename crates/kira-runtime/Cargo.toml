@@ -4,9 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-chat-core = { path = "../chat-core" }
-kira-capabilities = { path = "../kira-capabilities" }
-tokio = { version = "1", features = ["macros", "sync", "time"] }
-futures-util = "0.3"
-time = "0.3"
-tracing = "0.1"
+chat-core.workspace = true
+kira-capabilities.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+futures-util.workspace = true
+tracing.workspace = true

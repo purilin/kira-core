@@ -48,8 +48,7 @@ async fn maintain_once(
     {
         return Ok(false);
     }
-    let now = time::OffsetDateTime::now_utc();
-    let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    let now_ms = chat_core::clock::now_ms();
     if last_prune.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
         inbox
             .clear_chat_waits(
@@ -75,7 +74,7 @@ async fn maintain_once(
                 .await
                 .is_ok_and(|(_, r)| r.enabled && r.autonomous)
             && let Some(mut request) = inbox
-                .claim_planning(now_ms, zone, &now.date().to_string(), &config.budget)
+                .claim_planning(now_ms, zone, &chat_core::clock::utc_day(now_ms), &config.budget)
                 .await
                 .map_err(|e| e.to_string())?
         {
@@ -96,7 +95,7 @@ async fn maintain_once(
                 .complete_planning(
                     request,
                     choices,
-                    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+                    chat_core::clock::now_ms(),
                     zone,
                 )
                 .await
@@ -121,7 +120,7 @@ async fn maintain_once(
         // Model setup failures are reported on reload. Local maintenance still runs.
         return Ok(worked);
     };
-    let day = now.date().to_string();
+    let day = chat_core::clock::utc_day(now_ms);
     if let Some(claim) = inbox
         .claim_semantic_memory(
             now_ms,
@@ -133,7 +132,7 @@ async fn maintain_once(
         .map_err(|e| e.to_string())?
     {
         let result = driver.consolidate_memory(&claim).await;
-        let finished = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let finished = chat_core::clock::now_ms();
         inbox
             .complete_consolidation(claim, finished, result)
             .await

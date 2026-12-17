@@ -38,7 +38,7 @@ pub(super) fn specs() -> [ToolSpec; 2] {
 }
 
 fn now() -> i64 {
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+    chat_core::clock::now_ms()
 }
 
 impl ToolRuntime {
@@ -106,7 +106,7 @@ impl ToolRuntime {
                 excerpt: text.into(),
             };
         }
-        let day = time::OffsetDateTime::now_utc().date().to_string();
+        let day = chat_core::clock::utc_today();
         if job.kind == "research" && job.evidence.is_none() {
             if !cfg.tools.web_search_enabled {
                 return Progress::Pause("search_disabled");

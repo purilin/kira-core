@@ -33,7 +33,7 @@ type ActionRow = (i64, i64, i64, i64, String, Option<i64>, Option<String>);
 fn action_detail((id, turn_id, step, ordinal, status, completed_ms, tool): ActionRow) -> Value {
     json!({
         "id": id, "turn_id": turn_id, "step": step, "ordinal": ordinal, "status": status,
-        "completed_ms": completed_ms, "tool": tool.as_deref().unwrap_or("message.send"),
+        "completed_ms": completed_ms, "tool": tool.as_deref().unwrap_or(kira_protocol::TOOL_MESSAGE_SEND),
     })
 }
 

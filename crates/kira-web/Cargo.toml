@@ -4,20 +4,22 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-chat-core = { path = "../chat-core" }
-kira-gateway = { path = "../kira-gateway" }
-kira-capabilities = { path = "../kira-capabilities" }
-axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["sync", "rt"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-time = "0.3"
-tracing = "0.1"
-subtle = "2"
-toml_edit = "0.25"
-uuid = { version = "1", features = ["v4"] }
-futures-util = "0.3"
-tempfile = "3"
-base64 = "0.22"
-sha2 = "0.10"
-url = "2"
+chat-core.workspace = true
+kira-gateway.workspace = true
+kira-capabilities.workspace = true
+axum = { workspace = true, features = ["ws"] }
+tokio = { workspace = true, features = ["sync", "rt"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+subtle.workspace = true
+toml_edit.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+futures-util.workspace = true
+tempfile.workspace = true
+base64.workspace = true
+sha2.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+kira-protocol.workspace = true

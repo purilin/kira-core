@@ -330,7 +330,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 actor_scope,
                 turn_status: turn_status.then(|| signal_tx.clone()),
                 processing: processing.then_some(signal_tx),
-                message_send: tools.contains("message.send"),
+                message_send: tools.contains(kira_protocol::TOOL_MESSAGE_SEND),
                 reply_media: chat_core::turn::ReplyCapabilities {
                     stickers: message_send.stickers,
                     voice: message_send.voice,
@@ -476,7 +476,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         }
                         (tool, arguments, Some(spec.output_schema.clone()))
                     } else {
-                        if !tools.contains("message.send") {
+                        if !tools.contains(kira_protocol::TOOL_MESSAGE_SEND) {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
                         }
@@ -491,7 +491,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             ticket = Some(issued);
                         }
                         let arguments = message.arguments;
-                        ("message.send", arguments, None)
+                        (kira_protocol::TOOL_MESSAGE_SEND, arguments, None)
                     };
                     let id = action.action_id;
                     if completion.is_closed() { continue; }
