@@ -734,6 +734,7 @@ pub(super) async fn update(
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(ApiError::internal)?;
         temp.write_all(candidate.as_bytes())
             .map_err(ApiError::internal)?;
+        let _ = temp.as_file().set_permissions(metadata.permissions());
         temp.as_file().sync_all().map_err(ApiError::internal)?;
         if std::fs::read_to_string(&path).map_err(ApiError::internal)? != source {
             return Err(stale());

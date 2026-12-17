@@ -252,7 +252,13 @@ impl<'a> Fields<'a> {
                                 patch
                                     .get(key)
                                     .or_else(|| self.0.get(key).map(|field| &field["value"]))
-                                    == Some(&cond["equals"])
+                                    .is_some_and(|actual| {
+                                        actual == &cond["equals"]
+                                            || actual
+                                                .as_f64()
+                                                .zip(cond["equals"].as_f64())
+                                                .is_some_and(|(a, b)| a == b)
+                                    })
                             })
                         })
                 })

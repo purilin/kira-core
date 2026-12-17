@@ -33,17 +33,20 @@ pub async fn run(
         dispatcher::dispatch(&inbox, &tools, settings.clone()),
         dispatcher::dispatch(&inbox, &tools, settings.clone()),
         dispatcher::dispatch(&inbox, &tools, settings.clone()),
-        recover_claims(&inbox),
+        recover_claims(&inbox, settings.clone()),
         intents::run_intents(&inbox, &tools, models.clone()),
         maintenance::maintain(&inbox, models.clone()),
     );
 }
 
-async fn recover_claims(inbox: &Inbox) {
+async fn recover_claims(inbox: &Inbox, mut settings: watch::Receiver<Config>) {
     loop {
         if let Err(reason) = inbox.expire_action_claims().await {
             tracing::warn!(event = "outbox.recovery_failed", %reason);
         }
-        sleep(Duration::from_secs(5)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(5)) => {},
+            changed = settings.changed() => if changed.is_err() { return; },
+        }
     }
 }

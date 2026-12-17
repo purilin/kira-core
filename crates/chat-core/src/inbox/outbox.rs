@@ -233,10 +233,11 @@ impl Inbox {
             return Ok(None);
         }
         let mut txn = self.0.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE actions SET status = 'superseded'
+        let mut settled = sqlx::query("UPDATE actions SET status = 'superseded'
                      WHERE status = 'pending' AND EXISTS (SELECT 1 FROM blocked_contact_claims b WHERE b.event_seq=actions.event_seq)")
             .execute(&mut *txn)
-            .await?;
+            .await?
+            .rows_affected();
         static CANCEL_PENDING: LazyLock<String> = LazyLock::new(|| {
             format!(
             "UPDATE actions AS a SET status = 'superseded'
@@ -247,11 +248,12 @@ impl Inbox {
               ))",
         )
         });
-        sqlx::query(&CANCEL_PENDING)
+        settled += sqlx::query(&CANCEL_PENDING)
             .bind(MAX_PARTS_PER_EVENT as i64)
             .execute(&mut *txn)
-            .await?;
-        sqlx::query(
+            .await?
+            .rows_affected();
+        settled += sqlx::query(
             "UPDATE actions AS a SET status = 'skipped_predecessor'
             WHERE a.status = 'pending' AND json_extract(a.payload, '$.tool') IS NULL AND EXISTS (
                 SELECT 1 FROM actions p WHERE p.event_seq = a.event_seq AND p.step_no = a.step_no
@@ -261,8 +263,9 @@ impl Inbox {
                              AND trim(coalesce(p.payload ->> '$.text',''))=''))",
         )
         .execute(&mut *txn)
-        .await?;
-        sqlx::query(
+        .await?
+        .rows_affected();
+        settled += sqlx::query(
             "UPDATE actions AS a SET status = 'skipped_predecessor'
              WHERE a.status = 'pending' AND json_extract(a.payload, '$.client_id') = 'host:workspace'
                AND json_extract(a.payload, '$.tool') = 'workspace.upload'
@@ -275,7 +278,8 @@ impl Inbox {
                    NOT IN ('succeeded', 'pending', 'in_flight')",
         )
         .execute(&mut *txn)
-        .await?;
+        .await?
+        .rows_affected();
         let legacy =
             attention.legacy_message_delivery == crate::config::LegacyDelivery::Conversational;
         static CLAIM: LazyLock<String> = LazyLock::new(|| {
@@ -322,6 +326,10 @@ impl Inbox {
             })
             .transpose()?;
         txn.commit().await?;
+        if settled > 0 {
+            self.1.turns.notify_one();
+            self.notify_admin("action", None, "superseded");
+        }
         if let Some((_, _, _, ref action, _)) = parsed {
             self.notify_admin("action", Some(action.action_id), "in_flight");
         }

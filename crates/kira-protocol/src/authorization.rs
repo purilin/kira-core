@@ -53,7 +53,9 @@ pub struct Check {
     pub actors: Vec<String>,
     pub target: Scope,
     pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_id: Option<i64>,
 }
 

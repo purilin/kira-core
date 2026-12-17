@@ -85,7 +85,7 @@ impl AdminEventBus {
         let guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
         let latest = guard.latest_id;
         let oldest = guard.events.front().map(|e| e.id);
-        if after >= latest || oldest.is_some_and(|id| after != 0 && after < id - 1) {
+        if after < 0 || after >= latest || oldest.is_some_and(|id| after < id - 1) {
             return ((after != latest).then_some(latest), Vec::new());
         }
         let items = guard

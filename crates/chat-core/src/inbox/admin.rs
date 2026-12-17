@@ -337,6 +337,11 @@ impl Inbox {
                 "until": until,
             }));
         }
+        const MAX_BUCKETS: u128 = 1000;
+        let span = (until as i128 - since as i128) as u128;
+        let min_bucket = span.div_ceil(MAX_BUCKETS);
+        let bucket = (bucket as u128).max(min_bucket).min(i64::MAX as u128) as i64;
+        let bucket_count = span.div_ceil(bucket as u128) as usize;
         let rows: Vec<(i64, String, String, String, String, i64, i64)> = sqlx::query_as(
             "WITH activity AS (
                 SELECT (e.received_ms - ?1) / ?3 AS slot, e.client_id, e.account,
@@ -372,10 +377,10 @@ impl Inbox {
             FROM rooms LEFT JOIN clients ON clients.id = rooms.client_id"
         ).bind(since).bind(until).bind(bucket).bind(scope[0]).bind(scope[1]).bind(scope[2]).bind(selected)
             .fetch_all(&self.0).await?;
-        let mut points: Vec<_> = (0..(until - since) / bucket)
+        let mut points: Vec<_> = (0..bucket_count)
             .map(|i| {
                 json!({
-                    "start_ms":since + i*bucket, "received":0, "sent":0
+                    "start_ms": since.saturating_add((i as i64).saturating_mul(bucket)), "received": 0, "sent": 0
                 })
             })
             .collect();

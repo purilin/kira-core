@@ -343,6 +343,29 @@ impl Drawing {
             Ok(false) => return reject("image_daily_limit"),
             Err(_) => return reject("image_generation_storage"),
         }
+        struct ImageQuotaGuard {
+            inbox: Inbox,
+            action_id: i64,
+            armed: bool,
+        }
+        impl Drop for ImageQuotaGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let inbox = self.inbox.clone();
+                    let action_id = self.action_id;
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = inbox.release_image_generation(action_id).await;
+                        });
+                    }
+                }
+            }
+        }
+        let mut quota_guard = ImageQuotaGuard {
+            inbox: inbox.clone(),
+            action_id: action.action_id,
+            armed: true,
+        };
         let provider = config.provider;
         let name = format!("kira_{}", uuid::Uuid::new_v4().simple());
         let result = tokio::time::timeout(Duration::from_secs(config.timeout_secs), async {
@@ -439,8 +462,10 @@ impl Drawing {
         .await;
         let Ok(Ok(path)) = save_result else {
             let _ = inbox.release_image_generation(action.action_id).await;
+            quota_guard.armed = false;
             return reject("image_save_failed");
         };
+        quota_guard.armed = false;
         tracing::info!(
             event = if edit {
                 "image.edited"

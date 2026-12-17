@@ -136,8 +136,19 @@ impl ConfigWatcher {
         if stamp.is_some() && stamp == self.prompts_checked {
             return;
         }
-        let Ok(content) = fs::read_to_string(prompts_path) else {
-            return;
+        let content = match fs::read_to_string(prompts_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.prompts_last_seen.take().is_some() {
+                    #[cfg(unix)]
+                    {
+                        self.prompts_checked = None;
+                    }
+                    kira_capabilities::ai::reload_prompts(None);
+                }
+                return;
+            }
+            Err(_) => return,
         };
         #[cfg(unix)]
         {

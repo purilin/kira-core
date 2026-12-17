@@ -34,8 +34,9 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
     }
     let initial_source = config_watch::read(&paths.config)?;
     let mut config = config_watch::parse(&paths.config, &initial_source)?;
-    config_watch::apply_prompts(&paths.config, &config);
     paths.apply_config(&config);
+    let logging = Logging::start(&paths.logs, &config.logging)?;
+    config_watch::apply_prompts(&paths.config, &config);
 
     // 2. Storage & safe sandboxed workspace
     let inbox = connect_inbox(&paths).await?;
@@ -47,8 +48,7 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
         .transpose()?
         .map(Arc::new);
 
-    // 3. Logging & network listener
-    let logging = Logging::start(&paths.logs, &config.logging)?;
+    // 3. Network listener
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     println!("listening={}", listener.local_addr()?);
     tracing::info!(
@@ -145,8 +145,9 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
         tokio::select! {
             _ = &mut shutdown => {
                 let _ = shutdown_tx.send(true);
+                drop(updates);
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    let _ = tokio::join!(server, admin_server);
+                    let _ = tokio::join!(server, admin_server, worker);
                 })
                 .await;
                 return Ok(());

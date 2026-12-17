@@ -340,7 +340,7 @@ async fn resolve_focus(
         .arguments
         .as_ref()
         .and_then(|args| serde_json::from_value::<FocusRequest>(args.clone()).ok())
-        .filter(|request| request.query.len() <= 256)
+        .filter(|request| request.query.len() <= 256 && request.seconds <= 86_400)
     else {
         return Ok(Effect::Failed("invalid_arguments"));
     };

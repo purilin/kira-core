@@ -47,7 +47,15 @@ pub async fn run_intents(inbox: &Inbox, tools: &ToolRuntime, mut models: Models)
             }
         };
         let progress = tokio::select! {
-            _ = models.changed() => Progress::Defer("busy"),
+            _ = async {
+                loop {
+                    if models.changed().await.is_err()
+                        || !models.borrow().config.tools.background_tasks
+                    {
+                        break;
+                    }
+                }
+            } => Progress::Defer("busy"),
             r = tokio::time::timeout(Duration::from_secs(120), tools.execute_intent_step(&mut job, &active)) => {
                 r.unwrap_or(Progress::Retry("timeout"))
             }

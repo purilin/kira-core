@@ -19,6 +19,7 @@ use tokio::process::Command;
 
 const TOOL_INSTRUCTION: &str = r#"Return a single JSON object of the form {"text":"","calls":[]}. If you decide to send a chat reply and message_send is available, put the actual reply in a message_send call, for example {"text":"","calls":[{"name":"message_send","arguments":{"text":"your reply"}}]}. Use one call per message, even for a single ordinary reply. For silence, leave text and calls empty. Use other offered tools with their exact names and declared arguments. Wait for their real results when they are needed to answer. Leave text empty when requesting tools. Never invoke native Antigravity/ACP function or tool calls (including tools_find or generate_image); express every Kira tool call strictly inside the JSON "calls" array as plain text. Use no Markdown around the object."#;
 const NATIVE_TOOL_RETRY_NOTE: &str = r#"Your previous attempt invoked a native Antigravity/ACP tool, which is disabled and rejected. Do NOT invoke any native tool calls (including tools_find or generate_image). Output ONLY a single plain-text JSON object of the form {"text":"","calls":[...]} with any Kira tool calls inside the "calls" array."#;
+const NATIVE_TOOL_RETRY_NOTE_PLAIN: &str = "Your previous attempt invoked a native Antigravity/ACP tool, which is disabled and rejected. Do NOT invoke any native tool calls. Respond directly in plain text following the original instructions.";
 const TIMEOUT: Duration = Duration::from_secs(90);
 
 struct Process {
@@ -272,7 +273,11 @@ impl GoogleAcp {
                     model = %self.model
                 );
                 let mut retry_prompt = prompt;
-                retry_prompt.push(text_part(NATIVE_TOOL_RETRY_NOTE));
+                retry_prompt.push(text_part(if request.tools.is_empty() {
+                    NATIVE_TOOL_RETRY_NOTE_PLAIN
+                } else {
+                    NATIVE_TOOL_RETRY_NOTE
+                }));
                 self.prompt_once(instructions, retry_prompt).await?
             }
             Err(err) => return Err(err),
@@ -673,6 +678,8 @@ pub(super) async fn discover_models(
         let mut child = client
             .command(workspace.path())
             .arg("models")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
@@ -690,8 +697,11 @@ pub(super) async fn discover_models(
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| "agy_unavailable")?;
-        if bytes.len() > 128 * 1024 || !child.wait().await.map_err(|_| "agy_unavailable")?.success()
-        {
+        if bytes.len() > 128 * 1024 {
+            let _ = child.kill().await;
+            return Err("agy_models_failed");
+        }
+        if !child.wait().await.map_err(|_| "agy_unavailable")?.success() {
             return Err("agy_models_failed");
         }
         let output = String::from_utf8(bytes).map_err(|_| "agy_models_failed")?;

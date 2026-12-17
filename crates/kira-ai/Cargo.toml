@@ -14,7 +14,7 @@ serde_json.workspace = true
 toml.workspace = true
 tempfile.workspace = true
 rustix = { workspace = true, features = ["fs", "pty", "termios"] }
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 

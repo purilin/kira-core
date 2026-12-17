@@ -265,7 +265,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if capabilities.len() > 64
         || capabilities.iter().any(|spec| {
             !spec.is_valid()
-                || matches!(spec.id.as_str(), TOOL_MESSAGE_SEND | FILE_UPLOAD)
+                || matches!(spec.id.as_str(), TOOL_MESSAGE_SEND | FILE_UPLOAD | kira_protocol::TOOL_MEDIA_FETCH)
                 || available.insert(spec.id.clone(), spec.clone()).is_some()
         })
     {

@@ -6,7 +6,14 @@ impl ToolRuntime {
         if !matches!(
             self.inbox.conversation_blocked(&action.target()).await,
             Ok(false)
-        ) {
+        ) || (action.origin.as_ref().is_some_and(|origin| origin != &action.target())
+            && !matches!(
+                self.inbox
+                    .conversation_blocked(action.origin.as_ref().unwrap())
+                    .await,
+                Ok(false)
+            ))
+        {
             return ActionStatus::RejectedWith(json!({"code":"conversation_blocked"}));
         }
         if action.client_id == GLOBAL_MEMORY_TARGET {

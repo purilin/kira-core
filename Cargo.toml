@@ -30,7 +30,7 @@ dirs = "6"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 jiff = "0.2"
-reqwest = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rig-core = { version = "=0.47.1", features = ["reqwest"] }
 rustix = "1"
 scraper = { version = "0.24", default-features = false }

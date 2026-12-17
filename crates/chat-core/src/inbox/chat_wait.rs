@@ -159,9 +159,15 @@ impl Inbox {
         else {
             return Ok(None);
         };
-        if Self::has_invalid_memory(&mut tx, turn).await?
-            || !Self::reserve_cloud_call_on(&mut tx, day, true, budget).await?
-        {
+        if Self::has_invalid_memory(&mut tx, turn).await? {
+            sqlx::query("DELETE FROM chat_waits WHERE anchor = ?1")
+                .bind(anchor)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        if !Self::reserve_cloud_call_on(&mut tx, day, true, budget).await? {
             return Ok(None);
         }
         let scope = Scope {

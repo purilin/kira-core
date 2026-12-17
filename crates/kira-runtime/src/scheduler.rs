@@ -81,6 +81,12 @@ pub async fn run_turns(inbox: &Inbox, tools: &ToolRuntime, mut models: Models, l
                     continue;
                 }
             }
+        } else {
+            drop(active);
+            if models.changed().await.is_err() {
+                return;
+            }
+            continue;
         }
         let reassess = if inbox.has_interactive_work().await.unwrap_or(true) {
             Duration::from_millis(250)

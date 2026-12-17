@@ -146,6 +146,15 @@ impl Remote<'_> {
             req
         }
     }
+
+    fn delete(&self) -> reqwest::RequestBuilder {
+        let req = self.http.delete(self.url);
+        if let Some(key) = &self.key {
+            req.bearer_auth(key)
+        } else {
+            req
+        }
+    }
 }
 
 async fn bounded(mut r: reqwest::Response) -> Result<Value> {

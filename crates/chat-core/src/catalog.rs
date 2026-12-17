@@ -452,7 +452,7 @@ pub(crate) fn attention_tool(background_group: bool) -> OfferedTool {
         schema: serde_json::json!({"type":"object","properties":{
             "query":{"type":"string","maxLength":256},
             "target":{"type":"object","properties":{"client_id":{"type":"string"},"account":{"type":"string"},"conversation":{"type":"string"}},"required":["client_id","account","conversation"],"additionalProperties":false},
-            "seconds":{"type":"integer","minimum":0,"maximum":u32::MAX}
+            "seconds":{"type":"integer","minimum":0,"maximum":86400}
         },"required":["seconds"],"additionalProperties":false}),
     }
 }

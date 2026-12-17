@@ -104,8 +104,45 @@ impl WebSearch {
             Ok(false) => return reject("search_limit"),
             Err(_) => return reject("search_storage"),
         }
+        enum OwnedSource {
+            Action(i64),
+            Research(i64, i64),
+        }
+        struct SearchQuotaGuard {
+            inbox: chat_core::inbox::Inbox,
+            source: Option<OwnedSource>,
+        }
+        impl Drop for SearchQuotaGuard {
+            fn drop(&mut self) {
+                if let Some(source) = self.source.take() {
+                    let inbox = self.inbox.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            match source {
+                                OwnedSource::Action(id) => {
+                                    let _ = inbox.release_search(id).await;
+                                }
+                                OwnedSource::Research(id, rev) => {
+                                    let _ = inbox.release_intent_search_key(id, rev).await;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        let mut guard = SearchQuotaGuard {
+            inbox: inbox.clone(),
+            source: Some(match source {
+                SearchSource::Action(id) => OwnedSource::Action(id),
+                SearchSource::Research(job) => OwnedSource::Research(job.id, job.revision),
+            }),
+        };
         let data = match self.checked_request(ENDPOINT, query).await {
-            Ok(data) => data,
+            Ok(data) => {
+                guard.source = None;
+                data
+            }
             Err(code) => {
                 match source {
                     SearchSource::Action(id) => {
@@ -115,6 +152,7 @@ impl WebSearch {
                         let _ = inbox.release_intent_search(job).await;
                     }
                 }
+                guard.source = None;
                 return reject(code);
             }
         };

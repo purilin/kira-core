@@ -342,6 +342,7 @@ impl PlatformSessions {
             .lock()
             .await
             .get(&origin.client_id)
+            .filter(|session| session.accounts.contains(&origin.account))
             .and_then(|session| session.authorization.as_ref())
             .is_some_and(|(auth, _)| auth.routes.contains(target))
     }
@@ -351,6 +352,7 @@ impl PlatformSessions {
             .lock()
             .await
             .get(&scope.client_id)
+            .filter(|session| session.accounts.contains(&scope.account))
             .and_then(|session| session.authorization.as_ref())
             .is_some_and(|(auth, _)| auth.conversation_results.iter().any(|id| id == operation))
     }
@@ -378,6 +380,7 @@ impl PlatformSessions {
     ) -> Option<chat_core::permissions::Role> {
         let sessions = self.sessions.lock().await;
         let session = sessions.get(&scope.client_id)?;
+        session.accounts.contains(&scope.account).then_some(())?;
         let auth = &session.authorization.as_ref()?.0;
         if matches!(tool, kira_protocol::TOOL_MEDIA_FETCH | kira_protocol::TOOL_MESSAGE_SEND | FILE_UPLOAD) {
             return auth.standard.get(tool).copied();

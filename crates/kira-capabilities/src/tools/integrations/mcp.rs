@@ -138,7 +138,7 @@ impl Session<'_> {
                     continue;
                 };
                 if !t.mcp_tools.iter().any(|a| a == n)
-                    || spec["annotations"]["readOnlyHint"] == false
+                    || spec["annotations"]["readOnlyHint"] != true
                     || spec["annotations"]["destructiveHint"] == true
                 {
                     continue;
@@ -198,7 +198,7 @@ pub(super) async fn run(remote: &Remote<'_>, t: &Tools, tool: &str, args: &Value
     };
     let result = session.perform(t, tool, args).await;
     if session.id.is_some() {
-        let req = session.headers(remote.http.delete(remote.url));
+        let req = session.headers(remote.delete());
         let _ = tokio::time::timeout(Duration::from_millis(800), req.send()).await;
     }
     result
