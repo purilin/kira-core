@@ -67,19 +67,15 @@ impl ImageGeneration {
                 ));
             }
         }
-        if self.base_url.as_deref().is_some_and(|url| {
-            url.len() > 2048
-                || url.chars().any(char::is_whitespace)
-                || url::Url::parse(url).ok().is_none_or(|parsed| {
-                    !matches!(parsed.scheme(), "http" | "https")
-                        || parsed.host().is_none()
-                        || !parsed.username().is_empty()
-                        || parsed.password().is_some()
-                        || parsed.query().is_some()
-                        || parsed.fragment().is_some()
-                })
-        }) {
-            return Err("image_generation.base_url: expected an HTTP(S) API base URL without credentials, query or fragment".into());
+        if self
+            .base_url
+            .as_deref()
+            .is_some_and(|url| !super::valid_api_base_url(url))
+        {
+            return Err(
+                "image_generation.base_url: use HTTPS or a loopback HTTP endpoint without credentials or query"
+                    .into(),
+            );
         }
         Ok(())
     }

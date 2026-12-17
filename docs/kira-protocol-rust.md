@@ -271,11 +271,13 @@ async fn handle_server_frame(frame: ServerFrame) {
             let _ = status;
         }
         ServerFrame::ConfigGet { request_id, account } => {
-            // 构造 ConfigSnapshot 并通过 ClientFrame::ConfigResult { request_id, result } 返回
+            // 构造 ConfigGetResult::ok(ConfigSnapshot { revision, groups })
+            // 并序列化为 Value 通过 ClientFrame::ConfigResult { request_id, result } 返回
             let _ = (request_id, account);
         }
         ServerFrame::ConfigPatch { request_id, account, revision, changes } => {
-            // 校验 revision 与 changes，应用后通过 ClientFrame::ConfigResult 返回新快照或错误
+            // 校验 revision 与 changes，成功返回 ConfigPatchResult::ok(new_rev)，
+            // 失败返回 ConfigErrorResult::new("stale_config" | "invalid_value", msg)
             let _ = (request_id, account, revision, changes);
         }
     }
@@ -299,6 +301,6 @@ cargo check --all-targets
 ## 6. 实现注意事项
 
 - **保活与超时**：`chatd` 每 15 秒发送 WebSocket `Ping`，连续 60 秒无任何入站帧或单次写入超过 5 秒会断开连接。
-- **文件下载认证**：`message.send` 的 `voice`/`sticker` 和 `file.upload` 里的 `download_path`（`/v1/files/{id}`）是一次性/短时票据，下载时必须携带同一适配器的 `Authorization: Bearer <token>`，且必须在动作超时前拉取完毕。
+- **文件下载认证**：`message.send` 的 `voice`/`sticker` 和 `file.upload` 里的 `download_path`（`/v1/files/{id}`）是短时会话票据（动作结束、过期或连接被替换前可重试下载），下载时必须携带同一适配器的 `Authorization: Bearer <token>`，且必须在动作超时前拉取完毕。
 - **`action_id` 幂等**：网络闪断时同一个动作不会自动重发，但适配器侧仍建议按 `action_id` 去重。
 - **二进制媒体分片**：务必使用 `kira_protocol::encode_media_chunk(request_id, chunk_index, slice)`，分片序号从 `0` 连续递增，单片不超过 `MAX_CHUNK_BYTES`（256 KiB）。

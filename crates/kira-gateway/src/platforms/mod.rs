@@ -251,11 +251,13 @@ impl PlatformSessions {
         .ok()
     }
 
-    pub async fn remove_if_current(&self, client: &str, id: Uuid) {
+    pub async fn remove_if_current(&self, client: &str, id: Uuid) -> bool {
         let mut sessions = self.sessions.lock().await;
         if sessions.get(client).is_some_and(|session| session.id == id) {
             sessions.remove(client);
+            return true;
         }
+        false
     }
 
     pub async fn available(

@@ -42,8 +42,8 @@ pub fn initialize(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-pub fn apply_prompts(config_path: &Path, config: &Config) {
-    let resolved = config.persona.prompts_file.as_ref().map(|file| {
+pub fn resolve_prompts_path(config_path: &Path, config: &Config) -> Option<PathBuf> {
+    config.persona.prompts_file.as_ref().map(|file| {
         if file.is_absolute() {
             file.clone()
         } else {
@@ -52,7 +52,11 @@ pub fn apply_prompts(config_path: &Path, config: &Config) {
                 .unwrap_or_else(|| Path::new("."))
                 .join(file)
         }
-    });
+    })
+}
+
+pub fn apply_prompts(config_path: &Path, config: &Config) {
+    let resolved = resolve_prompts_path(config_path, config);
     kira_capabilities::ai::reload_prompts(resolved.as_deref());
 }
 
@@ -89,16 +93,66 @@ pub struct ConfigWatcher {
     last_seen: String,
     #[cfg(unix)]
     checked: Option<ConfigStamp>,
+    prompts_path: Option<PathBuf>,
+    prompts_last_seen: Option<String>,
+    #[cfg(unix)]
+    prompts_checked: Option<ConfigStamp>,
 }
 
 impl ConfigWatcher {
-    pub fn new(path: PathBuf, initial_source: String) -> Self {
+    pub fn new(path: PathBuf, initial_source: String, initial_config: &Config) -> Self {
+        let prompts_path = resolve_prompts_path(&path, initial_config);
+        #[cfg(unix)]
+        let prompts_checked = prompts_path.as_deref().and_then(config_stamp);
+        let prompts_last_seen = prompts_path.as_deref().and_then(|p| fs::read_to_string(p).ok());
         Self {
             path,
             last_seen: initial_source,
             #[cfg(unix)]
             checked: None,
+            prompts_path,
+            prompts_last_seen,
+            #[cfg(unix)]
+            prompts_checked,
         }
+    }
+
+    fn poll_prompts(&mut self, config: &Config) {
+        let resolved = resolve_prompts_path(&self.path, config);
+        if resolved != self.prompts_path {
+            self.prompts_path = resolved;
+            self.prompts_last_seen = None;
+            #[cfg(unix)]
+            {
+                self.prompts_checked = None;
+            }
+        }
+        let Some(ref prompts_path) = self.prompts_path else {
+            return;
+        };
+        #[cfg(unix)]
+        let stamp = config_stamp(prompts_path);
+        #[cfg(unix)]
+        if stamp.is_some() && stamp == self.prompts_checked {
+            return;
+        }
+        let Ok(content) = fs::read_to_string(prompts_path) else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            self.prompts_checked = stamp;
+        }
+        if self.prompts_last_seen.as_deref() == Some(content.as_str()) {
+            return;
+        }
+        self.prompts_last_seen = Some(content);
+        kira_capabilities::ai::reload_prompts(Some(prompts_path.as_path()));
+        tracing::info!(
+            event = "prompts.reloaded",
+            prompts_path = %prompts_path.display(),
+            "prompts file reloaded"
+        );
     }
 
     pub fn poll(
@@ -110,54 +164,71 @@ impl ConfigWatcher {
         updates: &watch::Sender<Config>,
         active_updates: &watch::Sender<(Config, String)>,
     ) -> AppResult<()> {
+        let mut config_changed = false;
         #[cfg(unix)]
         let stamp = config_stamp(&self.path);
         #[cfg(unix)]
-        if stamp.is_some() && stamp == self.checked {
-            return Ok(());
-        }
-        let Ok(source) = read(&self.path) else {
-            return Ok(());
-        };
-        #[cfg(unix)]
-        {
-            self.checked = stamp;
-        }
-        if source == self.last_seen {
-            return Ok(());
-        }
-        self.last_seen = source;
-        match parse(&self.path, &self.last_seen) {
-            Ok(candidate) if requires_restart(config, &candidate) => {
-                tracing::warn!(
-                    event = "config.pending_restart",
-                    config_path = %self.path.display(),
-                    model_images = config.model.images_enabled(),
-                    requested_model_images = candidate.model.images_enabled(),
-                    "configuration requires restart"
-                );
-            }
-            Ok(candidate) => {
-                logging.update_level(&candidate.logging.level)?;
-                apply_prompts(&self.path, &candidate);
-                *config = candidate;
-                let _ = updates.send(config.clone());
-                let _ = active_updates.send((config.clone(), digest(&self.last_seen)));
-                tracing::info!(
-                    event = "config.effective",
-                    effective = %effective(paths, config, &self.last_seen, credentials.search().is_some())
-                );
-                tracing::info!(
-                    event = "config.reloaded",
-                    config_path = %self.path.display(),
-                    model_images = config.model.images_enabled(),
-                    "configuration reloaded"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(event = "config.rejected", reason = %error, "configuration rejected")
+        let skip_config = stamp.is_some() && stamp == self.checked;
+        #[cfg(not(unix))]
+        let skip_config = false;
+
+        if !skip_config {
+            if let Ok(source) = read(&self.path) {
+                #[cfg(unix)]
+                {
+                    self.checked = stamp;
+                }
+                if source != self.last_seen {
+                    self.last_seen = source;
+                    config_changed = true;
+                }
             }
         }
+
+        if config_changed {
+            match parse(&self.path, &self.last_seen) {
+                Ok(candidate) if requires_restart(config, &candidate) => {
+                    tracing::warn!(
+                        event = "config.pending_restart",
+                        config_path = %self.path.display(),
+                        model_images = config.model.images_enabled(),
+                        requested_model_images = candidate.model.images_enabled(),
+                        "configuration requires restart"
+                    );
+                }
+                Ok(candidate) => {
+                    logging.update_level(&candidate.logging.level)?;
+                    apply_prompts(&self.path, &candidate);
+                    self.prompts_path = resolve_prompts_path(&self.path, &candidate);
+                    #[cfg(unix)]
+                    {
+                        self.prompts_checked = self.prompts_path.as_deref().and_then(config_stamp);
+                    }
+                    self.prompts_last_seen = self
+                        .prompts_path
+                        .as_deref()
+                        .and_then(|p| fs::read_to_string(p).ok());
+                    *config = candidate;
+                    let _ = updates.send(config.clone());
+                    let _ = active_updates.send((config.clone(), digest(&self.last_seen)));
+                    tracing::info!(
+                        event = "config.effective",
+                        effective = %effective(paths, config, &self.last_seen, credentials.search().is_some())
+                    );
+                    tracing::info!(
+                        event = "config.reloaded",
+                        config_path = %self.path.display(),
+                        model_images = config.model.images_enabled(),
+                        "configuration reloaded"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(event = "config.rejected", reason = %error, "configuration rejected")
+                }
+            }
+        }
+
+        self.poll_prompts(config);
         Ok(())
     }
 }

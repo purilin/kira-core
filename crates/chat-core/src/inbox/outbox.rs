@@ -189,7 +189,9 @@ impl Inbox {
                 .bind(trigger.seq).bind(jiff::Timestamp::now().as_millisecond()+300_000).execute(&mut *txn).await?;
         }
         txn.commit().await?;
+        self.notify_admin("turn", Some(trigger.seq), outcome);
         if recorded {
+            self.notify_admin("action", None, "pending");
             self.1.outbox.notify_one();
         }
         Ok(outcome)
@@ -313,12 +315,15 @@ impl Inbox {
             .await?;
         let parsed = row
             .map(|(turn_id, step, ordinal, payload, person)| {
-                serde_json::from_str(&payload)
+                serde_json::from_str::<Action>(&payload)
                     .map(|action| (turn_id, step, ordinal, action, person))
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))
             })
             .transpose()?;
         txn.commit().await?;
+        if let Some((_, _, _, ref action, _)) = parsed {
+            self.notify_admin("action", Some(action.action_id), "in_flight");
+        }
         Ok(parsed)
     }
 
@@ -436,6 +441,7 @@ impl Inbox {
             match written {
                 Ok(result) => {
                     if result.rows_affected() > 0 {
+                        self.notify_admin("action", Some(id), status.as_str());
                         self.1.turns.notify_one();
                         self.1.outbox.notify_one();
                     } else {
@@ -484,6 +490,9 @@ impl Inbox {
             .bind(serde_json::json!(abandoned).to_string()).execute(&mut *txn).await?.rows_affected();
         txn.commit().await?;
         if count > 0 {
+            for id in abandoned {
+                self.notify_admin("action", Some(id), "unknown");
+            }
             tracing::warn!(event = "outbox.claims_expired", count);
             self.1.turns.notify_one();
             self.1.outbox.notify_one();

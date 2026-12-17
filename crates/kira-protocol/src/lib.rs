@@ -26,8 +26,8 @@ pub const TOOL_MEDIA_FETCH: &str = "media.fetch";
 
 pub use adapter_config::{
     ADAPTER_CONFIG_LIMIT_BYTES, ADAPTER_CONFIG_VERSION, AdapterConfigDeclaration,
-    AdapterConfigScope, ConfigChoice, ConfigColumn, ConfigField, ConfigFieldType, ConfigReload,
-    ConfigSnapshot,
+    AdapterConfigScope, ConfigChoice, ConfigColumn, ConfigError, ConfigErrorResult, ConfigField,
+    ConfigFieldType, ConfigGetResult, ConfigGroup, ConfigPatchResult, ConfigReload, ConfigSnapshot,
 };
 pub use authorization::{
     AUTHORIZATION_VERSION, ActionAuthorization, Authorization, AuthorizationAck, Check, Decision,

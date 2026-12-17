@@ -102,19 +102,11 @@ impl Tts {
                 return Err("tts: invalid model or voice ID".into());
             }
         }
-        if self.base_url.as_deref().is_some_and(|v| {
-            v.len() > 2048
-                || v.chars().any(char::is_whitespace)
-                || url::Url::parse(v).ok().is_none_or(|u| {
-                    let local = matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
-                    !(u.scheme() == "https" || (u.scheme() == "http" && local))
-                        || u.host().is_none()
-                        || !u.username().is_empty()
-                        || u.password().is_some()
-                        || u.query().is_some()
-                        || u.fragment().is_some()
-                })
-        }) {
+        if self
+            .base_url
+            .as_deref()
+            .is_some_and(|v| !super::valid_api_base_url(v))
+        {
             return Err(
                 "tts.base_url: use HTTPS or a loopback HTTP endpoint without credentials or query"
                     .into(),

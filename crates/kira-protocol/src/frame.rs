@@ -123,6 +123,7 @@ impl Hello {
 pub struct HelloAck {
     pub version: u32,
     pub client_id: String,
+    #[serde(default)]
     pub actor_scope: ActorScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_config: Option<AdapterConfigDeclaration>,
@@ -482,5 +483,18 @@ mod contract_tests {
         assert_eq!(decode_media_chunk(&frame), Some((id, Some((3, b"hello".as_slice())))));
         assert_eq!(decode_media_chunk(&frame[..16]), Some((id, None)));
         assert_eq!(decode_media_chunk(&frame[..15]), None);
+    }
+
+    #[test]
+    fn hello_ack_defaults_actor_scope_when_omitted() {
+        let raw = r#"{"type":"hello_ack","version":1,"client_id":"client-a","message_send":{"parts":true,"reply":true}}"#;
+        let frame: ServerFrame = serde_json::from_str(raw).unwrap();
+        match frame {
+            ServerFrame::HelloAck(ack) => {
+                assert_eq!(ack.client_id, "client-a");
+                assert_eq!(ack.actor_scope, ActorScope::default());
+            }
+            other => panic!("expected HelloAck, got {other:?}"),
+        }
     }
 }

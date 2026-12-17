@@ -328,6 +328,15 @@ impl Inbox {
         scope: [Option<&str>; 3],
         selected: Option<i64>,
     ) -> Result<Value, sqlx::Error> {
+        if bucket <= 0 || until <= since {
+            return Ok(json!({
+                "points": [],
+                "conversations": [],
+                "bucket_ms": bucket,
+                "since": since,
+                "until": until,
+            }));
+        }
         let rows: Vec<(i64, String, String, String, String, i64, i64)> = sqlx::query_as(
             "WITH activity AS (
                 SELECT (e.received_ms - ?1) / ?3 AS slot, e.client_id, e.account,

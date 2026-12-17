@@ -640,6 +640,7 @@ where
         committed_inputs,
         refreshed,
     } = turn;
+    let mut budget_exhausted = false;
     for (number, exchange) in exchanges.iter_mut().enumerate() {
         catalog_for
             .filter_results(pending.seq, number as i64, &mut exchange.results)
@@ -807,6 +808,7 @@ where
             if attempts == 0 {
                 return Ok(Some(TurnOutcome::BudgetExhausted));
             }
+            budget_exhausted = true;
             break;
         }
         if attempts > 0 {
@@ -1117,6 +1119,8 @@ where
     }
     let outcome = if sent {
         TurnOutcome::ActionRecorded
+    } else if budget_exhausted {
+        TurnOutcome::BudgetExhausted
     } else {
         TurnOutcome::Silent
     };

@@ -52,7 +52,9 @@ async fn credentials(
         return Err(ApiError::new(StatusCode::CONFLICT, "stale_config"));
     }
     let key = input.api_key.trim();
-    if !key.is_empty() && !crate::credentials::valid_key(key) {
+    if (!input.api_key.is_empty() && key.is_empty())
+        || (!key.is_empty() && !crate::credentials::valid_key(key))
+    {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_api_key"));
     }
     state

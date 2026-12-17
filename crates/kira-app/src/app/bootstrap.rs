@@ -100,9 +100,17 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
         }
         None => None,
     };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut admin_shutdown = shutdown_rx.clone();
     let admin_server = async move {
         match admin {
-            Some((listener, router)) => axum::serve(listener, router).await,
+            Some((listener, router)) => {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = admin_shutdown.wait_for(|&v| v).await;
+                    })
+                    .await
+            }
             None => std::future::pending().await,
         }
     };
@@ -112,22 +120,34 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
     let worker = worker::run(inbox, tools, settings, credentials.clone());
     tokio::pin!(worker);
 
+    let mut server_shutdown = shutdown_rx;
     let server = async move {
         axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
+            .with_graceful_shutdown(async move {
+                let _ = server_shutdown.wait_for(|&v| v).await;
             })
             .await
     };
     tokio::pin!(server);
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     // 6. Main supervision loop + config hot-reload watcher (1s tick for low-power hosts)
-    let mut watcher = ConfigWatcher::new(paths.config.clone(), initial_source);
+    let mut watcher = ConfigWatcher::new(paths.config.clone(), initial_source, &config);
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = &mut shutdown => {
+                let _ = shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    let _ = server.await;
+                })
+                .await;
+                return Ok(());
+            }
             result = &mut server => return Ok(result?),
             result = &mut admin_server => return Ok(result?),
             _ = &mut worker => return Err("model worker stopped".into()),
@@ -143,5 +163,27 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
         ) {
             tracing::warn!(event = "config.reload_failed", %error);
         }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut sig) = terminate {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

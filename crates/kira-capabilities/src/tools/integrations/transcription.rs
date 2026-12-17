@@ -28,6 +28,27 @@ pub(super) async fn run(
     {
         return Err("transcription_limit");
     }
+    struct SpeechQuotaGuard {
+        inbox: chat_core::inbox::Inbox,
+        day: String,
+        armed: bool,
+    }
+    impl Drop for SpeechQuotaGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let inbox = self.inbox.clone();
+                let day = std::mem::take(&mut self.day);
+                tokio::spawn(async move {
+                    let _ = inbox.release_speech(&day).await;
+                });
+            }
+        }
+    }
+    let mut guard = SpeechQuotaGuard {
+        inbox: rt.inbox.clone(),
+        day: day.clone(),
+        armed: true,
+    };
     let result = kira_ai::transcription::transcribe(
         &remote.http,
         remote.url,
@@ -39,7 +60,10 @@ pub(super) async fn run(
     )
     .await
     .map(|text| excerpt(&text));
-    if result.is_err() {
+    if result.is_ok() {
+        guard.armed = false;
+    } else {
+        guard.armed = false;
         let _ = rt.inbox.release_speech(&day).await;
     }
     result

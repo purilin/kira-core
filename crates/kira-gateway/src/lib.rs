@@ -419,6 +419,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 }
                 request = authorization_rx.recv(), if roles => {
                     if let Some(query) = request {
+                        checks.retain(|_, sender| !sender.is_closed());
                         if query.reply.is_closed() || checks.len() >= 32 { continue; }
                         if !send_frame(
                             &mut socket,
@@ -532,6 +533,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     if dispatch.completion.is_closed() || dispatch.deadline <= tokio::time::Instant::now() {
                         continue;
                     }
+                    uploads.retain(|_, upload| !upload.completion.is_closed());
                     if uploads.len() >= MAX_IMAGES_PER_TURN
                         || !accounts.contains(&dispatch.request.scope.account)
                         || !gateway.verify_client(&client, &digest).await
@@ -642,8 +644,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             }
         }
     }
-    gateway.auth_cache.invalidate(&client);
-    gateway.platforms.remove_if_current(&client, session).await;
+    if gateway.platforms.remove_if_current(&client, session).await {
+        gateway.auth_cache.invalidate(&client);
+    }
 }
 
 fn fail_upload(uploads: &mut HashMap<Uuid, Upload>, request_id: Uuid, reason: ImageStatus) {

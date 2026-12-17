@@ -457,6 +457,17 @@ impl Config {
         }
         if config
             .model
+            .base_url
+            .as_deref()
+            .is_some_and(|url| !super::valid_api_base_url(url))
+        {
+            return Err(
+                "model.base_url: use HTTPS or a loopback HTTP endpoint without credentials or query"
+                    .into(),
+            );
+        }
+        if config
+            .model
             .acp_thinking_level
             .as_deref()
             .is_some_and(|level| !valid_acp_thinking_level(level))

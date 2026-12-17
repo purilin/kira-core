@@ -212,6 +212,8 @@ async fn request(url: &Url, accept: &str) -> Result<reqwest::Response, &'static 
     let client = reqwest::Client::builder()
         .no_proxy()
         .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
         .resolve_to_addrs(host, &addresses)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
