@@ -11,7 +11,7 @@ pub struct Scope {
 }
 
 /// How actor IDs are scoped for an adapter's accounts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorScope {
     /// Actor IDs are only meaningful within a single conversation.

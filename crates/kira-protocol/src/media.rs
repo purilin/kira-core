@@ -14,7 +14,7 @@ pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Supported model image MIME types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ImageMime {
     #[serde(rename = "image/png")]
     Png,
@@ -104,7 +104,7 @@ pub struct MediaRequestFrame {
 }
 
 /// Standard error codes reported by an adapter in `media.error`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaErrorCode {
     Expired,

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 pub const AUTHORIZATION_VERSION: u8 = 1;
 
 /// Ordered privilege level reported by a platform adapter.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     #[default]
