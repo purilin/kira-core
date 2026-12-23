@@ -87,7 +87,11 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         ),
         (
             crate::catalog::ATTACHMENT_SAVE,
-            " attachment_save: incoming files.",
+            " attachment_save: incoming files or stickers.",
+        ),
+        (
+            "workspace_save_sticker",
+            " workspace_save_sticker: save a workspace or generated image as a reusable sticker.",
         ),
         (
             crate::catalog::IMAGE_GENERATE,
@@ -145,7 +149,8 @@ fn relevant(name: &str, query: &str) -> bool {
         "intent_read" => &["任务", "进度", "研究结果", "挂念", "订阅"],
         "intent_manage" => &["任务", "订阅", "有空", "研究", "稍后", "监听", "后台"],
         "history_search" => &["聊天记录", "历史"],
-        "attachment_save" => &["附件", "保存图片"],
+        "attachment_save" => &["附件", "保存图片", "表情", "表情包", "存表情", "收藏表情"],
+        "workspace_save_sticker" => &["表情", "表情包", "存表情", "收藏表情", "sticker"],
         "workspace_upload" => &["上传", "发送文件", "发文件", "upload"],
         "workspace_image" => &["图片处理", "裁剪", "缩放", "转码"],
         "workspace_document" => &["读取文档", "表格", "pdf", "docx", "xlsx"],

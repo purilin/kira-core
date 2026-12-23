@@ -107,7 +107,7 @@ const PLAIN_REPLY: &str = "私聊单条纯文字回复直接写入最终正文�
 const EXPLICIT_REPLY: &str = "在当前会话中说话必须调用 message_send。";
 const SEND: &str = "每次 message_send 按顺序发送一条消息。不要发送内部笔记或工具操作旁白。";
 const CHAT_WAIT: &str = "如果确实还有话想接着聊、想等对方回应后再决定，哪怕只发一条文字也用 message_send，在最后一条附 chat_wait。自然收尾、对方忙或想休息时省略，不为延续而追问。";
-const STICKER: &str = "想用表情时调用 message_send 并选 sticker_id。只用当前候选，不用工作区普通图片代替表情，贴合情绪才使用。";
+const STICKER: &str = "想用表情时调用 message_send 并选 sticker_id。只用当前候选，贴合情绪才使用。收到的表情或对方要求收藏的普通图片用 attachment_save 附 sticker 收藏；自己画的图或工作区已有图片用 workspace_save_sticker（或画图时附 sticker）收进表情库。";
 const VOICE: &str = "需要语音时用 message_send(text, voice=true)，不写动作旁白、网址或私密信息。";
 const FISH_SCRIPT: &str = "Fish Audio 语音的 text 只写干净原话；需要表现语气时可加 voice_script，逐字复制 text 并在句首或停顿处插入下列英文标记，不增删文字或空格（自然为主，通常一两个即可，文字消息禁用朗读标记）。";
 const FISH_S1: &str = "S1 只用圆括号。情绪 (happy) (excited) (calm) (sad) (surprised)，声音 (whispering) (chuckling) (laughing) (sighing)，停顿 (break) (long-break)。例：text=晚安。好梦。 voice_script=(whispering)晚安。(break)好梦。";

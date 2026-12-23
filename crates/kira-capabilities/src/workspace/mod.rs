@@ -89,9 +89,34 @@ impl Workspace {
     pub fn sticker_save_spec() -> ToolSpec {
         let mut spec = Self::save_attachment_spec();
         spec.input_schema["properties"]["sticker"] = json!({"type":"string","minLength":1,"maxLength":96,
-            "description":"仅当附件已标记 sticker=true 或类型为 sticker，可选填这张表情的简短画面、情绪、适用场景关键词。收藏后只在当前会话复用。"});
-        spec.usage.push_str(" If a reusable sticker fits your style, or the user asks to collect it, include sticker with a short description and mood tags. Never classify ordinary photos.");
+            "description":"可选。要把这张表情或图片收进表情库复用时填写简短画面、情绪、适用场景关键词（如「白毛猫娘得意眨眼，开心炫耀时用」）。收藏后在当前会话复用。"});
+        spec.usage.push_str(" If a reusable sticker or image fits your style, or the user asks to collect it as a sticker, include sticker with a short description and mood tags. Do not collect unrelated personal photos unless the user explicitly asks.");
         spec
+    }
+
+    pub const SAVE_STICKER: &str = "workspace.save_sticker";
+
+    pub fn save_workspace_sticker_spec() -> ToolSpec {
+        ToolSpec {
+            activity_kind: None,
+            id: Self::SAVE_STICKER.into(),
+            category: "files".into(),
+            effect: EffectKind::Write,
+            min_role: None,
+            description: "将共享工作区里已有的图片（如自己生成的画作 generated/ 或 stickers/ 中的图片）收藏进表情库以便聊天时通过 sticker_id 发送。".into(),
+            usage: "传入工作区中已存在图片的相对路径 path（如 generated/xxx.png 或 stickers/xxx.png）和简短画面、情绪、适用场景关键词 sticker。收藏后可在所有支持表情的会话复用。".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                    "sticker": {"type": "string", "minLength": 1, "maxLength": 96,
+                        "description": "简短画面、情绪、适用场景关键词（如「白毛猫娘得意眨眼，开心炫耀时用」）。"}
+                },
+                "required": ["path", "sticker"],
+                "additionalProperties": false
+            }),
+            output_schema: json!({"type": "object"}),
+        }
     }
 
     pub const UPLOAD: &str = "workspace.upload";

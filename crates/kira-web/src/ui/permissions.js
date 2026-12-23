@@ -14,7 +14,7 @@ const localTools = new Map([
   ["workspace.document","读取文档"], ["workspace.image","图片另存"],
   ["workspace.list","列出文件"], ["workspace.read","读取文件"], ["workspace.search","搜索文件"],
   ["workspace.write","写入文件"], ["workspace.mkdir","创建目录"], ["workspace.overwrite","覆盖文件 · 仅管理员"],
-  ["workspace.save_attachment","保存附件"], ["workspace.upload","上传文件"]
+  ["workspace.save_attachment","保存附件"], ["workspace.save_sticker","收藏工作区表情"], ["workspace.upload","上传文件"]
 ]);
 function permissionKeywords(path) {
   if (path === toolRoles) return [...localTools].flat();

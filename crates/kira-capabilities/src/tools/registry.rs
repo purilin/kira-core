@@ -95,6 +95,13 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
         requires_workspace: true,
         required_perms: &["workspace.read", "workspace.list"],
     },
+    HostToolRule {
+        id: "workspace.save_sticker",
+        direct_only: false,
+        admin_only: false,
+        requires_workspace: true,
+        required_perms: &["workspace.read"],
+    },
 ];
 
 pub fn host_tool_rule(tool: &str) -> Option<&'static HostToolRule> {

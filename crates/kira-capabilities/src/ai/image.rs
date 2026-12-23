@@ -29,7 +29,7 @@ pub fn spec(provider: ImageProvider) -> ToolSpec {
         id: TOOL.into(),
         category: "images".into(),
         description: "按文字生成一张图，保存到共享工作区并默认发回当前会话。".into(),
-        usage: "仅在明确要求创作或改图时使用。请顺手提供一个简短可读的 title 作为保存文件名。改图必须带一张指定的参考图，prompt 写出保留和修改的内容。早期图片可用 history_search 找 ID。缺图或失败时询问，勿自行改成文生图。默认自动发回当前会话（send_to_chat=true）；若只需保存不发送则传 send_to_chat=false。".into(),
+        usage: "仅在明确要求创作或改图时使用。请顺手提供一个简短可读的 title 作为保存文件名。改图必须带一张指定的参考图，prompt 写出保留和修改的内容。早期图片可用 history_search 找 ID。缺图或失败时询问，勿自行改成文生图。默认自动发回当前会话（send_to_chat=true）；若只需保存不发送则传 send_to_chat=false。如果是创作表情包且希望直接收进表情库复用，可附带简短情绪与画面关键词 sticker。".into(),
         effect: EffectKind::Write,
         activity_kind: None,
         min_role: None,
@@ -39,7 +39,8 @@ pub fn spec(provider: ImageProvider) -> ToolSpec {
             "aspect_ratio":{"type":"string","enum":ratios},
             "image_id":{"type":"string","minLength":1,"maxLength":64,"description":"本会话原图的 image_id，如 img_18_0。直接传 ID，无需先看图或保存。"},
             "reference_path":{"type":"string","minLength":1,"maxLength":1024,"description":"已保存图片的工作区相对路径，如 generated/example.png。与 image_id 二选一。"},
-            "send_to_chat":{"type":"boolean","description":"生成后是否自动发回当前会话，默认 true。仅保存不发送时传 false。"}
+            "send_to_chat":{"type":"boolean","description":"生成后是否自动发回当前会话，默认 true。仅保存不发送时传 false。"},
+            "sticker":{"type":"string","minLength":1,"maxLength":96,"description":"可选。要把新生成的图片直接收藏进表情库复用时填写简短画面、情绪、适用场景关键词。"}
         },"required":["prompt"],"additionalProperties":false}),
         output_schema: json!({"type":"object"}),
     }
@@ -441,6 +442,15 @@ impl Drawing {
         );
         let fallback_path = format!("generated/{fallback_filename}");
         let size = bytes.len();
+        let sticker_desc = args
+            .get("sticker")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sticker_digest = sticker_desc
+            .as_ref()
+            .map(|_| crate::workspace::stickers::checksum(&bytes));
         let save_result = tokio::task::spawn_blocking(move || {
             match workspace
                 .stage_attachment(&primary_path, &bytes)?
@@ -476,13 +486,22 @@ impl Drawing {
             ?provider,
             size
         );
-        ActionStatus::SucceededWith(json!({
+        let mut output = json!({
             "path": path,
             "title": title,
             "size_bytes": size,
             "mime": mime.as_str(),
             "provider": provider
-        }))
+        });
+        if let (Some(description), Some(digest)) = (sticker_desc, sticker_digest)
+            && platforms.reply_media(origin).await.stickers
+            && let Ok(Some(sticker_id)) = inbox
+                .save_sticker(None, &path, &digest, mime.as_str(), &description)
+                .await
+        {
+            output["sticker_id"] = json!(sticker_id);
+        }
+        ActionStatus::SucceededWith(output)
     }
 
     async fn openai(

@@ -282,6 +282,7 @@ impl ToolRuntime {
                     .await
             }
             Some(Workspace::SAVE_ATTACHMENT) => self.save_attachment(workspace, action).await,
+            Some(Workspace::SAVE_STICKER) => self.save_workspace_sticker(workspace, action).await,
             Some(Workspace::UPLOAD) => {
                 let Some(origin) = action.origin.as_ref() else {
                     return ActionStatus::RejectedWith(json!({"code":"missing_origin"}));
@@ -391,10 +392,8 @@ impl ToolRuntime {
             .get("sticker")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        if favorite.is_some()
-            && (!source.sticker || !self.platforms.reply_media(&origin).await.stickers)
-        {
-            return reject("not_a_sticker");
+        if favorite.is_some() && !self.platforms.reply_media(&origin).await.stickers {
+            return reject("stickers_unsupported");
         }
         let bytes = match self
             .platforms
@@ -459,6 +458,69 @@ impl ToolRuntime {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => reject("already_exists"),
             Err(_) => reject("file_operation_failed"),
         }
+    }
+
+    async fn save_workspace_sticker(
+        &self,
+        workspace: Arc<Workspace>,
+        action: Action,
+    ) -> ActionStatus {
+        let spec = Workspace::save_workspace_sticker_spec();
+        let Some(args) = action
+            .arguments
+            .as_ref()
+            .filter(|args| matches_schema(args, &spec.input_schema))
+        else {
+            return ActionStatus::RejectedWith(json!({"code":"invalid_arguments"}));
+        };
+        let Some(origin) = action.origin.as_ref() else {
+            return ActionStatus::RejectedWith(json!({"code":"missing_origin"}));
+        };
+        let reject = |code: &str| ActionStatus::RejectedWith(json!({"code":code}));
+        if action.effect != Some(spec.effect) {
+            return reject("invalid_tool_call");
+        }
+        if !self.platforms.reply_media(origin).await.stickers {
+            return reject("stickers_unsupported");
+        }
+        let path = args["path"].as_str().expect("validated path").to_owned();
+        let description = args["sticker"]
+            .as_str()
+            .expect("validated sticker")
+            .trim()
+            .to_owned();
+        if description.is_empty() {
+            return reject("invalid_arguments");
+        }
+        let read_path = path.clone();
+        let file = match tokio::task::spawn_blocking(move || {
+            workspace.snapshot_bounded::<{ crate::workspace::stickers::LIMIT }>(&read_path)
+        })
+        .await
+        {
+            Ok(Ok(file)) => file,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                return reject("too_large");
+            }
+            _ => return reject("file_unavailable"),
+        };
+        let Ok((_, digest, mime)) = crate::workspace::stickers::validate(file.bytes.to_vec()).await
+        else {
+            return reject("invalid_sticker");
+        };
+        let Ok(Some(sticker_id)) = self
+            .inbox
+            .save_sticker(None, &path, &digest, mime, &description)
+            .await
+        else {
+            return reject("invalid_arguments");
+        };
+        ActionStatus::SucceededWith(json!({
+            "path": path,
+            "sticker_id": sticker_id,
+            "mime": mime,
+            "shared": true
+        }))
     }
 
     fn call_plugin(&self, id: &str, action: &Action) -> Option<ActionStatus> {

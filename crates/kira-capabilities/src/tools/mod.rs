@@ -568,8 +568,9 @@ impl CatalogProvider for ToolRuntime {
                 ..scope.clone()
             };
             let mut specs = Workspace::specs();
+            let supports_stickers = self.platforms.reply_media(scope).await.stickers;
             if self.platforms.supports_attachment_fetch(scope).await {
-                specs.push(if self.platforms.reply_media(scope).await.stickers {
+                specs.push(if supports_stickers {
                     Workspace::sticker_save_spec()
                 } else {
                     Workspace::save_attachment_spec()
@@ -579,6 +580,9 @@ impl CatalogProvider for ToolRuntime {
                     chat_core::catalog::ATTACHMENT_SAVE.into(),
                     "platform_unsupported",
                 );
+            }
+            if supports_stickers {
+                specs.push(Workspace::save_workspace_sticker_spec());
             }
             if self.platforms.supports_upload(scope).await {
                 specs.push(Workspace::upload_spec());
