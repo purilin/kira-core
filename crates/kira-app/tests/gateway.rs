@@ -74,6 +74,20 @@ fn authenticated_websocket_preserves_receipts_across_session_replacement() {
     socket.send(Message::Text(bad.into())).unwrap();
     let failure = socket.read().unwrap().into_text().unwrap();
     assert!(failure.contains("invalid_event") && failure.contains("bad"));
+    socket
+        .send(Message::Text(
+            r#"{"type":"hello","version":1,"accounts":["a"]}"#.into(),
+        ))
+        .unwrap();
+    let dup_hello = socket.read().unwrap().into_text().unwrap();
+    assert!(dup_hello.contains("unsupported_frame"), "{dup_hello}");
+    socket
+        .send(Message::Text(
+            r#"{"type":"authz.changed","account":"a","revision":"r2"}"#.into(),
+        ))
+        .unwrap();
+    let disabled_auth = socket.read().unwrap().into_text().unwrap();
+    assert!(disabled_auth.contains("capability_disabled"), "{disabled_auth}");
     socket.send(Message::Text(event.into())).unwrap();
     let first = socket.read().unwrap();
     assert!(first.to_text().unwrap().contains("receipt"));

@@ -43,9 +43,9 @@ impl ToolRuntime {
                 let browse = self.settings.borrow().tools.web_browse;
                 crate::web_fetch::run(action, browse).await
             }
-            "host:search" => self.dispatch_web_search(action).await,
-            "host:status" => self.dispatch_runtime_status(&action).await,
-            "host:history" => self.dispatch_history_search(action).await,
+            super::SEARCH_TARGET => self.dispatch_web_search(action).await,
+            super::STATUS_TARGET => self.dispatch_runtime_status(&action).await,
+            super::HISTORY_TARGET => self.dispatch_history_search(action).await,
             Workspace::TARGET => self.dispatch_workspace(action).await,
             client_id if client_id.starts_with("plugin:") => self
                 .call_plugin(&client_id["plugin:".len()..], &action)

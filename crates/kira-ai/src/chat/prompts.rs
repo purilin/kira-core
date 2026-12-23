@@ -433,11 +433,17 @@ mod tests {
     fn reload_prompts_supports_toml_and_json_and_resets_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let toml_path = dir.path().join("prompts.toml");
-        std::fs::write(&toml_path, "chat = \"custom toml chat\"\nfiles = \"   \"\n").unwrap();
+        std::fs::write(
+            &toml_path,
+            "chat = \"custom toml chat\"\nfiles = \"   \"\nsticker = \"custom sticker\"\nplain_reply = \"custom plain\"\n",
+        )
+        .unwrap();
         reload_prompts(Some(&toml_path));
         assert_eq!(prompt_text("chat", CHAT).as_ref(), "custom toml chat");
         assert_eq!(prompt_text("files", FILES).as_ref(), FILES);
         assert_eq!(chat_prompt_layers()["common"]["chat"], "custom toml chat");
+        assert_eq!(chat_prompt_layers()["step"]["sticker"], "custom sticker");
+        assert_eq!(chat_prompt_layers()["step"]["plain_reply"], "custom plain");
 
         let json_path = dir.path().join("prompts.json");
         std::fs::write(&json_path, r#"{"global_memory":"custom json mem"}"#).unwrap();
@@ -455,5 +461,7 @@ mod tests {
         reload_prompts(None);
         assert_eq!(prompt_text("global_memory", GLOBAL_MEMORY).as_ref(), GLOBAL_MEMORY);
         assert_eq!(chat_prompt_layers()["step"]["global_memory"], GLOBAL_MEMORY);
+        assert_eq!(chat_prompt_layers()["step"]["sticker"], STICKER);
+        assert_eq!(chat_prompt_layers()["step"]["plain_reply"], PLAIN_REPLY);
     }
 }

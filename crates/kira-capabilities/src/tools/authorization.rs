@@ -55,8 +55,8 @@ fn is_policy_managed_host(client_id: &str) -> bool {
             | chat_core::inbox::behavior::TARGET
             | super::integrations::TARGET
             | crate::web_fetch::TARGET
-            | "host:search"
-            | "host:status"
+            | super::SEARCH_TARGET
+            | super::STATUS_TARGET
     )
 }
 

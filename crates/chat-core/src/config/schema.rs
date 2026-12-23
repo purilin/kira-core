@@ -577,6 +577,16 @@ mod tests {
     use super::Config;
 
     #[test]
+    fn deprecated_terminal_roles_and_mcp_readonly_toggle_parse() {
+        let cfg = Config::parse(
+            "[tools]\norganize_min_role = 'guest'\ncommand_min_role = 'guest'\nmcp_require_readonly_hint = false\n",
+        )
+        .unwrap();
+        assert!(!cfg.tools.mcp_require_readonly_hint);
+        assert!(Config::default().tools.mcp_require_readonly_hint);
+    }
+
+    #[test]
     fn accepts_explicit_image_input() {
         Config::parse("[model]\ninput_modalities = ['text', 'image']").unwrap();
     }

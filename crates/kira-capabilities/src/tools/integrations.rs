@@ -241,7 +241,9 @@ mod tests {
                 "notifications/initialized"=>json!({}),
                 "tools/list" if frame["params"]["cursor"].is_null()=>json!({"nextCursor":"page2","tools":[
                     {"name":"hidden","annotations":{"readOnlyHint":true}},
-                    {"name":"unsafe","annotations":{"readOnlyHint":false}}
+                    {"name":"unsafe","annotations":{"readOnlyHint":false}},
+                    {"name":"unannotated","description":"omits readOnlyHint"},
+                    {"name":"destructive","annotations":{"destructiveHint":true}}
                 ]}),
                 "tools/list"=>json!({"tools":[{"name":"forecast","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}}]}),
                 "tools/call"=>{
@@ -273,7 +275,12 @@ mod tests {
         };
         let config = Tools {
             mcp_url: url.clone(),
-            mcp_tools: vec!["forecast".into(), "unsafe".into()],
+            mcp_tools: vec![
+                "forecast".into(),
+                "unsafe".into(),
+                "unannotated".into(),
+                "destructive".into(),
+            ],
             ..Default::default()
         };
         assert_eq!(
@@ -314,6 +321,16 @@ mod tests {
             "sunny"
         );
         assert_eq!(count.load(Ordering::SeqCst), 31);
+        let relaxed = Tools {
+            mcp_require_readonly_hint: false,
+            ..config
+        };
+        assert_eq!(
+            mcp::run(&remote, &relaxed, "mcp_list", &json!({}))
+                .await
+                .unwrap()["names"],
+            json!(["unannotated", "forecast"])
+        );
         server.abort();
     }
 

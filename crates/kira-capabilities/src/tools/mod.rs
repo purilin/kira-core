@@ -2,6 +2,10 @@
 
 pub mod web_fetch;
 pub mod web_search;
+
+pub(super) const STATUS_TARGET: &str = "host:status";
+pub(super) const HISTORY_TARGET: &str = "host:history";
+pub(super) const SEARCH_TARGET: &str = "host:search";
 mod authorization;
 mod image_cache;
 mod dispatch;
@@ -455,7 +459,7 @@ impl CatalogProvider for ToolRuntime {
             model_name: "runtime_status".into(),
             platform: "core".into(),
             target: Scope {
-                client_id: "host:status".into(),
+                client_id: STATUS_TARGET.into(),
                 ..scope.clone()
             },
             spec: ToolSpec {
@@ -474,7 +478,7 @@ impl CatalogProvider for ToolRuntime {
             model_name: "history_search".into(),
             platform: "history".into(),
             target: Scope {
-                client_id: "host:history".into(),
+                client_id: HISTORY_TARGET.into(),
                 ..scope.clone()
             },
             spec: history_spec(),
@@ -506,7 +510,7 @@ impl CatalogProvider for ToolRuntime {
                 model_name: "web_search".into(),
                 platform: "web".into(),
                 target: Scope {
-                    client_id: "host:search".into(),
+                    client_id: SEARCH_TARGET.into(),
                     ..scope.clone()
                 },
                 spec: search_spec(),
