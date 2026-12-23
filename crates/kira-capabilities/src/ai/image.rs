@@ -493,13 +493,19 @@ impl Drawing {
             "mime": mime.as_str(),
             "provider": provider
         });
-        if let (Some(description), Some(digest)) = (sticker_desc, sticker_digest)
-            && platforms.reply_media(origin).await.stickers
-            && let Ok(Some(sticker_id)) = inbox
+        if let (Some(description), Some(digest)) = (sticker_desc, sticker_digest) {
+            if !platforms.reply_media(origin).await.stickers {
+                output["sticker_saved"] = json!(false);
+                output["sticker_error"] = json!("stickers_unsupported");
+            } else if let Ok(Some(sticker_id)) = inbox
                 .save_sticker(None, &path, &digest, mime.as_str(), &description)
                 .await
-        {
-            output["sticker_id"] = json!(sticker_id);
+            {
+                output["sticker_id"] = json!(sticker_id);
+            } else {
+                output["sticker_saved"] = json!(false);
+                output["sticker_error"] = json!("invalid_sticker_description");
+            }
         }
         ActionStatus::SucceededWith(output)
     }

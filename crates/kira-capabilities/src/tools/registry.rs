@@ -100,7 +100,7 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.read"],
+        required_perms: &["workspace.read", "workspace.write"],
     },
 ];
 
@@ -280,5 +280,56 @@ mod tests {
         assert!(is_direct_only("mcp_call"));
         assert!(is_direct_only("workspace.overwrite"));
         assert!(!is_direct_only("web_search"));
+        assert!(!is_direct_only("workspace.save_sticker"));
+    }
+
+    #[test]
+    fn workspace_save_sticker_requires_read_and_write_but_allows_group_users() {
+        let mut config = Config::default();
+        config.workspace.enabled = true;
+        config.tools.workspace_min_role = Role::User;
+        assert!(evaluate_host_policy(
+            &config,
+            "kira-web",
+            Role::User,
+            "workspace.save_sticker",
+            false,
+        ));
+
+        config.permissions.internal.mode = chat_core::permissions::Mode::Roles;
+        config
+            .permissions
+            .internal
+            .trusted_role_ceiling
+            .insert("kira-web".into(), Role::User);
+        config
+            .permissions
+            .internal
+            .min_role
+            .insert("workspace.save_sticker".into(), Role::User);
+        config
+            .permissions
+            .internal
+            .min_role
+            .insert("workspace.read".into(), Role::User);
+        assert!(!evaluate_host_policy(
+            &config,
+            "kira-web",
+            Role::User,
+            "workspace.save_sticker",
+            true,
+        ));
+        config
+            .permissions
+            .internal
+            .min_role
+            .insert("workspace.write".into(), Role::User);
+        assert!(evaluate_host_policy(
+            &config,
+            "kira-web",
+            Role::User,
+            "workspace.save_sticker",
+            false,
+        ));
     }
 }

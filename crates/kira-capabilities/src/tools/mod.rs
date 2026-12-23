@@ -583,6 +583,8 @@ impl CatalogProvider for ToolRuntime {
             }
             if supports_stickers {
                 specs.push(Workspace::save_workspace_sticker_spec());
+            } else {
+                blocked.insert("workspace_save_sticker".into(), "platform_unsupported");
             }
             if self.platforms.supports_upload(scope).await {
                 specs.push(Workspace::upload_spec());
@@ -616,6 +618,7 @@ impl CatalogProvider for ToolRuntime {
                 chat_core::catalog::ATTACHMENT_SAVE.into(),
                 "workspace_disabled",
             );
+            blocked.insert("workspace_save_sticker".into(), "workspace_disabled");
             blocked.insert("workspace_upload".into(), "workspace_disabled");
         }
         if !settings.tools.web_fetch_enabled {
