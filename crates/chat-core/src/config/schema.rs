@@ -66,6 +66,7 @@ pub struct Tools {
     pub transcription_daily_limit: u32,
     pub mcp_url: String,
     pub mcp_tools: Vec<String>,
+    pub mcp_require_readonly_hint: bool,
     pub background_tasks: bool,
     pub background_min_role: crate::permissions::Role,
     pub web_fetch_min_role: crate::permissions::Role,
@@ -94,6 +95,7 @@ impl Default for Tools {
             transcription_daily_limit: 10,
             mcp_url: String::new(),
             mcp_tools: Vec::new(),
+            mcp_require_readonly_hint: true,
             background_tasks: false,
             background_min_role: Role::User,
             web_fetch_min_role: Role::User,
@@ -369,9 +371,6 @@ impl Config {
         }
         config.tts.validate()?;
         config.image_generation.validate()?;
-        if config.tools.organize_min_role == crate::permissions::Role::Guest {
-            return Err("tools.organize_min_role: expected user or admin".into());
-        }
         let tools = &config.tools;
         for (name, endpoint) in [
             ("transcription_url", &tools.transcription_url),
@@ -406,9 +405,6 @@ impl Config {
             return Err(
                 "tools.transcription_model or tools.transcription_daily_limit is invalid".into(),
             );
-        }
-        if config.tools.command_min_role == crate::permissions::Role::Guest {
-            return Err("tools.command_min_role: expected user or admin".into());
         }
         if config.budget.proactive_cloud_calls_per_day > config.budget.total_cloud_calls_per_day {
             return Err(

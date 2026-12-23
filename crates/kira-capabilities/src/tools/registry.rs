@@ -41,8 +41,8 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
     },
     HostToolRule {
         id: "audio_transcribe",
-        direct_only: true,
-        admin_only: true,
+        direct_only: false,
+        admin_only: false,
         requires_workspace: true,
         required_perms: &["workspace.read"],
     },
@@ -62,7 +62,7 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
     },
     HostToolRule {
         id: "runtime_status",
-        direct_only: true,
+        direct_only: false,
         admin_only: true,
         requires_workspace: false,
         required_perms: &[],

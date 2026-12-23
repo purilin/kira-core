@@ -13,19 +13,24 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[test]
 fn external_services_require_private_admin_and_explicit_configuration() {
     let mut c = Config::default();
-    let tools = ["audio_transcribe", "mcp_list", "mcp_call"];
-    for t in tools {
+    let mcp_tools = ["mcp_list", "mcp_call"];
+    for t in ["audio_transcribe", "mcp_list", "mcp_call"] {
         assert!(!local_allowed(&c, "a", Role::Admin, t, true));
     }
     c.workspace.enabled = true;
     c.tools.transcription_enabled = true;
     c.tools.mcp_url = "https://example.org/mcp".into();
     c.tools.mcp_tools = vec!["forecast".into()];
-    for t in tools {
+    for t in mcp_tools {
         assert!(local_allowed(&c, "a", Role::Admin, t, true));
         assert!(!local_allowed(&c, "a", Role::Admin, t, false));
         assert!(!local_allowed(&c, "a", Role::User, t, true));
     }
+    assert!(local_allowed(&c, "a", Role::Admin, "audio_transcribe", true));
+    assert!(local_allowed(&c, "a", Role::Admin, "audio_transcribe", false));
+    assert!(local_allowed(&c, "a", Role::User, "audio_transcribe", false));
+    assert!(local_allowed(&c, "a", Role::Admin, "runtime_status", false));
+    assert!(!local_allowed(&c, "a", Role::User, "runtime_status", true));
     for url in [
         "http://example.org",
         "https://token@example.org",

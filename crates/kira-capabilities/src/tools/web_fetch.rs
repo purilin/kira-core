@@ -24,7 +24,7 @@ pub fn spec(browse: bool) -> ToolSpec {
         usage: if browse {
             "可自行访问已知官网或相关公开网址，也可继续阅读返回的 links。无需先让用户贴链接。"
         } else {
-            "只读本轮用户提供的域名、路径或 web_search 返回的原始链接。不跟随重定向。"
+            "只读本轮用户提供的域名、路径或 web_search 返回的原始链接，最多跟随 3 次安全 HTTPS 重定向。"
         }
         .into(),
         input_schema: json!({
@@ -93,7 +93,7 @@ fn link(base: &Url, href: &str) -> Result<Url, &'static str> {
     parse(next.as_str())
 }
 
-const TEXT_LIMIT: usize = 6144;
+const TEXT_LIMIT: usize = 10240;
 
 /// Append a normalized prefix without allocating a full copy of the page.
 /// Returns true only when non-whitespace content was omitted.
@@ -257,13 +257,11 @@ async fn read(input: &str, browse: bool) -> Result<Value, &'static str> {
 }
 pub async fn resource(input: &str, browse: bool, feed: bool) -> Result<Value, &'static str> {
     let mut url = parse(input)?;
-    let mut response = request(&url, "text/html,text/plain,text/markdown").await?;
+    const ACCEPT: &str = "text/html,text/plain,text/markdown,application/json";
+    let mut response = request(&url, ACCEPT).await?;
     for _ in 0..3 {
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             break;
-        }
-        if !browse {
-            return Err("redirect_denied");
         }
         let target = response
             .headers()
@@ -271,7 +269,7 @@ pub async fn resource(input: &str, browse: bool, feed: bool) -> Result<Value, &'
             .and_then(|s| s.to_str().ok())
             .ok_or("invalid_redirect")?;
         url = link(&url, target)?;
-        response = request(&url, "text/html,text/plain,text/markdown").await?;
+        response = request(&url, ACCEPT).await?;
     }
     read_page(response, url, browse, feed).await
 }
@@ -303,7 +301,10 @@ async fn read_page(
             mime.as_str(),
             "application/rss+xml" | "application/atom+xml" | "application/xml" | "text/xml"
         ))
-        && !matches!(mime.as_str(), "text/html" | "text/plain" | "text/markdown")
+        && !matches!(
+            mime.as_str(),
+            "text/html" | "text/plain" | "text/markdown" | "application/json"
+        )
     {
         return Err("unsupported_content");
     }
@@ -513,7 +514,7 @@ mod tests {
         .unwrap();
         assert_eq!(page["untrusted_text"], "hello & 你好");
         assert_eq!(
-            extract(&"猫".repeat(3000), false, &base, false).unwrap()["truncated"],
+            extract(&"猫".repeat(TEXT_LIMIT / 3 + 10), false, &base, false).unwrap()["truncated"],
             true
         );
     }

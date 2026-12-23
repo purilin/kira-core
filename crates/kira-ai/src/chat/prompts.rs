@@ -55,14 +55,9 @@ fn load_prompt_file(path: &Path) -> Option<HashMap<String, String>> {
     }
 }
 
-/// Reload external prompt overrides from `path` (falling back to `KIRA_PROMPTS_FILE` if `None`).
+/// Reload external prompt overrides from `path` (or clear overrides when `None`).
 pub fn reload_prompts(path: Option<&Path>) {
-    let env_fallback = std::env::var("KIRA_PROMPTS_FILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(std::path::PathBuf::from);
-    let effective = path.or(env_fallback.as_deref());
-    let next = match effective {
+    let next = match path {
         Some(path) => match load_prompt_file(path) {
             Some(map) => map,
             None => return,
@@ -125,35 +120,35 @@ pub(crate) fn chat_prompt_layers() -> rig_core::serde_json::Value {
     rig_core::serde_json::json!({
         "common": {"chat": prompt_text("chat", CHAT).as_ref()},
         "conversation": {
-            "recent": RECENT,
+            "recent": prompt_text("recent", RECENT).as_ref(),
             "direct": prompt_text("direct", DIRECT).as_ref(),
             "group": prompt_text("group", GROUP).as_ref(),
-            "own_activity": OWN_ACTIVITY,
+            "own_activity": prompt_text("own_activity", OWN_ACTIVITY).as_ref(),
             "schedule": prompt_text("schedule", SCHEDULE).as_ref(),
         },
         "step": {
-            "external": EXTERNAL,
+            "external": prompt_text("external", EXTERNAL).as_ref(),
             "files": prompt_text("files", FILES).as_ref(),
-            "plain_reply": PLAIN_REPLY,
-            "explicit_reply": EXPLICIT_REPLY,
-            "send": SEND,
-            "chat_wait": CHAT_WAIT,
-            "fish_script": FISH_SCRIPT,
-            "fish_s1": FISH_S1,
-            "fish_brackets": FISH_BRACKETS,
-            "fish_scoped": FISH_SCOPED,
-            "sticker": STICKER,
-            "voice": VOICE,
-            "no_send": NO_SEND,
-            "watch": WATCH,
-            "discovery": DISCOVERY,
-            "history": HISTORY,
+            "plain_reply": prompt_text("plain_reply", PLAIN_REPLY).as_ref(),
+            "explicit_reply": prompt_text("explicit_reply", EXPLICIT_REPLY).as_ref(),
+            "send": prompt_text("send", SEND).as_ref(),
+            "chat_wait": prompt_text("chat_wait", CHAT_WAIT).as_ref(),
+            "fish_script": prompt_text("fish_script", FISH_SCRIPT).as_ref(),
+            "fish_s1": prompt_text("fish_s1", FISH_S1).as_ref(),
+            "fish_brackets": prompt_text("fish_brackets", FISH_BRACKETS).as_ref(),
+            "fish_scoped": prompt_text("fish_scoped", FISH_SCOPED).as_ref(),
+            "sticker": prompt_text("sticker", STICKER).as_ref(),
+            "voice": prompt_text("voice", VOICE).as_ref(),
+            "no_send": prompt_text("no_send", NO_SEND).as_ref(),
+            "watch": prompt_text("watch", WATCH).as_ref(),
+            "discovery": prompt_text("discovery", DISCOVERY).as_ref(),
+            "history": prompt_text("history", HISTORY).as_ref(),
             "global_memory": prompt_text("global_memory", GLOBAL_MEMORY).as_ref(),
-            "attachment": ATTACHMENT,
-            "image": IMAGE,
-            "platform": PLATFORM,
-            "continuation": CONTINUATION,
-            "final": FINAL,
+            "attachment": prompt_text("attachment", ATTACHMENT).as_ref(),
+            "image": prompt_text("image", IMAGE).as_ref(),
+            "platform": prompt_text("platform", PLATFORM).as_ref(),
+            "continuation": prompt_text("continuation", CONTINUATION).as_ref(),
+            "final": prompt_text("final", FINAL).as_ref(),
         },
     })
 }
@@ -184,7 +179,7 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         sections.push(prompt_text("schedule", SCHEDULE));
     }
     if history_has("recent_thread") || history_has("recent_observation") {
-        sections.push(Cow::Borrowed(RECENT))
+        sections.push(prompt_text("recent", RECENT));
     }
     let files = request
         .tools
@@ -198,10 +193,10 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         )
         .any(|name| name.starts_with("workspace_") || name == "attachment_save");
     if files || relevant("web_fetch") || relevant("web_search") {
-        sections.push(Cow::Borrowed(EXTERNAL))
+        sections.push(prompt_text("external", EXTERNAL));
     }
     if files {
-        sections.push(prompt_text("files", FILES))
+        sections.push(prompt_text("files", FILES));
     }
 
     if request
@@ -210,20 +205,20 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         .iter()
         .any(|item| item.role == "recent_own_activity")
     {
-        sections.push(Cow::Borrowed(OWN_ACTIVITY));
+        sections.push(prompt_text("own_activity", OWN_ACTIVITY));
     }
     if offered("turn_silent") {
-        sections.push(Cow::Borrowed(FINAL));
+        sections.push(prompt_text("final", FINAL));
     }
     if offered("message_send") {
         if request.accepts_plain_reply() {
-            sections.push(Cow::Borrowed(PLAIN_REPLY));
+            sections.push(prompt_text("plain_reply", PLAIN_REPLY));
         } else {
-            sections.push(Cow::Borrowed(EXPLICIT_REPLY));
+            sections.push(prompt_text("explicit_reply", EXPLICIT_REPLY));
         }
-        sections.push(Cow::Borrowed(SEND));
+        sections.push(prompt_text("send", SEND));
     } else {
-        sections.push(Cow::Borrowed(NO_SEND));
+        sections.push(prompt_text("no_send", NO_SEND));
     }
     if let Some(send) = request
         .tools
@@ -231,50 +226,55 @@ pub(super) fn chat(request: &ModelRequest<'_>, persona: &str) -> String {
         .find(|tool| tool.name == "message_send")
     {
         if send.schema["properties"].get("chat_wait").is_some() {
-            sections.push(Cow::Borrowed(CHAT_WAIT));
+            sections.push(prompt_text("chat_wait", CHAT_WAIT));
         }
         if send.schema["properties"].get("sticker_id").is_some() {
-            sections.push(Cow::Borrowed(STICKER));
+            sections.push(prompt_text("sticker", STICKER));
         }
         if send.schema["properties"].get("voice").is_some() {
-            sections.push(Cow::Borrowed(VOICE));
+            sections.push(prompt_text("voice", VOICE));
             if let Some(markup) = request.speech_markup
                 && send.schema["properties"].get("voice_script").is_some()
             {
-                sections.push(Cow::Borrowed(FISH_SCRIPT));
+                sections.push(prompt_text("fish_script", FISH_SCRIPT));
                 match markup {
-                    SpeechMarkup::FishS1 => sections.push(Cow::Borrowed(FISH_S1)),
-                    SpeechMarkup::FishS2 => sections.push(Cow::Borrowed(FISH_BRACKETS)),
+                    SpeechMarkup::FishS1 => sections.push(prompt_text("fish_s1", FISH_S1)),
+                    SpeechMarkup::FishS2 => {
+                        sections.push(prompt_text("fish_brackets", FISH_BRACKETS))
+                    }
                     SpeechMarkup::FishS3 => {
-                        sections.extend([Cow::Borrowed(FISH_BRACKETS), Cow::Borrowed(FISH_SCOPED)])
+                        sections.extend([
+                            prompt_text("fish_brackets", FISH_BRACKETS),
+                            prompt_text("fish_scoped", FISH_SCOPED),
+                        ]);
                     }
                 }
             }
         }
     }
     if offered("attention_watch") {
-        sections.push(Cow::Borrowed(WATCH));
+        sections.push(prompt_text("watch", WATCH));
     }
     if offered("tools_find") {
-        sections.push(Cow::Borrowed(DISCOVERY));
+        sections.push(prompt_text("discovery", DISCOVERY));
     }
     if relevant("history_search") {
-        sections.push(Cow::Borrowed(HISTORY));
+        sections.push(prompt_text("history", HISTORY));
     }
     if relevant("memory_search") || history_has("experience_recall") {
         sections.push(prompt_text("global_memory", GLOBAL_MEMORY));
     }
     if relevant("attachment_save") {
-        sections.push(Cow::Borrowed(ATTACHMENT));
+        sections.push(prompt_text("attachment", ATTACHMENT));
     }
     if relevant("image_open") || request.media_input.is_some() {
-        sections.push(Cow::Borrowed(IMAGE));
+        sections.push(prompt_text("image", IMAGE));
     }
     if relevant("platform_docs") || relevant("platform_call") {
-        sections.push(Cow::Borrowed(PLATFORM));
+        sections.push(prompt_text("platform", PLATFORM));
     }
     if !request.exchanges.is_empty() {
-        sections.push(Cow::Borrowed(CONTINUATION));
+        sections.push(prompt_text("continuation", CONTINUATION));
     }
     sections
         .iter()

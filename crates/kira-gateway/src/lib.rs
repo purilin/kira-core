@@ -469,8 +469,18 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                             let _ = completion.send(ActionStatus::RejectedWith(json!({"code":"stale_operation"})));
                             continue;
                         }
-                        if Some(spec.effect) != action.effect || !matches_schema(&arguments, &spec.input_schema)
-                            || (!roles && !matches!(gateway.inbox.can_call_tool(origin, &target, tool, spec.effect).await, Ok(true))) {
+                        let allowed = if roles {
+                            true
+                        } else {
+                            match gateway.inbox.can_call_tool(origin, &target, tool, spec.effect).await {
+                                Ok(allowed) => allowed,
+                                Err(error) => {
+                                    tracing::warn!(event = "gateway.can_call_tool_failed", tool, %error);
+                                    false
+                                }
+                            }
+                        };
+                        if Some(spec.effect) != action.effect || !matches_schema(&arguments, &spec.input_schema) || !allowed {
                             let _ = completion.send(ActionStatus::Rejected);
                             continue;
                         }
@@ -495,7 +505,14 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                     };
                     let id = action.action_id;
                     if completion.is_closed() { continue; }
-                    if !matches!(gateway.inbox.message_superseded(id).await, Ok(false)) {
+                    let superseded = match gateway.inbox.message_superseded(id).await {
+                        Ok(superseded) => superseded,
+                        Err(error) => {
+                            tracing::warn!(event = "gateway.message_superseded_failed", action_id = id, %error);
+                            true
+                        }
+                    };
+                    if superseded {
                         let _ = completion.send(ActionStatus::Rejected);
                         continue;
                     }
@@ -627,12 +644,28 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                 };
                                 fail_upload(&mut uploads, request_id, reason);
                             }
-                            _ => {
+                            Ok(ClientFrame::Hello(_)) => {
+                                if !send_frame(&mut socket, &event_error("unsupported_frame", None)).await { break; }
+                            }
+                            Ok(ClientFrame::AuthChanged { .. }) => {
+                                let code = if roles { "invalid_auth_changed" } else { "capability_disabled" };
+                                if !send_frame(&mut socket, &event_error(code, None)).await { break; }
+                            }
+                            Ok(
+                                ClientFrame::ConfigResult { .. }
+                                | ClientFrame::AuthResult { .. }
+                                | ClientFrame::MediaBegin { .. }
+                                | ClientFrame::MediaEnd { .. }
+                                | ClientFrame::MediaError { .. },
+                            ) => {
+                                if !send_frame(&mut socket, &event_error("capability_disabled", None)).await { break; }
+                            }
+                            Err(_) => {
                                 let event = serde_json::from_str::<Value>(&text).ok();
                                 let id = event.as_ref().filter(|frame| frame["type"] == "event")
                                     .and_then(|frame| frame["external_event_id"].as_str());
                                 if !send_frame(&mut socket, &event_error("invalid_event", id)).await { break; }
-                            },
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) if media.enabled() => {

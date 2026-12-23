@@ -103,37 +103,19 @@ impl Speech {
         {
             return Err("tts_budget_exhausted");
         }
-        struct Guard {
-            inbox: Inbox,
-            day: String,
-            armed: bool,
-        }
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if self.armed {
-                    let inbox = self.inbox.clone();
-                    let day = std::mem::take(&mut self.day);
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let _ = inbox.release_speech(&day).await;
-                        });
-                    }
-                }
-            }
-        }
-        let mut guard = Guard {
-            inbox: inbox.clone(),
-            day: day.clone(),
-            armed: true,
-        };
+        let mut guard = crate::quota::QuotaGuard::new(
+            inbox.clone(),
+            crate::quota::QuotaKind::Speech(day),
+        );
         let outcome = match self.http.as_ref() {
             Some(http) => kira_ai::speech::execute_request(http, request).await,
             None => Err("tts_unavailable"),
         };
         if outcome.is_err() {
-            let _ = inbox.release_speech(&day).await;
+            guard.release().await;
+        } else {
+            guard.disarm();
         }
-        guard.armed = false;
         outcome
     }
 }

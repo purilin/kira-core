@@ -137,10 +137,14 @@ impl Session<'_> {
                 let Some(n) = spec["name"].as_str() else {
                     continue;
                 };
-                if !t.mcp_tools.iter().any(|a| a == n)
-                    || spec["annotations"]["readOnlyHint"] != true
-                    || spec["annotations"]["destructiveHint"] == true
-                {
+                let read_only = spec["annotations"]["readOnlyHint"].as_bool();
+                let destructive = spec["annotations"]["destructiveHint"].as_bool() == Some(true);
+                let allowed_readonly = if t.mcp_require_readonly_hint {
+                    read_only == Some(true)
+                } else {
+                    read_only != Some(false)
+                };
+                if !t.mcp_tools.iter().any(|a| a == n) || !allowed_readonly || destructive {
                     continue;
                 }
                 if name == Some(n) {

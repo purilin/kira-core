@@ -30,8 +30,22 @@ struct Process {
     last: tokio::time::Instant,
     uses: u8,
 }
+#[derive(Default)]
+struct IdleSlot {
+    process: Option<Process>,
+    reaper: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for IdleSlot {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.reaper.take() {
+            reaper.abort();
+        }
+    }
+}
+
 pub(super) struct GoogleAcp {
-    idle: Option<std::sync::Arc<std::sync::Mutex<Option<Process>>>>,
+    idle: Option<std::sync::Arc<std::sync::Mutex<IdleSlot>>>,
     binary: OsString,
     home: Option<PathBuf>,
     model: String,
@@ -189,7 +203,13 @@ impl GoogleAcp {
         instructions: String,
         prompt: Vec<Value>,
     ) -> Result<ModelStep, String> {
-        let cached = self.idle.as_ref().and_then(|slot| slot.lock().ok()?.take());
+        let cached = self.idle.as_ref().and_then(|slot| {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reaper) = guard.reaper.take() {
+                reaper.abort();
+            }
+            guard.process.take()
+        });
         let mut process = match cached {
             Some(mut p) if p.instructions == instructions && p.child.id().is_some() => {
                 if matches!(p.child.try_wait(), Ok(None)) {
@@ -229,24 +249,33 @@ impl GoogleAcp {
         {
             process.last = tokio::time::Instant::now();
             let deadline = process.last + Duration::from_secs(60);
-            let evicted = slot.lock().ok().and_then(|mut guard| guard.replace(process));
+            let evicted = {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(reaper) = guard.reaper.take() {
+                    reaper.abort();
+                }
+                let evicted = guard.process.replace(process);
+                let weak = std::sync::Arc::downgrade(slot);
+                guard.reaper = Some(tokio::spawn(async move {
+                    tokio::time::sleep_until(deadline).await;
+                    let expired = weak.upgrade().and_then(|slot| {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard
+                            .process
+                            .as_ref()
+                            .is_some_and(|p| p.last + Duration::from_secs(60) <= deadline)
+                        {
+                            guard.reaper = None;
+                            guard.process.take()
+                        } else {
+                            None
+                        }
+                    });
+                    drop(expired);
+                }));
+                evicted
+            };
             drop(evicted);
-            let weak = std::sync::Arc::downgrade(slot);
-            tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
-                let expired = weak.upgrade().and_then(|slot| {
-                    let mut guard = slot.lock().ok()?;
-                    if guard
-                        .as_ref()
-                        .is_some_and(|p| p.last + Duration::from_secs(60) <= deadline)
-                    {
-                        guard.take()
-                    } else {
-                        None
-                    }
-                });
-                drop(expired);
-            });
         } else {
             let _ = process.child.kill().await;
         }

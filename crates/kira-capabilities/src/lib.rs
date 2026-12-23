@@ -1,4 +1,5 @@
 pub mod ai;
+pub(crate) mod quota;
 pub mod tools;
 pub mod workspace;
 
