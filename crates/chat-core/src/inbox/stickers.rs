@@ -42,11 +42,17 @@ impl Inbox {
         mime: &str,
         description: &str,
     ) -> Result<Option<i64>, sqlx::Error> {
+        let normalized: String = description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let description: String = normalized
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(96)
+            .collect();
         let description = description.trim();
-        if description.is_empty()
-            || description.chars().count() > 96
-            || description.chars().any(char::is_control)
-        {
+        if description.is_empty() {
             return Ok(None);
         }
         let (client, account, room, seq) = source.map_or(("", "", "", None), |(scope, seq)| {
@@ -115,7 +121,7 @@ impl Inbox {
                 ORDER BY id DESC LIMIT 128")
                 .bind(client).bind(account).bind(room).fetch_all(&self.0).await?;
             for (id, description, digest, uses, last) in rows {
-                if !seen.insert(digest) || last.is_some_and(|ms| now.saturating_sub(ms) < 600_000) {
+                if !seen.insert(digest) || last.is_some_and(|ms| now.saturating_sub(ms) < 120_000) {
                     continue;
                 }
                 let score = relevance(&description, text);
@@ -129,12 +135,21 @@ impl Inbox {
             }
         }
         matches.sort_unstable_by(|a, b| b.cmp(a));
-        // Keep at most one wildcard for the model to interpret a mood we missed.
-        let mut wildcard = false;
+        // Keep up to two wildcards so small sticker libraries stay discoverable.
+        let mut wildcards = 0usize;
         Ok(matches
             .into_iter()
-            .filter(|(score, ..)| *score > 0 || !std::mem::replace(&mut wildcard, true))
-            .take(3)
+            .filter(|(score, ..)| {
+                if *score > 0 {
+                    true
+                } else if wildcards < 2 {
+                    wildcards += 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .take(6)
             .map(|(_, _, id, description)| json!({"id":id,"description":description}))
             .collect())
     }

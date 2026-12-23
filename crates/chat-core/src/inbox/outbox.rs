@@ -272,7 +272,7 @@ impl Inbox {
                AND (SELECT p.status FROM actions p WHERE p.event_seq = a.event_seq
                    AND (p.step_no, p.ordinal) < (a.step_no, a.ordinal)
                    AND json_extract(p.payload, '$.client_id') = 'host:workspace'
-                   AND json_extract(p.payload, '$.tool') IN ('workspace.write','workspace.save_attachment','workspace.organize')
+                   AND json_extract(p.payload, '$.tool') IN ('workspace.write','workspace.save_attachment')
                    AND json_extract(p.payload, '$.arguments.path') = json_extract(a.payload, '$.arguments.path')
                    ORDER BY p.step_no DESC, p.ordinal DESC LIMIT 1)
                    NOT IN ('succeeded', 'pending', 'in_flight')",
@@ -374,15 +374,17 @@ impl Inbox {
             .bind(turn).fetch_one(&self.0).await
     }
 
+    pub const WEB_SEARCH_DAILY_LIMIT: u32 = 20;
+
     pub async fn reserve_search(&self, action_id: i64, day: &str) -> Result<bool, sqlx::Error> {
         let changed = sqlx::query(
             "INSERT INTO web_search_usage(action_id, utc_day)
              SELECT a.action_id, ?2 FROM actions a WHERE a.action_id=?1 AND a.status='in_flight'
-             AND (SELECT count(*) FROM web_search_usage WHERE utc_day=?2) < 20
+             AND (SELECT count(*) FROM web_search_usage WHERE utc_day=?2) < ?3
              AND NOT EXISTS (SELECT 1 FROM web_search_usage u JOIN actions earlier ON earlier.action_id=u.action_id
                              WHERE earlier.event_seq=a.event_seq)
              ON CONFLICT DO NOTHING"
-        ).bind(action_id).bind(day).execute(&self.0).await?;
+        ).bind(action_id).bind(day).bind(Self::WEB_SEARCH_DAILY_LIMIT).execute(&self.0).await?;
         Ok(changed.rows_affected() == 1)
     }
 

@@ -554,6 +554,16 @@ pub(super) async fn view(
     ))
 }
 
+fn field_requires_restart(path: &str) -> bool {
+    path.starts_with("workspace.")
+        || path.starts_with("admin.")
+        || path.starts_with("plugins.")
+        || matches!(
+            path,
+            "server.listen" | "storage.path" | "logging.directory" | "logging.keep_daily_files"
+        )
+}
+
 pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResponse {
     let defaults = Config::default();
     let items: Vec<_> = FIELDS.iter().map(|field| {
@@ -562,7 +572,7 @@ pub(super) async fn schema(Extension(access): Extension<AdminAccess>) -> ApiResp
             "path":field.path,
             "type":match field.kind { ValueType::Bool=>"boolean",ValueType::Integer=>"integer",ValueType::Number=>"number",ValueType::StringList=>"array", ValueType::RoleMap=>"object",ValueType::Text=>"string" },
             "default":if secret { Value::Null } else {(field.get)(&defaults)},
-            "redacted":secret,"multiline":field.path == PERSONA,"reload":if field.path=="workspace.enabled" {"restart"} else {"hot"}
+            "redacted":secret,"multiline":field.path == PERSONA,"reload":if field_requires_restart(field.path) {"restart"} else {"hot"}
         })
     }).collect();
     Ok(Json(json!({"items":items,"next_cursor":null})))
@@ -735,7 +745,9 @@ pub(super) async fn update(
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(ApiError::internal)?;
         temp.write_all(candidate.as_bytes())
             .map_err(ApiError::internal)?;
-        let _ = temp.as_file().set_permissions(metadata.permissions());
+        if let Err(error) = temp.as_file().set_permissions(metadata.permissions()) {
+            tracing::warn!(event = "config.permissions_preserve_failed", path = %path.display(), %error);
+        }
         temp.as_file().sync_all().map_err(ApiError::internal)?;
         if std::fs::read_to_string(&path).map_err(ApiError::internal)? != source {
             return Err(stale());

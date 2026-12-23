@@ -439,19 +439,25 @@ impl ToolRuntime {
             Ok(()) => {
                 let mut result = json!({"path":path,"size_bytes":size});
                 if let Some((digest, mime, description)) = approval {
-                    result["sticker_id"] = json!(
-                        self.inbox
-                            .save_sticker(
-                                Some((&origin, source.seq)),
-                                &path,
-                                &digest,
-                                mime,
-                                &description
-                            )
-                            .await
-                            .ok()
-                            .flatten()
-                    );
+                    match self
+                        .inbox
+                        .save_sticker(
+                            Some((&origin, source.seq)),
+                            &path,
+                            &digest,
+                            mime,
+                            &description,
+                        )
+                        .await
+                    {
+                        Ok(Some(sticker_id)) => {
+                            result["sticker_id"] = json!(sticker_id);
+                        }
+                        _ => {
+                            result["sticker_saved"] = json!(false);
+                            result["sticker_error"] = json!("invalid_sticker_description");
+                        }
+                    }
                 }
                 ActionStatus::SucceededWith(result)
             }
@@ -473,15 +479,9 @@ impl ToolRuntime {
         else {
             return ActionStatus::RejectedWith(json!({"code":"invalid_arguments"}));
         };
-        let Some(origin) = action.origin.as_ref() else {
-            return ActionStatus::RejectedWith(json!({"code":"missing_origin"}));
-        };
         let reject = |code: &str| ActionStatus::RejectedWith(json!({"code":code}));
         if action.effect != Some(spec.effect) {
             return reject("invalid_tool_call");
-        }
-        if !self.platforms.reply_media(origin).await.stickers {
-            return reject("stickers_unsupported");
         }
         let path = args["path"].as_str().expect("validated path").to_owned();
         let description = args["sticker"]

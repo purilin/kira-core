@@ -349,6 +349,17 @@ impl Drawing {
             action_id: i64,
             armed: bool,
         }
+        impl ImageQuotaGuard {
+            async fn release(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.armed = false;
+                if let Err(error) = self.inbox.release_image_generation(self.action_id).await {
+                    tracing::warn!(event = "image.quota_release_failed", action_id = self.action_id, %error);
+                }
+            }
+        }
         impl Drop for ImageQuotaGuard {
             fn drop(&mut self) {
                 if self.armed {
@@ -356,7 +367,9 @@ impl Drawing {
                     let action_id = self.action_id;
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
-                            let _ = inbox.release_image_generation(action_id).await;
+                            if let Err(error) = inbox.release_image_generation(action_id).await {
+                                tracing::warn!(event = "image.quota_release_failed", action_id, %error);
+                            }
                         });
                     }
                 }
@@ -394,32 +407,40 @@ impl Drawing {
         let bytes = match result {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(code)) => {
-                let _ = inbox.release_image_generation(action.action_id).await;
+                quota_guard.release().await;
                 return reject(code);
             }
             Err(_) => {
-                let _ = inbox.release_image_generation(action.action_id).await;
+                quota_guard.release().await;
                 return reject("image_provider_timeout");
             }
         };
         let Some(mime) = image_mime(&bytes) else {
-            let _ = inbox.release_image_generation(action.action_id).await;
+            quota_guard.release().await;
             return reject("image_output_invalid");
         };
         let Ok(bytes) = validate_image(bytes, mime).await else {
-            let _ = inbox.release_image_generation(action.action_id).await;
+            quota_guard.release().await;
             return reject("image_output_invalid");
         };
         if !settings.borrow().image_generation.available() {
-            let _ = inbox.release_image_generation(action.action_id).await;
+            quota_guard.release().await;
             return reject("image_generation_disabled");
         }
-        if !matches!(inbox.conversation_blocked(origin).await, Ok(false)) {
-            let _ = inbox.release_image_generation(action.action_id).await;
-            return reject("conversation_blocked");
+        match inbox.conversation_blocked(origin).await {
+            Ok(false) => {}
+            Ok(true) => {
+                quota_guard.release().await;
+                return reject("conversation_blocked");
+            }
+            Err(error) => {
+                tracing::warn!(event = "image.block_check_failed", action_id = action.action_id, %error);
+                quota_guard.release().await;
+                return reject("image_generation_storage");
+            }
         }
         if !source_available().await {
-            let _ = inbox.release_image_generation(action.action_id).await;
+            quota_guard.release().await;
             return reject("reference_unavailable");
         }
         let extension = mime.extension();
@@ -471,8 +492,7 @@ impl Drawing {
         })
         .await;
         let Ok(Ok(path)) = save_result else {
-            let _ = inbox.release_image_generation(action.action_id).await;
-            quota_guard.armed = false;
+            quota_guard.release().await;
             return reject("image_save_failed");
         };
         quota_guard.armed = false;

@@ -23,8 +23,8 @@ const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC)
     .union(OFlags::RDONLY);
-const READ_BYTES: usize = 2048;
-const PAGE_SIZE: usize = 10;
+const READ_BYTES: usize = 8192;
+const PAGE_SIZE: usize = 30;
 
 pub struct Workspace(OwnedFd);
 
@@ -497,14 +497,14 @@ mod tests {
         let path = temp.path().join("workspace");
         let workspace = Workspace::open(&path).unwrap();
         workspace.mkdir("notes/nested").unwrap();
-        let data = format!("{}中文", "a".repeat(2047));
+        let data = format!("{}中文", "a".repeat(READ_BYTES - 1));
         workspace.write("notes/计划.txt", data.as_bytes()).unwrap();
 
         let reopened = Workspace::open(&path).unwrap();
         let first = reopened.read("notes/计划.txt", 0, false).unwrap();
-        assert_eq!(first["next_offset"], 2047);
+        assert_eq!(first["next_offset"], READ_BYTES - 1);
         assert_eq!(first["eof"], false);
-        let second = reopened.read("notes/计划.txt", 2047, false).unwrap();
+        let second = reopened.read("notes/计划.txt", (READ_BYTES - 1) as u64, false).unwrap();
         assert_eq!(second["data"], "中文");
         assert_eq!(second["eof"], true);
 

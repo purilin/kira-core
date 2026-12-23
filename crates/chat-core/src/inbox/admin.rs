@@ -60,7 +60,7 @@ impl Inbox {
             "group_observation":meter(observations,config.attention.group_observation_calls_per_day),
             "memory":meter(memory,config.memory.semantic_calls_per_day),
             "drawing":meter(images,config.image_generation.daily_limit),"drawing_enabled":config.image_generation.available() && config.workspace.enabled,
-            "drawing_provider":config.image_generation.provider,"web_search":meter(searches,20),"search_enabled":config.tools.web_search_enabled,
+            "drawing_provider":config.image_generation.provider,"web_search":meter(searches,Self::WEB_SEARCH_DAILY_LIMIT),"search_enabled":config.tools.web_search_enabled,
             "latest_chat_attempt":latest.map(|(result,at)|json!({"result":result,"at_ms":at})),"current_chat_provider":config.model.provider,"provider_balance":"unknown",
             "usage":"本次快照只反映 Core 本地配额，群巡检计入主动，主动及记忆计入总量。功能开关不保证凭据、权限或服务可用。"}),
         )

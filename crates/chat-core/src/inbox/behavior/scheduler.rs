@@ -85,8 +85,8 @@ impl Inbox {
             WHERE i.id=?1 AND i.revision=?2 AND i.status='running' AND i.kind='research'
             AND i.url IS NULL AND i.evidence IS NULL
             AND (i.action_id IS NULL OR EXISTS(SELECT 1 FROM actions a WHERE a.action_id=i.action_id AND a.status='succeeded'))
-            AND (SELECT count(*) FROM web_search_usage WHERE utc_day=?3)<20
-            ON CONFLICT DO NOTHING").bind(job.id).bind(job.revision).bind(day).execute(&self.0).await?;
+            AND (SELECT count(*) FROM web_search_usage WHERE utc_day=?3)<?4
+            ON CONFLICT DO NOTHING").bind(job.id).bind(job.revision).bind(day).bind(Self::WEB_SEARCH_DAILY_LIMIT).execute(&self.0).await?;
         Ok(result.rows_affected() == 1)
     }
 
