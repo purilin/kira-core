@@ -82,7 +82,7 @@ fn byte_limit(image_mime: Option<ImageMime>) -> usize {
 
 // A timed-out worker cannot immediately abort a decoder already running on the
 // blocking pool. Hold the permit in the decoding job so retries stay bounded.
-static DECODERS: Semaphore = Semaphore::const_new(2);
+static DECODERS: Semaphore = Semaphore::const_new(4);
 
 pub struct MediaDispatch {
     pub request: MediaRequest,

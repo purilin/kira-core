@@ -200,6 +200,14 @@ pub struct ProcessingFrame {
     pub ttl_ms: u64,
 }
 
+/// Structured terminal error metadata attached to `turn.status` when a turn fails unrecoverably.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TurnError {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Terminal turn status notification sent by `chatd` when `turn_status` is negotiated.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TurnStatusFrame {
@@ -214,6 +222,8 @@ pub struct TurnStatusFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     pub reply_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<TurnError>,
 }
 
 /// Text WebSocket frame sent from a platform adapter to `chatd`.
@@ -474,6 +484,7 @@ mod contract_tests {
             delivery: Some("conversational".into()),
             outcome: Some("replied".into()),
             reply_count: 1,
+            error: None,
         });
         let v = serde_json::to_value(&turn_status).unwrap();
         assert_eq!(v["type"], "turn.status");

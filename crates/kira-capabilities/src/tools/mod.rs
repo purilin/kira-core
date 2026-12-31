@@ -66,7 +66,7 @@ impl ToolRuntime {
             settings,
             workspace,
             image_cache: Default::default(),
-            upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(6)),
         }
     }
 
@@ -103,7 +103,9 @@ impl CatalogProvider for ToolRuntime {
         if let Some(sender) = self.platforms.turn_status_sender(scope).await
             && let Ok(Some(frame)) = self.inbox.turn_status(scope, turn_id).await
         {
-            let _ = sender.try_send(frame);
+            if let Err(err) = sender.try_send(frame) {
+                tracing::warn!(event = "turn_status.dropped", turn_id, %err);
+            }
         }
     }
     fn independent_outbox(&self) -> bool {

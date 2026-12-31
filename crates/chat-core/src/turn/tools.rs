@@ -102,7 +102,7 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         ("web_download", " web_download: download public HTTPS files into download/."),
         ("workspace_list", " workspace_list: list workspace directories and files with size and modified time."),
         ("workspace_write", " workspace_write: create or append workspace notes and files."),
-        ("workspace_edit", " workspace_edit: edit existing UTF-8 text notes in notes/ or collections/."),
+        ("workspace_edit", " workspace_edit: edit existing UTF-8 text files in the workspace."),
         ("workspace_move", " workspace_move: move or rename workspace files."),
         ("workspace_archive", " workspace_archive: safely archive mistaken or obsolete files into archive/."),
         ("workspace_search", " workspace_search: find files or text."),
@@ -375,7 +375,7 @@ pub(super) fn select(
             if cues.iter().any(|cue| text.contains(cue))
                 && let Some(tool) = catalog.tools.iter().find(|tool| tool.model_name == name)
             {
-                selection.push(tool.clone());
+                selection.insert(0, tool.clone());
             }
         }
         let ranked = crate::catalog::intent::rank(&text);
@@ -484,12 +484,25 @@ pub(super) fn select(
                     "画一",
                     "画个",
                     "画张",
+                    "画只",
+                    "画幅",
+                    "帮我画",
                     "绘制",
                     "生成图",
+                    "图片生成",
+                    "生图",
+                    "出图",
+                    "配图",
+                    "插画",
                     "做一张图",
-                    "draw ",
+                    "draw",
+                    "paint",
+                    "sketch",
+                    "generate image",
                     "generate an image",
+                    "create image",
                     "create an image",
+                    "make an image",
                 ][..],
             ),
             (
@@ -574,14 +587,18 @@ pub(super) fn prefer_next(
 }
 
 fn resume_selection(catalog: &Catalog, exchanges: &[ToolExchange]) -> Vec<CatalogTool> {
-    exchanges
-        .iter()
-        .rev()
-        .find_map(|exchange| {
-            let selected = selection_from_exchange(catalog, exchange);
-            (!selected.is_empty()).then_some(selected)
-        })
-        .unwrap_or_default()
+    let mut merged = Vec::new();
+    for exchange in exchanges.iter().rev() {
+        for tool in selection_from_exchange(catalog, exchange) {
+            if !merged
+                .iter()
+                .any(|existing: &CatalogTool| existing.model_name == tool.model_name)
+            {
+                merged.push(tool);
+            }
+        }
+    }
+    merged
 }
 
 fn selection_from_exchange(catalog: &Catalog, exchange: &ToolExchange) -> Vec<CatalogTool> {
@@ -637,7 +654,7 @@ pub(super) fn find_tools(
         .clone()
         .and_then(|args| serde_json::from_value::<Search>(args).ok())
     else {
-        return Effect::Skip("invalid_arguments");
+        return Effect::FailedWith("invalid_arguments", json!({"detail": "invalid tools_find arguments"}));
     };
     if [
         &search.platform,
@@ -649,7 +666,7 @@ pub(super) fn find_tools(
     .iter()
     .any(|field| field.as_ref().is_some_and(|value| value.len() > 256))
     {
-        return Effect::Skip("invalid_arguments");
+        return Effect::FailedWith("invalid_arguments", json!({"detail": "invalid tools_find arguments"}));
     }
     let query = search.query.as_deref().unwrap_or("").trim();
     let candidates = catalog.find_local(

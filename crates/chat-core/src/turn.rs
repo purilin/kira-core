@@ -1108,6 +1108,21 @@ where
             results,
         });
         if !next_selection.is_empty() {
+            let cap = local_slots.saturating_sub(1);
+            for tool in selection.into_iter() {
+                if next_selection.len() >= cap {
+                    break;
+                }
+                if !next_selection
+                    .iter()
+                    .any(|existing| existing.model_name == tool.model_name)
+                {
+                    next_selection.push(tool);
+                }
+            }
+            if cap > 0 && next_selection.len() > cap {
+                next_selection.truncate(cap);
+            }
             selection = next_selection;
         }
     }

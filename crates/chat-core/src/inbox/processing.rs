@@ -38,9 +38,29 @@ impl Inbox {
                 'account',e.account,'conversation',e.payload ->> '$.conversation',
                 'event_seqs',(SELECT json_group_array(event_seq) FROM turn_events WHERE turn_id=t.event_seq),
                 'read_reason',first.read_reason,'delivery',first.delivery,'outcome',t.outcome,
-                'reply_count',(SELECT count(*) FROM actions WHERE event_seq=t.event_seq AND payload ->> '$.tool' IS NULL))
+                'reply_count',(SELECT count(*) FROM actions WHERE event_seq=t.event_seq AND payload ->> '$.tool' IS NULL),
+                'error',CASE
+                    WHEN t.outcome IN ('provider_failed','incomplete','budget_exhausted')
+                      OR latest.result IN ('timeout','rate_limited','authentication','provider_unavailable','request_failed','incomplete')
+                    THEN json_object(
+                        'code', COALESCE(NULLIF(latest.result,''), t.outcome),
+                        'reason', CASE COALESCE(NULLIF(latest.result,''), t.outcome)
+                            WHEN 'timeout' THEN 'Model request timed out'
+                            WHEN 'rate_limited' THEN 'Model provider rate limited'
+                            WHEN 'authentication' THEN 'Model authentication failed'
+                            WHEN 'provider_unavailable' THEN 'Model provider unavailable'
+                            WHEN 'request_failed' THEN 'Model request failed'
+                            WHEN 'incomplete' THEN 'Model response was incomplete'
+                            WHEN 'budget_exhausted' THEN 'Turn step or tool budget exhausted'
+                            ELSE 'Turn failed'
+                        END
+                    )
+                    ELSE NULL
+                END)
              FROM turns t JOIN events e ON e.seq=t.event_seq
              LEFT JOIN turn_attempts first ON first.turn_id=t.event_seq AND first.attempt=1
+             LEFT JOIN turn_attempts latest ON latest.turn_id=t.event_seq
+               AND latest.attempt=(SELECT max(a.attempt) FROM turn_attempts a WHERE a.turn_id=t.event_seq)
              WHERE t.event_seq IN (SELECT member.turn_id FROM json_each(?) ids
                     CROSS JOIN turn_events member ON member.event_seq=ids.value)
                AND e.client_id=? AND e.account=? AND e.payload ->> '$.conversation'=?
@@ -52,7 +72,16 @@ impl Inbox {
             .fetch_all(&self.0).await?;
         frames
             .into_iter()
-            .map(|s| serde_json::from_str(&s).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+            .map(|s| {
+                let mut v: Value =
+                    serde_json::from_str(&s).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+                if let Some(obj) = v.as_object_mut()
+                    && obj.get("error").is_some_and(Value::is_null)
+                {
+                    obj.remove("error");
+                }
+                Ok(v)
+            })
             .collect()
     }
 

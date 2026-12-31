@@ -118,8 +118,8 @@ impl Menu<'_> {
         if offer_image {
             offered.push(crate::catalog::OfferedTool {
                 name: "image_open".into(),
-                description: "Open an image by ID from the current conversation or history_search. Use this only when visual information is relevant.".into(),
-                schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}),
+                description: "Open one or more images by ID from the current conversation or history_search (use id for one, or ids for multiple in one call). Use this only when visual information is relevant.".into(),
+                schema: json!({"type":"object","properties":{"id":{"type":"string"},"ids":{"type":"array","maxItems":crate::media::MAX_IMAGES_PER_TURN,"items":{"type":"string"}}},"additionalProperties":false}),
             });
         }
         if !self.allow_send {

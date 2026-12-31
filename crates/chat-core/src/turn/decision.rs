@@ -74,8 +74,25 @@ impl Evaluation<'_> {
             } else if !offered.iter().any(|tool| tool.name == call.name) {
                 if let Some(reason) = catalog.blocked.get(&call.name) {
                     Effect::Failed(reason)
+                } else if let Some(tool) = catalog.tools.iter().find(|tool| tool.model_name == call.name) {
+                    if !next_selection.iter().any(|existing| existing.model_name == tool.model_name) {
+                        next_selection.insert(0, tool.clone());
+                    }
+                    Effect::FailedWith(
+                        "tool_not_offered",
+                        json!({
+                            "tool": call.name,
+                            "detail": "This tool is authorized and has been loaded into the menu for the next step. Call it again with its exact schema, or reply directly."
+                        }),
+                    )
                 } else {
-                    Effect::Skip("tool_not_offered")
+                    Effect::FailedWith(
+                        "unknown_tool",
+                        json!({
+                            "tool": call.name,
+                            "detail": "Unknown or unavailable tool name."
+                        }),
+                    )
                 }
             } else if matches!(call.name.as_str(), platform_api::DOCS | platform_api::CALL) {
                 match call.arguments.as_ref() {
@@ -180,7 +197,7 @@ impl Evaluation<'_> {
             if let Effect::Send(message) = &mut decision.effect
                 && !replies.check(message)
             {
-                decision.effect = Effect::Skip("invalid_arguments");
+                decision.effect = Effect::FailedWith("invalid_arguments", json!({"detail": "message_send failed reply capability check"}));
             }
         }
         if let Some(status) = decisions.iter().find_map(|decision| {
@@ -246,40 +263,62 @@ async fn schedule_effect(
 
 pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
     let Some(args) = &call.arguments else {
-        return Effect::Skip("invalid_arguments");
+        return Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"}));
     };
     match call.name.as_str() {
         "turn_silent" if args.as_object().is_some_and(|o| o.is_empty()) => Effect::Disengage,
         "message_send" => {
-            OutgoingMessage::from_call(args).map_or(Effect::Skip("invalid_arguments"), Effect::Send)
+            OutgoingMessage::from_call(args).map_or(Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})), Effect::Send)
         }
-        "image_open" => args
-            .as_object()
-            .filter(|args| args.len() == 1)
-            .and_then(|args| args.get("id"))
-            .and_then(Value::as_str)
-            .filter(|id| id.len() <= 40 && parse_image_id(id).is_some())
-            .map_or(Effect::Skip("invalid_arguments"), |id| {
+        "image_open" => {
+            let Some(map) = args.as_object().filter(|args| args.len() == 1) else {
+                return Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"}));
+            };
+            if let Some(id) = map
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| id.len() <= 40 && parse_image_id(id).is_some())
+            {
                 Effect::Found(json!({"id":id,"image_status":"requested"}))
-            }),
+            } else if let Some(list) = map.get("ids").and_then(Value::as_array) {
+                if list.is_empty() || list.len() > crate::media::MAX_IMAGES_PER_TURN {
+                    return Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"}));
+                }
+                let mut ids = Vec::with_capacity(list.len());
+                for item in list {
+                    let Some(id) = item
+                        .as_str()
+                        .filter(|id| id.len() <= 40 && parse_image_id(id).is_some())
+                    else {
+                        return Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"}));
+                    };
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                Effect::Found(json!({"ids":ids,"image_status":"requested"}))
+            } else {
+                Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"}))
+            }
+        }
         "memory_manage" => {
             let Some(mut params) = args.as_object().cloned() else {
-                return Effect::Skip("invalid_arguments");
+                return Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"}));
             };
             let operation = params.remove("operation");
             let params = Value::Object(params);
             match operation.as_ref().and_then(Value::as_str) {
                 Some("remember") => serde_json::from_value(params)
-                    .map_or(Effect::Skip("invalid_arguments"), Effect::Memory),
+                    .map_or(Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})), Effect::Memory),
                 Some("schedule") => serde_json::from_value(params)
-                    .map_or(Effect::Skip("invalid_arguments"), Effect::FollowUp),
+                    .map_or(Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})), Effect::FollowUp),
                 Some("close") if params.as_object().is_some_and(|args| args.len() == 1) => {
                     params["id"]
                         .as_i64()
                         .filter(|id| *id > 0)
-                        .map_or(Effect::Skip("invalid_arguments"), Effect::FollowUpClose)
+                        .map_or(Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})), Effect::FollowUpClose)
                 }
-                _ => Effect::Skip("invalid_arguments"),
+                _ => Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})),
             }
         }
         "contact_remember" => {
@@ -297,7 +336,7 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
                         hours: hours as u32,
                     }
                 }
-                _ => Effect::Skip("invalid_arguments"),
+                _ => Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})),
             }
         }
         "contact_relationship" => {
@@ -315,14 +354,14 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
                         invited,
                     }
                 }
-                _ => Effect::Skip("invalid_arguments"),
+                _ => Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})),
             }
         }
         "contact_preference" => {
             let pref = serde_json::from_value::<ContactPreference>(args.clone()).ok();
             match pref {
                 Some(ContactPreference::Snooze { hours }) if !(1..=8760).contains(&hours) => {
-                    Effect::Skip("invalid_arguments")
+                    Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"}))
                 }
                 Some(pref)
                     if args.as_object().is_some_and(|o| {
@@ -336,7 +375,7 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
                 {
                     Effect::Preference(pref)
                 }
-                _ => Effect::Skip("invalid_arguments"),
+                _ => Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})),
             }
         }
         "attention_disengage" if args.as_object().is_some_and(|obj| obj.is_empty()) => {
@@ -353,8 +392,8 @@ pub(crate) fn builtin_effect(call: &RequestedCall) -> Effect {
                         .as_ref()
                         .is_none_or(|kind| !kind.trim().is_empty() && kind.len() <= 128)
             })
-            .map_or(Effect::Skip("invalid_arguments"), Effect::Watch),
-        _ => Effect::Skip("unknown_tool"),
+            .map_or(Effect::FailedWith("invalid_arguments", json!({"detail": "invalid arguments for tool"})), Effect::Watch),
+        _ => Effect::FailedWith("unknown_tool", json!({"detail": "unknown tool name"})),
     }
 }
 

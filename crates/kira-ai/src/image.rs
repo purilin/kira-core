@@ -45,9 +45,12 @@ pub async fn generate_openai(
     prompt: &str,
     ratio: &str,
     max_bytes: usize,
-    reference: Option<ImageReference>,
+    references: Vec<ImageReference>,
 ) -> Result<OpenaiImageOutput, &'static str> {
     let dalle = matches!(model, "dall-e-2" | "dall-e-3");
+    if dalle && references.len() > 1 {
+        return Err("image_edit_rejected");
+    }
     let size = match ratio {
         "3:2" if model == "dall-e-3" => "1792x1024",
         "2:3" if model == "dall-e-3" => "1024x1792",
@@ -59,26 +62,33 @@ pub async fn generate_openai(
     let request = client
         .post(url.clone())
         .header(reqwest::header::AUTHORIZATION, key);
-    let edit = reference.is_some();
-    let request = if let Some(reference) = reference {
+    let edit = !references.is_empty();
+    let request = if edit {
         use reqwest::multipart::{Form, Part};
-        let part = Part::bytes(reference.bytes)
-            .file_name(format!("reference.{}", reference.mime.extension()))
-            .mime_str(reference.mime.as_str())
-            .map_err(|_| "reference_invalid")?;
-        let form = Form::new();
-        let form = if dalle {
-            form.text("response_format", "b64_json")
-        } else {
-            form
-        };
-        request.multipart(
-            form.text("model", model.to_owned())
-                .text("prompt", prompt.to_owned())
-                .text("size", size)
-                .text("n", "1")
-                .part("image", part),
-        )
+        let multi = references.len() > 1;
+        let mut form = Form::new();
+        if dalle {
+            form = form.text("response_format", "b64_json");
+        }
+        form = form
+            .text("model", model.to_owned())
+            .text("prompt", prompt.to_owned())
+            .text("size", size)
+            .text("n", "1");
+        for (index, reference) in references.into_iter().enumerate() {
+            let filename = if multi {
+                format!("reference_{index}.{}", reference.mime.extension())
+            } else {
+                format!("reference.{}", reference.mime.extension())
+            };
+            let part = Part::bytes(reference.bytes)
+                .file_name(filename)
+                .mime_str(reference.mime.as_str())
+                .map_err(|_| "reference_invalid")?;
+            let field = if multi { "image[]" } else { "image" };
+            form = form.part(field, part);
+        }
+        request.multipart(form)
     } else {
         let mut data = json!({"model": model, "prompt": prompt, "size": size, "n": 1});
         if dalle {

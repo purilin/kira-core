@@ -13,8 +13,8 @@ use tokio::time::{Instant, timeout_at};
 pub use kira_protocol::{ImageMime, MAX_IMAGE_BYTES, MAX_PARTS_PER_EVENT};
 
 pub const MAX_IMAGE_PIXELS: u64 = 16_000_000;
-pub const MAX_IMAGES_PER_TURN: usize = 2;
-pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(3);
+pub const MAX_IMAGES_PER_TURN: usize = 6;
+pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImageRequest {
@@ -748,63 +748,121 @@ impl OpenImages {
                 {
                     continue;
                 }
-                let Some((id, key)) = call
-                    .arguments
-                    .as_ref()
-                    .and_then(|args| args["id"].as_str())
-                    .and_then(|id| parse_image_id(id).map(|key| (id, key)))
-                else {
+                let Some(args) = call.arguments.as_ref() else {
                     continue;
                 };
-                if !self.images.contains_key(&key) && self.images.len() < MAX_IMAGES_PER_TURN {
-                    let downloaded = match inbox.media_source(scope, key.0, through).await? {
+                let (is_batch, requested): (bool, Vec<(&str, (i64, i64))>) =
+                    if let Some(id) = args.get("id").and_then(Value::as_str) {
+                        let Some(key) = parse_image_id(id) else {
+                            continue;
+                        };
+                        (false, vec![(id, key)])
+                    } else if let Some(list) = args.get("ids").and_then(Value::as_array) {
+                        let mut parsed = Vec::new();
+                        for item in list {
+                            if let Some(id) = item.as_str()
+                                && let Some(key) = parse_image_id(id)
+                                && !parsed.iter().any(|(_, existing)| *existing == key)
+                            {
+                                parsed.push((id, key));
+                            }
+                        }
+                        if parsed.is_empty() {
+                            continue;
+                        }
+                        (true, parsed)
+                    } else {
+                        continue;
+                    };
+
+                let mut to_fetch = Vec::new();
+                for &(_, key) in &requested {
+                    if self.images.contains_key(&key)
+                        || self.images.len() + to_fetch.len() >= MAX_IMAGES_PER_TURN
+                    {
+                        continue;
+                    }
+                    if inbox.image_source_invalidated(key.0).await? {
+                        self.images.insert(key, Err(ImageStatus::Unavailable));
+                        continue;
+                    }
+                    match inbox.media_source(scope, key.0, through).await? {
                         Some(source) => match image_request(
                             scope,
                             &source.event,
                             key.1 as usize,
                             &source.event.content["parts"][key.1 as usize],
                         ) {
-                            Ok(request) => {
-                                match timeout_at(deadline, runtime.open_image(&request)).await {
-                                    Ok(Ok(bytes)) if bytes.len() <= MAX_IMAGE_BYTES => {
-                                        Ok((request.mime, bytes))
-                                    }
-                                    Ok(Ok(_)) => Err(ImageStatus::TooLarge),
-                                    Ok(Err(status)) => Err(status),
-                                    Err(_) => Err(ImageStatus::Timeout),
-                                }
+                            Ok(request) => to_fetch.push((key, request)),
+                            Err(status) => {
+                                self.images.insert(key, Err(status));
                             }
-                            Err(status) => Err(status),
                         },
-                        None => Err(ImageStatus::Unavailable),
-                    };
-                    self.images.insert(key, downloaded);
-                }
-                let status = match self.images.get(&key) {
-                    Some(Ok((mime, bytes))) if !inbox.image_source_invalidated(key.0).await? => {
-                        if !sources
-                            .iter()
-                            .any(|source: &ImageSource| source.key() == key)
-                        {
-                            output.push(InputPart::Text(json!({"opened_image":id}).to_string()));
-                            output.push(InputPart::Image {
-                                mime: *mime,
-                                bytes: bytes.clone(),
-                            });
-                            sources.push(ImageSource {
-                                seq: key.0,
-                                part_index: key.1,
-                                used: true,
-                            });
+                        None => {
+                            self.images.insert(key, Err(ImageStatus::Unavailable));
                         }
-                        "ready"
                     }
-                    Some(Err(status)) => status.as_str(),
-                    Some(Ok(_)) => "unavailable",
-                    None => "not_selected",
-                };
-                *result = json!({"status": if status == "ready" { "succeeded" } else { "unavailable" },
-                    "data":{"id":id,"image_status":status}});
+                }
+                if !to_fetch.is_empty() {
+                    let fetched = futures_util::future::join_all(to_fetch.into_iter().map(
+                        |(key, request)| async move {
+                            let result = match timeout_at(deadline, runtime.open_image(&request)).await
+                            {
+                                Ok(Ok(bytes)) if bytes.len() <= MAX_IMAGE_BYTES => {
+                                    Ok((request.mime, bytes))
+                                }
+                                Ok(Ok(_)) => Err(ImageStatus::TooLarge),
+                                Ok(Err(status)) => Err(status),
+                                Err(_) => Err(ImageStatus::Timeout),
+                            };
+                            (key, result)
+                        },
+                    ))
+                    .await;
+                    for (key, downloaded) in fetched {
+                        self.images.insert(key, downloaded);
+                    }
+                }
+                let mut statuses = Vec::with_capacity(requested.len());
+                for (id, key) in requested {
+                    let status = match self.images.get(&key) {
+                        Some(Ok((mime, bytes))) if !inbox.image_source_invalidated(key.0).await? => {
+                            if !sources
+                                .iter()
+                                .any(|source: &ImageSource| source.key() == key)
+                            {
+                                output.push(InputPart::Text(json!({"opened_image":id}).to_string()));
+                                output.push(InputPart::Image {
+                                    mime: *mime,
+                                    bytes: bytes.clone(),
+                                });
+                                sources.push(ImageSource {
+                                    seq: key.0,
+                                    part_index: key.1,
+                                    used: true,
+                                });
+                            }
+                            "ready"
+                        }
+                        Some(Err(status)) => status.as_str(),
+                        Some(Ok(_)) => "unavailable",
+                        None => "not_selected",
+                    };
+                    statuses.push((id, status));
+                }
+                if !is_batch {
+                    let (id, status) = statuses[0];
+                    *result = json!({"status": if status == "ready" { "succeeded" } else { "unavailable" },
+                        "data":{"id":id,"image_status":status}});
+                } else {
+                    let any_ready = statuses.iter().any(|(_, status)| *status == "ready");
+                    let items: Vec<Value> = statuses
+                        .into_iter()
+                        .map(|(id, status)| json!({"id":id,"image_status":status}))
+                        .collect();
+                    *result = json!({"status": if any_ready { "succeeded" } else { "unavailable" },
+                        "data":{"images":items}});
+                }
             }
         }
         Ok(TurnMedia {

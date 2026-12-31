@@ -204,7 +204,11 @@ impl ToolRuntime {
                 Service::Mcp => mcp::run(&remote, &t, &spec.id, &args).await,
             }
         };
-        match tokio::time::timeout(Duration::from_secs(25), run)
+        let timeout = match service {
+            Service::Transcription => Duration::from_secs(60),
+            Service::Mcp => Duration::from_secs(25),
+        };
+        match tokio::time::timeout(timeout, run)
             .await
             .unwrap_or(Err("service_timeout"))
         {

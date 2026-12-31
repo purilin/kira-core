@@ -198,7 +198,7 @@ impl Workspace {
             activity_kind: None,
             id: Self::SAVE_ATTACHMENT.into(), category: "files".into(), effect: EffectKind::Write,
             min_role: None,
-            description: "Save the original incoming image or attachment to a file in the shared workspace.".into(),
+            description: "Save the original incoming image or attachment to a file in the workspace.".into(),
             usage: "Pass the attachment ID from this conversation or history_search and a new relative file path, including the filename. Parent directories are created. One call transfers the bytes directly. Wait for the result before confirming.".into(),
             input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":48},
                 "path":{"type":"string","minLength":1,"maxLength":1024}},"required":["id","path"],"additionalProperties":false}),
@@ -246,7 +246,7 @@ impl Workspace {
             activity_kind: None,
             id: Self::UPLOAD.into(), category: "files".into(), effect: EffectKind::Write,
             min_role: None,
-            description: "Upload a file from the shared workspace to the current conversation.".into(),
+            description: "Upload a file from the workspace to the current conversation.".into(),
             usage: "Use a relative path. Confirm that a prior write succeeded before uploading the same path.".into(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","maxLength":1024}},"required":["path"],"additionalProperties":false}),
             output_schema: json!({"type":"object"}),
@@ -335,14 +335,14 @@ impl Workspace {
             ),
             spec(
                 "workspace.edit",
-                "Edit an existing UTF-8 text file under notes/ or collections/ by replacing an exact text snippet. Set replace_all=true to replace all occurrences.",
+                "Edit an existing UTF-8 text file in the workspace (outside archive/ and stickers/) by replacing an exact text snippet. Set replace_all=true to replace all occurrences.",
                 EffectKind::Write,
                 json!({"path":path,"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}}),
                 json!(["path", "old_text", "new_text"]),
             ),
             spec(
                 "workspace.move",
-                "Move or rename a regular file within the shared workspace without overwriting an existing destination. Pass on_conflict='rename' to auto-suffix (-1, -2) if the destination exists. Useful for archiving downloads from download/ into long-term directories like collections/ or notes/.",
+                "Move or rename a regular file within the workspace without overwriting an existing destination. Pass on_conflict='rename' to auto-suffix (-1, -2) if the destination exists. Useful for archiving downloads from download/ into long-term directories like collections/ or notes/.",
                 EffectKind::Write,
                 json!({"from":path,"to":path,"on_conflict":{"type":"string","enum":["error","rename"]}}),
                 json!(["from", "to"]),
@@ -1187,7 +1187,7 @@ impl Workspace {
         })?;
         match zone {
             WorkspaceZone::Session => {
-                if logical.len() < 2 || !matches!(logical[0].as_str(), "notes" | "collections") {
+                if logical.is_empty() || matches!(logical[0].as_str(), "archive" | "stickers") {
                     return Err("permission_denied");
                 }
             }

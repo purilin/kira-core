@@ -37,11 +37,16 @@ async fn drawing_server() -> (std::net::SocketAddr, JoinHandle<()>, Vec<u8>) {
                 for field in [
                     "name=\"prompt\"\r\n\r\nwatercolor",
                     "name=\"model\"\r\n\r\ngpt-image-1",
-                    "name=\"image\"; filename=\"reference.png\"",
                     "image/png",
                     "name=\"size\"\r\n\r\n1024x1024",
                 ] {
                     assert!(form.contains(field), "{field}");
+                }
+                if form.contains("name=\"image[]\"") {
+                    assert!(form.contains("name=\"image[]\"; filename=\"reference_0.png\""));
+                    assert!(form.contains("name=\"image[]\"; filename=\"reference_1.png\""));
+                } else {
+                    assert!(form.contains("name=\"image\"; filename=\"reference.png\""));
                 }
                 assert!(body.windows(input.len()).any(|window| window == input));
                 axum::Json(json!({"data":[{"b64_json":STANDARD.encode(&input)}]}))
@@ -61,7 +66,7 @@ async fn mock_adapter(
     original: Vec<u8>,
 ) -> (JoinHandle<()>, JoinHandle<()>) {
     use tokio::sync::{mpsc, oneshot};
-    let (media_requests, mut media) = mpsc::channel(1);
+    let (media_requests, mut media) = mpsc::channel(4);
     let (checks, mut queries) = mpsc::channel::<crate::platforms::authorization::Query>(8);
     inbox.issue("adapter", "adapter", "test").await.unwrap();
     inbox.require_adapter_roles("adapter").await.unwrap();
@@ -106,15 +111,23 @@ async fn mock_adapter(
     session.media.fetch = true;
     platforms.register("adapter".into(), session).await;
     let fetch = tokio::spawn(async move {
-        let request = media.recv().await.unwrap();
-        assert_eq!(
-            serde_json::to_value(request.frame(uuid::Uuid::nil())).unwrap()["external_event_id"],
-            "chat"
-        );
-        let authority = request.authority.as_ref().unwrap();
-        assert_eq!(authority.revision, "r1");
-        assert_eq!(authority.actors, ["guest"]);
-        request.completion.send(Ok(original)).unwrap();
+        let mut count = 0usize;
+        while let Some(request) = media.recv().await {
+            let ext_id = serde_json::to_value(request.frame(uuid::Uuid::nil())).unwrap()
+                ["external_event_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(matches!(ext_id.as_str(), "chat" | "mixed"), "{ext_id}");
+            let authority = request.authority.as_ref().unwrap();
+            assert_eq!(authority.revision, "r1");
+            assert_eq!(authority.actors, ["guest"]);
+            request.completion.send(Ok(original.clone())).unwrap();
+            count += 1;
+            if count == 2 {
+                break;
+            }
+        }
     });
     (responder, fetch)
 }
@@ -140,6 +153,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
                 let value = result["data"]["path"]
                     .as_str()
                     .or_else(|| result["data"]["code"].as_str())
+                    .or_else(|| result["status"].as_str())
                     .unwrap();
                 self.0.lock().unwrap().push(value.into());
                 return Ok(ModelStep::default());
@@ -174,7 +188,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
     let inbox = Inbox::open(&database).await.unwrap();
     let credentials = Arc::new(crate::ai::credentials::ModelCredentials::load(&database));
     let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
-    let config = Config::parse(&format!("[image_generation]\nenabled=true\nprovider='openai'\ndaily_limit=3\nbase_url='http://{addr}/v1'")).unwrap();
+    let config = Config::parse(&format!("[image_generation]\nenabled=true\nprovider='openai'\ndaily_limit=4\nbase_url='http://{addr}/v1'")).unwrap();
     credentials
         .save_image_key(&config.image_generation, "image-fixture-key")
         .await
@@ -217,10 +231,19 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
     let day = chat_core::clock::utc_today();
     let (responder, fetch) = mock_adapter(&runtime.platforms, &inbox, original).await;
     for id in [
-        "first", "missing", "invalid", "both", "chat", "file", "limit",
+        "first",
+        "missing",
+        "invalid",
+        "empty_arr",
+        "too_many",
+        "sessions",
+        "chat",
+        "file",
+        "mixed",
+        "limit",
     ] {
         let mut next = event(id);
-        if id == "chat" {
+        if matches!(id, "chat" | "mixed") {
             next.content = json!({"text":"把这张图改成水彩风","parts":[{"type":"image","media_ref":"photo","mime":"image/png"}]});
         }
         let seq = inbox.publish(&origin.client_id, &next).await.unwrap().seq;
@@ -229,11 +252,22 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
             "file" => {
                 json!({"prompt":"watercolor","reference_path":driver.0.lock().unwrap()[0]})
             }
+            "mixed" => {
+                json!({
+                    "prompt":"watercolor",
+                    "image_ids":[format!("img_{seq}_0"), format!("img_{seq}_0")],
+                    "reference_paths":[driver.0.lock().unwrap()[0]]
+                })
+            }
             "missing" => json!({"prompt":"watercolor","image_id":format!("img_{}_0",seq+1)}),
             "invalid" => json!({"prompt":"watercolor","reference_path":"not-an-image.png"}),
-            "both" => {
-                json!({"prompt":"watercolor","image_id":"img_1_0","reference_path":"image.png"})
-            }
+            "empty_arr" => json!({"prompt":"watercolor","image_ids":[]}),
+            "too_many" => json!({
+                "prompt":"watercolor",
+                "image_ids":["img_1_0","img_2_0","img_3_0"],
+                "reference_paths":["a.png","b.png"]
+            }),
+            "sessions" => json!({"prompt":"watercolor","reference_paths":["sessions/other/x.png"]}),
             _ => json!({"prompt":"blue heron","aspect_ratio":"3:2"}),
         };
         let run = || {
@@ -267,19 +301,21 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        results[1..4],
+        results[1..6],
         [
             "reference_unavailable",
             "reference_invalid",
-            "choose_one_reference"
+            "invalid_arguments",
+            "too_many_references",
+            "permission_denied"
         ]
     );
-    for edited in &results[4..6] {
+    for edited in &results[6..9] {
         assert!(edited.starts_with("generated/"), "{edited}");
         assert_ne!(*edited, results[0]);
     }
-    assert_eq!(results[6], "image_daily_limit");
-    assert_eq!(inbox.image_generation_used(&day).await.unwrap(), 3);
+    assert_eq!(results[9], "image_daily_limit");
+    assert_eq!(inbox.image_generation_used(&day).await.unwrap(), 4);
     // Permission to draw from text alone does not grant either source.
     update.send_modify(|c| c.permissions.internal.mode = chat_core::permissions::Mode::Roles);
     let restricted = runtime
@@ -293,7 +329,12 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
         .unwrap()
         .spec
         .input_schema["properties"];
-    assert!(fields.get("image_id").is_none() && fields.get("reference_path").is_none());
+    assert!(
+        fields.get("image_id").is_none()
+            && fields.get("image_ids").is_none()
+            && fields.get("reference_path").is_none()
+            && fields.get("reference_paths").is_none()
+    );
     assert!(fields.get("prompt").is_some());
     update.send_modify(|c| c.image_generation.enabled = false);
     assert!(!visible(

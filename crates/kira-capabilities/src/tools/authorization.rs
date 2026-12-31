@@ -218,7 +218,7 @@ impl ToolRuntime {
             && action
                 .arguments
                 .as_ref()
-                .is_some_and(|args| args.get("image_id").is_some());
+                .is_some_and(crate::ai::image::has_chat_reference);
         let transfer = if chat_reference {
             Some(("media.fetch", "image_open"))
         } else {
@@ -392,12 +392,17 @@ impl ToolRuntime {
         policy: &chat_core::permissions::InternalPermissions,
     ) -> bool {
         let tool = action.tool.as_deref().unwrap_or_default();
+        let workspace_paths = action
+            .arguments
+            .as_ref()
+            .map(crate::ai::image::collect_reference_paths)
+            .unwrap_or_default();
         if tool != crate::ai::image::TOOL
             || !self.image_allowed(&origin.client_id, origin_role)
-            || (action
-                .arguments
-                .as_ref()
-                .is_some_and(|args| args.get("reference_path").is_some())
+            || workspace_paths
+                .iter()
+                .any(|p| Workspace::is_sessions_path(p))
+            || (!workspace_paths.is_empty()
                 && !self.local_allowed(&origin.client_id, origin_role, "workspace.read", false))
         {
             return false;

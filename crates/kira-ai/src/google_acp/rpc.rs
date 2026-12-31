@@ -32,7 +32,7 @@ struct ImageTool {
     permission_granted: bool,
     observed_request: bool,
     image_name: String,
-    reference: Option<String>,
+    references: Vec<String>,
     reference_seen: bool,
     id: Option<String>,
     completed: bool,
@@ -52,25 +52,44 @@ impl ImageTool {
                 .is_some_and(|(base, ext)| base == self.image_name && image_extension(ext))
     }
 
+    fn is_staged_reference_relative(relative: &str) -> bool {
+        let Some(file) = relative.strip_prefix("input/") else {
+            return false;
+        };
+        if file.contains(['/', '\\']) {
+            return false;
+        }
+        let Some((stem, ext)) = file.rsplit_once('.') else {
+            return false;
+        };
+        if !image_extension(ext) {
+            return false;
+        }
+        stem == "reference"
+            || stem
+                .strip_prefix("reference_")
+                .is_some_and(|idx| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     fn matches_paths(&self, paths: &Value) -> bool {
-        let Some(expected) = &self.reference else {
+        if self.references.is_empty() {
             return paths == &json!([]);
-        };
-        let Some([path]) = paths.as_array().map(Vec::as_slice) else {
+        }
+        let Some(items) = paths.as_array() else {
             return false;
         };
-        let Some(path) = path.as_str() else {
+        if items.len() != self.references.len() {
             return false;
-        };
-        let relative = path.strip_prefix("./").unwrap_or(path);
-        path == expected
-            || (matches!(
-                relative,
-                "input/reference.png"
-                    | "input/reference.jpg"
-                    | "input/reference.webp"
-                    | "input/reference.gif"
-            ) && std::path::Path::new(expected).ends_with(relative))
+        }
+        items.iter().zip(&self.references).all(|(item, expected)| {
+            let Some(path) = item.as_str() else {
+                return false;
+            };
+            let relative = path.strip_prefix("./").unwrap_or(path);
+            path == expected
+                || (Self::is_staged_reference_relative(relative)
+                    && std::path::Path::new(expected).ends_with(relative))
+        })
     }
 
     // Creative fields can change. Only authorize this drawing and its staged
@@ -161,7 +180,7 @@ impl ImageTool {
             );
         Ok(ImageCall {
             id,
-            matches_request: drawing && named && (self.reference.is_none() || confirmed),
+            matches_request: drawing && named && (self.references.is_empty() || confirmed),
             confirmed,
         })
     }
@@ -282,14 +301,14 @@ impl Client {
         has_api_key: bool,
         model: &str,
         image_name: &str,
-        reference: Option<String>,
+        references: Vec<String>,
     ) -> Result<String, String> {
         let (id, _) = self.model_session(cwd, has_api_key, false, model).await?;
         self.image_tool = Some(ImageTool {
             permission_granted: false,
             observed_request: false,
             image_name: image_name.into(),
-            reference,
+            references,
             reference_seen: false,
             id: None,
             completed: false,
@@ -311,7 +330,7 @@ impl Client {
         if self
             .image_tool
             .as_ref()
-            .is_some_and(|tool| tool.reference.is_some() && !tool.reference_seen)
+            .is_some_and(|tool| !tool.references.is_empty() && !tool.reference_seen)
         {
             return Err("Antigravity did not confirm the reference image".into());
         }
@@ -630,7 +649,7 @@ mod tests {
             permission_granted: false,
             observed_request: false,
             image_name: "kira_test".into(),
-            reference: Some("/input/reference.png".into()),
+            references: vec!["/input/reference.png".into()],
             reference_seen: false,
             id: None,
             completed: false,
@@ -719,5 +738,24 @@ mod tests {
         let mut other = update;
         other["name"] = json!("different_tool");
         assert!(tool().observe(&other).is_err());
+
+        let multi = ImageTool {
+            permission_granted: false,
+            observed_request: false,
+            image_name: "kira_multi".into(),
+            references: vec![
+                "/tmp/work/input/reference_0.png".into(),
+                "/tmp/work/input/reference_1.jpg".into(),
+            ],
+            reference_seen: false,
+            id: None,
+            completed: false,
+        };
+        assert!(multi.matches_paths(&json!(["input/reference_0.png", "input/reference_1.jpg"])));
+        assert!(multi.matches_paths(&json!(["./input/reference_0.png", "/tmp/work/input/reference_1.jpg"])));
+        assert!(!multi.matches_paths(&json!(["input/reference_1.jpg", "input/reference_0.png"])));
+        assert!(!multi.matches_paths(&json!(["input/reference_0.png", "input/reference_0.png"])));
+        assert!(!multi.matches_paths(&json!(["input/../reference_0.png", "input/reference_1.jpg"])));
+        assert!(!multi.matches_paths(&json!(["input/reference_0.png"])));
     }
 }

@@ -28,7 +28,7 @@ use chat_core::{
     config::Config,
     event::{Delivery, Event, Hint},
     inbox::Inbox,
-    media::{ImageStatus, MAX_IMAGE_BYTES, MAX_IMAGES_PER_TURN},
+    media::{ImageStatus, MAX_IMAGE_BYTES},
     plugin::PluginRegistry,
     turn::ActionStatus,
 };
@@ -304,7 +304,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     let mut config_results = HashMap::<Uuid, oneshot::Sender<Value>>::new();
     let (sender, mut replaced) = oneshot::channel();
     let (actions, mut pending_actions) = mpsc::channel::<Dispatch>(8);
-    let (media_requests, mut pending_media) = mpsc::channel::<MediaDispatch>(MAX_IMAGES_PER_TURN);
+    const MAX_CONCURRENT_MEDIA_UPLOADS: usize = 8;
+    let (media_requests, mut pending_media) = mpsc::channel::<MediaDispatch>(MAX_CONCURRENT_MEDIA_UPLOADS);
     let mut uploads = HashMap::<Uuid, Upload>::new();
     let mut results = HashMap::<i64, PendingResult>::new();
     // Apply the durable declaration in the same order as session replacement.
@@ -571,7 +572,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                         continue;
                     }
                     uploads.retain(|_, upload| !upload.completion.is_closed());
-                    if uploads.len() >= MAX_IMAGES_PER_TURN
+                    if uploads.len() >= MAX_CONCURRENT_MEDIA_UPLOADS
                         || !accounts.contains(&dispatch.request.scope.account)
                         || !gateway.verify_client(&client, &digest).await
                         || gateway.platforms.current(&client, session).await.is_none_or(|current| {

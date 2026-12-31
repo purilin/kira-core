@@ -437,7 +437,7 @@ pub async fn run(mut action: Action, browse: bool) -> ActionStatus {
         return ActionStatus::Rejected;
     };
     match tokio::time::timeout(
-        Duration::from_secs(9),
+        Duration::from_secs(20),
         read(args["url"].as_str().unwrap(), browse),
     )
     .await

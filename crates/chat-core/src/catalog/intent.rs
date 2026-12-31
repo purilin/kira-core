@@ -113,7 +113,39 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
             "换个",
         ]));
     let mut scored = [
-        (super::IMAGE_GENERATE, if redraw { 12 } else { 0 }),
+        (
+            super::IMAGE_GENERATE,
+            if redraw {
+                12
+            } else if has(&[
+                "画一",
+                "画个",
+                "画张",
+                "画只",
+                "画幅",
+                "帮我画",
+                "绘制",
+                "生图",
+                "出图",
+                "配图",
+                "插画",
+                "生成图",
+                "图片生成",
+                "做一张图",
+                "draw",
+                "paint",
+                "sketch",
+                "generate image",
+                "generate an image",
+                "create image",
+                "create an image",
+                "make an image",
+            ]) {
+                10
+            } else {
+                0
+            },
+        ),
         (
             "web_fetch",
             if url && open

@@ -17,6 +17,8 @@ use tokio::sync::{Semaphore, watch};
 
 pub use chat_core::catalog::IMAGE_GENERATE as TOOL;
 pub const TARGET: &str = "host:image_generation";
+pub const MAX_REFERENCE_IMAGES: usize = 4;
+pub const MAX_TOTAL_REFERENCE_BYTES: usize = 24 * 1024 * 1024;
 const RATIOS: &[&str] = &["1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16"];
 
 pub fn spec(provider: ImageProvider) -> ToolSpec {
@@ -29,7 +31,7 @@ pub fn spec(provider: ImageProvider) -> ToolSpec {
         id: TOOL.into(),
         category: "images".into(),
         description: "按文字生成一张图，保存到当前会话工作区 generated/ 并默认发回当前会话。".into(),
-        usage: "仅在明确要求创作或改图时使用。请顺手提供一个简短可读的 title 作为保存文件名。改图必须带一张指定的参考图，prompt 写出保留和修改的内容。早期图片可用 history_search 找 ID。缺图或失败时询问，勿自行改成文生图。默认自动发回当前会话（send_to_chat=true）；若只需保存不发送则传 send_to_chat=false。如果是创作表情包且希望直接收进表情库复用，可附带简短情绪与画面关键词 sticker。".into(),
+        usage: "仅在明确要求创作或改图时使用。请顺手提供一个简短可读的 title 作为保存文件名。改图或融合参考图时可传入 1~4 张参考图（单张可用 image_id/reference_path，多张可用 image_ids/reference_paths，支持混用，总数不超过 4 张），并在 prompt 中说明保留、融合和修改的内容。早期图片可用 history_search 找 ID。缺图或失败时询问，勿自行改成文生图。默认自动发回当前会话（send_to_chat=true）；若只需保存不发送则传 send_to_chat=false。如果是创作表情包且希望直接收进表情库复用，可附带简短情绪与画面关键词 sticker。".into(),
         effect: EffectKind::Write,
         activity_kind: None,
         min_role: None,
@@ -37,8 +39,10 @@ pub fn spec(provider: ImageProvider) -> ToolSpec {
             "prompt":{"type":"string","minLength":1,"maxLength":4000},
             "title":{"type":"string","minLength":1,"maxLength":80,"description":"简短可读的图片标题，用作保存文件名（如 橘猫喝咖啡）。"},
             "aspect_ratio":{"type":"string","enum":ratios},
-            "image_id":{"type":"string","minLength":1,"maxLength":64,"description":"本会话原图的 image_id，如 img_18_0。直接传 ID，无需先看图或保存。"},
-            "reference_path":{"type":"string","minLength":1,"maxLength":1024,"description":"已保存图片的工作区相对路径，如 generated/example.png。与 image_id 二选一。"},
+            "image_id":{"type":"string","minLength":1,"maxLength":64,"description":"本会话单张原图的 image_id，如 img_18_0。直接传 ID，无需先看图或保存。"},
+            "image_ids":{"type":"array","maxItems":MAX_REFERENCE_IMAGES,"items":{"type":"string","minLength":1,"maxLength":64},"description":"本会话多张参考图的 image_id 列表（最多 4 张），如 [\"img_18_0\",\"img_18_1\"]。可与 reference_paths 混用，总数不超过 4 张。"},
+            "reference_path":{"type":"string","minLength":1,"maxLength":1024,"description":"已保存图片的工作区相对路径，如 generated/example.png。"},
+            "reference_paths":{"type":"array","maxItems":MAX_REFERENCE_IMAGES,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"工作区多张已保存图片的相对路径列表（最多 4 张），如 [\"generated/a.png\",\"generated/b.png\"]。可与 image_ids 混用，总数不超过 4 张。"},
             "send_to_chat":{"type":"boolean","description":"生成后是否自动发回当前会话，默认 true。仅保存不发送时传 false。"},
             "sticker":{"type":"string","minLength":1,"maxLength":96,"description":"可选。要把新生成的图片直接收藏进表情库复用时填写简短画面、情绪、适用场景关键词。"}
         },"required":["prompt"],"additionalProperties":false}),
@@ -52,9 +56,11 @@ pub fn limit_references(spec: &mut ToolSpec, chat: bool, files: bool) {
         .expect("drawing schema");
     if !chat {
         fields.remove("image_id");
+        fields.remove("image_ids");
     }
     if !files {
         fields.remove("reference_path");
+        fields.remove("reference_paths");
     }
     if chat || files {
         spec.description.push_str(" 支持图生图、参考图重绘和编辑。");
@@ -137,65 +143,69 @@ pub(crate) fn build_image_filename(
     }
 }
 
-async fn reference_image(
-    inbox: &Inbox,
-    workspace: &Arc<Workspace>,
-    platforms: &PlatformSessions,
-    action: &Action,
-    args: &Value,
-) -> Result<Option<Reference>, &'static str> {
-    let bytes = match (args["image_id"].as_str(), args["reference_path"].as_str()) {
-        (None, None) => return Ok(None),
-        (Some(_), Some(_)) => return Err("choose_one_reference"),
-        (Some(id), None) => {
-            let origin = action.origin.as_ref().ok_or("invalid_arguments")?;
-            let source = inbox
-                .action_attachment_source(origin, id, action.action_id)
-                .await
-                .ok()
-                .flatten()
-                .filter(|source| source.kind == "image")
-                .ok_or("reference_unavailable")?;
-            if source
-                .size_bytes
-                .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
-            {
-                return Err("reference_too_large");
-            }
-            let media = platforms
-                .fetch_attachment(&source, action.authority.as_ref())
-                .await
-                .map_err(|_| "reference_fetch_failed")?;
-            // Image transfers were decoded by the gateway. Generic attachments
-            // and files still need the same format, size and pixel checks.
-            if let Some(mime) = media.validated_mime {
-                return Ok(Some(Reference {
-                    mime,
-                    bytes: media.bytes,
-                }));
-            }
-            media.bytes
-        }
-        (None, Some(path)) => {
-            let origin = action.origin.clone().ok_or("missing_origin")?;
-            let workspace = workspace.clone();
-            let path = path.to_owned();
-            tokio::task::spawn_blocking(move || {
-                workspace.snapshot_bounded_scoped::<{ MAX_IMAGE_BYTES as u64 }>(&origin, &path)
-            })
-            .await
-            .map_err(|_| "reference_unavailable")?
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::FileTooLarge {
-                    "reference_too_large"
-                } else {
-                    "reference_unavailable"
-                }
-            })?
-            .bytes
-            .into()
+pub(crate) fn has_invalid_reference_args(args: &Value) -> bool {
+    let blank_str = |v: &Value| v.as_str().is_some_and(|s| s.trim().is_empty());
+    if ["image_id", "reference_path"]
+        .iter()
+        .any(|key| args.get(*key).is_some_and(blank_str))
+    {
+        return true;
+    }
+    ["image_ids", "reference_paths"].iter().any(|key| {
+        args.get(*key).is_some_and(|v| {
+            v.as_array()
+                .is_some_and(|arr| arr.is_empty() || arr.iter().any(blank_str))
+        })
+    })
+}
+
+pub(crate) fn collect_chat_image_ids<'a>(args: &'a Value) -> Vec<&'a str> {
+    let mut ids = Vec::new();
+    let mut push_unique = |id: &'a str| {
+        let id = id.trim();
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
         }
     };
+    if let Some(id) = args.get("image_id").and_then(Value::as_str) {
+        push_unique(id);
+    }
+    if let Some(list) = args.get("image_ids").and_then(Value::as_array) {
+        for item in list {
+            if let Some(id) = item.as_str() {
+                push_unique(id);
+            }
+        }
+    }
+    ids
+}
+
+pub(crate) fn collect_reference_paths<'a>(args: &'a Value) -> Vec<&'a str> {
+    let mut paths = Vec::new();
+    let mut push_unique = |path: &'a str| {
+        let path = path.trim();
+        if !path.is_empty() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    if let Some(path) = args.get("reference_path").and_then(Value::as_str) {
+        push_unique(path);
+    }
+    if let Some(list) = args.get("reference_paths").and_then(Value::as_array) {
+        for item in list {
+            if let Some(path) = item.as_str() {
+                push_unique(path);
+            }
+        }
+    }
+    paths
+}
+
+pub(crate) fn has_chat_reference(args: &Value) -> bool {
+    !collect_chat_image_ids(args).is_empty()
+}
+
+async fn validate_reference_bytes(bytes: Vec<u8>) -> Result<Reference, &'static str> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err("reference_too_large");
     }
@@ -203,7 +213,96 @@ async fn reference_image(
     let bytes = validate_image(bytes, mime)
         .await
         .map_err(|_| "reference_invalid")?;
-    Ok(Some(Reference { mime, bytes }))
+    Ok(Reference { mime, bytes })
+}
+
+async fn reference_images(
+    inbox: &Inbox,
+    workspace: &Arc<Workspace>,
+    platforms: &PlatformSessions,
+    action: &Action,
+    chat_ids: &[&str],
+    workspace_paths: &[&str],
+) -> Result<Vec<Reference>, &'static str> {
+    let total = chat_ids.len() + workspace_paths.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    if total > MAX_REFERENCE_IMAGES {
+        return Err("too_many_references");
+    }
+    let mut refs = Vec::with_capacity(total);
+    let mut total_bytes = 0usize;
+
+    for &id in chat_ids {
+        let origin = action.origin.as_ref().ok_or("invalid_arguments")?;
+        let source = inbox
+            .action_attachment_source(origin, id, action.action_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|source| source.kind == "image")
+            .ok_or("reference_unavailable")?;
+        if source
+            .size_bytes
+            .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
+        {
+            return Err("reference_too_large");
+        }
+        let media = platforms
+            .fetch_attachment(&source, action.authority.as_ref())
+            .await
+            .map_err(|_| "reference_fetch_failed")?;
+        // Image transfers were decoded by the gateway. Generic attachments
+        // and files still need the same format, size and pixel checks.
+        let reference = if let Some(mime) = media.validated_mime {
+            if media.bytes.len() > MAX_IMAGE_BYTES {
+                return Err("reference_too_large");
+            }
+            Reference {
+                mime,
+                bytes: media.bytes,
+            }
+        } else {
+            validate_reference_bytes(media.bytes).await?
+        };
+        total_bytes = total_bytes.saturating_add(reference.bytes.len());
+        if total_bytes > MAX_TOTAL_REFERENCE_BYTES {
+            return Err("reference_too_large");
+        }
+        refs.push(reference);
+    }
+
+    for &path in workspace_paths {
+        if Workspace::is_sessions_path(path) {
+            return Err("reference_unavailable");
+        }
+        let origin = action.origin.clone().ok_or("missing_origin")?;
+        let workspace = workspace.clone();
+        let path = path.to_owned();
+        let bytes: Vec<u8> = tokio::task::spawn_blocking(move || {
+            workspace.snapshot_bounded_scoped::<{ MAX_IMAGE_BYTES as u64 }>(&origin, &path)
+        })
+        .await
+        .map_err(|_| "reference_unavailable")?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                "reference_too_large"
+            } else {
+                "reference_unavailable"
+            }
+        })?
+        .bytes
+        .into();
+        let reference = validate_reference_bytes(bytes).await?;
+        total_bytes = total_bytes.saturating_add(reference.bytes.len());
+        if total_bytes > MAX_TOTAL_REFERENCE_BYTES {
+            return Err("reference_too_large");
+        }
+        refs.push(reference);
+    }
+
+    Ok(refs)
 }
 
 pub struct Drawing {
@@ -302,8 +401,16 @@ impl Drawing {
         if prompt.is_empty() {
             return reject("invalid_arguments");
         }
+        if has_invalid_reference_args(args) {
+            return reject("invalid_arguments");
+        }
         let ratio = args["aspect_ratio"].as_str().unwrap_or("1:1");
-        let edit = args.get("image_id").is_some() || args.get("reference_path").is_some();
+        let chat_ids = collect_chat_image_ids(args);
+        let workspace_paths = collect_reference_paths(args);
+        if chat_ids.len() + workspace_paths.len() > MAX_REFERENCE_IMAGES {
+            return reject("too_many_references");
+        }
+        let edit = !chat_ids.is_empty() || !workspace_paths.is_empty();
         let backend = match self.backend(&config, edit) {
             Ok(backend) => backend,
             Err(code) => return reject(code),
@@ -311,19 +418,24 @@ impl Drawing {
         let Ok(_slot) = self.slot.try_acquire() else {
             return reject("image_generation_busy");
         };
-        let reference = match reference_image(inbox, &workspace, platforms, action, args).await {
-            Ok(reference) => reference,
-            Err(code) => return reject(code),
-        };
-        // The source can be withdrawn during transfer or while the provider works.
+        let references =
+            match reference_images(inbox, &workspace, platforms, action, &chat_ids, &workspace_paths)
+                .await
+            {
+                Ok(references) => references,
+                Err(code) => return reject(code),
+            };
+        // Any source can be withdrawn during transfer or while the provider works.
         let source_available = async || {
-            if let Some(id) = args["image_id"].as_str() {
-                return matches!(
+            for &id in &chat_ids {
+                if !matches!(
                     inbox
                         .action_attachment_source(origin, id, action.action_id)
                         .await,
                     Ok(Some(_))
-                );
+                ) {
+                    return false;
+                }
             }
             true
         };
@@ -354,9 +466,12 @@ impl Drawing {
         let result = tokio::time::timeout(Duration::from_secs(config.timeout_secs), async {
             match backend {
                 Backend::Google(backend) => {
-                    let input = reference.as_ref().map(|r| (r.mime, r.bytes.as_slice()));
+                    let inputs: Vec<(ImageMime, &[u8])> = references
+                        .iter()
+                        .map(|r| (r.mime, r.bytes.as_slice()))
+                        .collect();
                     backend
-                        .generate_with_reference(prompt, ratio, &name, MAX_IMAGE_BYTES, input)
+                        .generate_with_references(prompt, ratio, &name, MAX_IMAGE_BYTES, &inputs)
                         .await
                         .map_err(|reason| {
                             tracing::warn!(
@@ -368,7 +483,7 @@ impl Drawing {
                         })
                 }
                 Backend::Openai { url, model, key } => {
-                    self.openai(url, key, &model, prompt, ratio, reference).await
+                    self.openai(url, key, &model, prompt, ratio, references).await
                 }
             }
         })
@@ -528,13 +643,16 @@ impl Drawing {
         model: &str,
         prompt: &str,
         ratio: &str,
-        reference: Option<Reference>,
+        references: Vec<Reference>,
     ) -> Result<Vec<u8>, &'static str> {
         let client = self.http.as_ref().ok_or("image_provider_not_configured")?;
-        let reference = reference.map(|r| ImageReference {
-            bytes: r.bytes,
-            mime: r.mime,
-        });
+        let references = references
+            .into_iter()
+            .map(|r| ImageReference {
+                bytes: r.bytes,
+                mime: r.mime,
+            })
+            .collect();
         match kira_ai::image::generate_openai(
             client,
             url,
@@ -543,7 +661,7 @@ impl Drawing {
             prompt,
             ratio,
             MAX_IMAGE_BYTES,
-            reference,
+            references,
         )
         .await?
         {
@@ -643,7 +761,7 @@ mod tests {
                     "gpt-image-1",
                     &link,
                     "1:1",
-                    None,
+                    Vec::new(),
                 )
                 .await;
             assert_eq!(result, expected);
@@ -675,11 +793,45 @@ mod tests {
                 "dall-e-3",
                 "sunrise",
                 "3:2",
-                None,
+                Vec::new(),
             )
             .await
             .unwrap_err();
         server.abort();
         assert_eq!(error, "image_url_denied");
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_only_reference_arguments() {
+        assert!(has_invalid_reference_args(&json!({"prompt":"x","image_id":"   "})));
+        assert!(has_invalid_reference_args(&json!({"prompt":"x","reference_path":"	"})));
+        assert!(has_invalid_reference_args(&json!({"prompt":"x","image_ids":[]})));
+        assert!(has_invalid_reference_args(&json!({"prompt":"x","image_ids":["img_1_0","  "]})));
+        assert!(has_invalid_reference_args(&json!({"prompt":"x","reference_paths":[]})));
+        assert!(has_invalid_reference_args(&json!({"prompt":"x","reference_paths":[" "]})));
+        assert!(!has_invalid_reference_args(&json!({"prompt":"x","image_ids":["img_1_0"]})));
+        assert!(!has_invalid_reference_args(&json!({"prompt":"x"})));
+    }
+
+    #[tokio::test]
+    async fn dalle_rejects_multiple_reference_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let drawing = Drawing::new(Arc::new(ModelCredentials::load(&dir.path().join("db"))));
+        let url = "http://127.0.0.1:1/v1/images/edits".parse().unwrap();
+        let err = drawing
+            .openai(
+                url,
+                "Bearer test".parse().unwrap(),
+                "dall-e-3",
+                "combine",
+                "1:1",
+                vec![
+                    Reference { mime: ImageMime::Png, bytes: vec![1, 2, 3] },
+                    Reference { mime: ImageMime::Png, bytes: vec![4, 5, 6] },
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "image_edit_rejected");
     }
 }
