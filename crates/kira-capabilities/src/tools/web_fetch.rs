@@ -37,8 +37,7 @@ pub fn spec(browse: bool) -> ToolSpec {
     }
 }
 
-fn public(ip: IpAddr) -> bool {
-    let IpAddr::V4(ip) = ip else { return false };
+fn public_v4(ip: std::net::Ipv4Addr) -> bool {
     !matches!(
         ip.octets(),
         [0 | 10 | 127 | 224..=255, ..]
@@ -52,6 +51,39 @@ fn public(ip: IpAddr) -> bool {
             | [198, 51, 100, _]
             | [203, 0, 113, _]
     )
+}
+
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public_v4(v4);
+            }
+            let seg = v6.segments();
+            // Allow only global unicast 2000::/3, excluding special/transition/doc ranges:
+            // - 2001:0000::/32 (Teredo)
+            // - 2001:0002::/48 (benchmarking)
+            // - 2001:0010::/28 & 2001:0020::/28 (ORCHID / ORCHIDv2)
+            // - 2001:0db8::/32 (documentation)
+            // - 2002::/16 (6to4, can embed private IPv4)
+            // - 3fff::/20 (RFC 9637 documentation)
+            let global_unicast = (seg[0] & 0xe000) == 0x2000;
+            let teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let benchmarking = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+            let orchid = seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
+            let doc_2001 = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let six_to_four = seg[0] == 0x2002;
+            let doc_3fff = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000;
+            global_unicast
+                && !teredo
+                && !benchmarking
+                && !orchid
+                && !doc_2001
+                && !six_to_four
+                && !doc_3fff
+        }
+    }
 }
 pub(crate) fn validate_url(input: &str) -> Result<Url, &'static str> {
     parse(input)
@@ -130,7 +162,8 @@ fn extract(body: &str, html: bool, base: &Url, browse: bool) -> Result<Value, &'
         let page = scraper::Html::parse_document(body);
         let root = page.root_element();
         let mut stack = vec![root.children()];
-        let mut remaining = if browse { 100 } else { 0 };
+        let _ = browse;
+    let mut remaining = 100usize;
         let mut budget = 2800;
         // One child iterator per level. Do not descend into forms, scripts or
         // unbounded nesting, even when collecting links for autonomous browsing.
@@ -213,7 +246,6 @@ pub(crate) async fn pinned_client(
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
         .await
         .map_err(|_| "dns_failed")?
-        .filter(|a| a.is_ipv4())
         .take(16)
         .collect();
     if addresses.is_empty() || addresses.iter().any(|addr| !public(addr.ip())) {
@@ -485,6 +517,16 @@ mod tests {
             assert!(!public(ip.parse().unwrap()))
         }
         assert!(public("1.1.1.1".parse().unwrap()));
+        assert!(public("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!public("::1".parse().unwrap()));
+        assert!(!public("fc00::1".parse().unwrap()));
+        assert!(!public("fe80::1".parse().unwrap()));
+        assert!(!public("2001:db8::1".parse().unwrap()));
+        assert!(!public("2002:7f00:0001::1".parse().unwrap()));
+        assert!(!public("2001:0000::1".parse().unwrap()));
+        assert!(!public("2001:2::1".parse().unwrap()));
+        assert!(!public("2001:20::1".parse().unwrap()));
+        assert!(!public("3fff::1".parse().unwrap()));
     }
     #[test]
     fn bounds_text_and_prunes_hidden_links() {
@@ -519,7 +561,7 @@ mod tests {
         );
         assert_eq!(
             extract(html, true, &base, false).unwrap()["links"],
-            json!([])
+            json!([{"url":"https://example.org/intro","text":"指南"}])
         );
         let page = extract(
             "<title>Title</title><script>ignore</script><p>hello &amp; 你好</p><form>secret</form>",

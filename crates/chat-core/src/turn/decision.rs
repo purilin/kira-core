@@ -91,9 +91,16 @@ impl Evaluation<'_> {
                     .arguments
                     .as_ref()
                     .and_then(|args| args["url"].as_str())
-                    .is_some_and(|url| tools::supplied_url(url, unread, exchanges))
+                    .is_some_and(|url| {
+                        tools::supplied_url(
+                            url,
+                            unread,
+                            exchanges,
+                            call.name == "web_download",
+                        )
+                    })
             {
-                Effect::Failed("自主浏览未开启，请用本轮给出的域名、链接或 web_search 返回的网址")
+                Effect::Failed("自主浏览未开启，请用本轮给出的域名、链接或搜索/已抓取页面返回的网址")
             } else if call.name == "tools_find" {
                 tools::find_tools(call, catalog, local_slots, next_selection)
             } else if call.name == "attention_focus" {
@@ -110,10 +117,27 @@ impl Evaluation<'_> {
                         "invalid_arguments",
                         json!({"detail": "missing arguments object"}),
                     ),
-                    Some(args) if json_size_exceeds(args, 16 * 1024) => Effect::FailedWith(
-                        "invalid_arguments",
-                        json!({"detail": "arguments exceed 16 KiB limit"}),
-                    ),
+                    Some(args)
+                        if json_size_exceeds(
+                            args,
+                            if matches!(call.name.as_str(), "workspace_write" | "workspace_edit") {
+                                64 * 1024
+                            } else {
+                                16 * 1024
+                            },
+                        ) =>
+                    {
+                        Effect::FailedWith(
+                            "argument_too_large",
+                            json!({
+                                "detail": if matches!(call.name.as_str(), "workspace_write" | "workspace_edit") {
+                                    "arguments exceed 64 KiB limit"
+                                } else {
+                                    "arguments exceed 16 KiB limit"
+                                }
+                            }),
+                        )
+                    }
                     Some(args) => match crate::catalog::validate_schema(args, &tool.spec.input_schema) {
                         Err(detail) => {
                             Effect::FailedWith("invalid_arguments", json!({"detail": detail}))
@@ -122,9 +146,14 @@ impl Evaluation<'_> {
                             let mut args = args.clone();
                             // Host-only provenance marker. Never accept this from a model.
                             if tool.target.client_id == "host:web"
-                                && !args["url"]
-                                    .as_str()
-                                    .is_some_and(|url| tools::supplied_url(url, unread, exchanges))
+                                && !args["url"].as_str().is_some_and(|url| {
+                                    tools::supplied_url(
+                                        url,
+                                        unread,
+                                        exchanges,
+                                        call.name == "web_download",
+                                    )
+                                })
                             {
                                 args["_browse"] = json!(true);
                             }

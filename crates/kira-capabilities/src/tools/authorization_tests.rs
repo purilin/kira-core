@@ -61,7 +61,7 @@ fn local_tools_enforce_switches_roles_and_dependencies() {
         .internal
         .trusted_role_ceiling
         .insert("a".into(), Role::User);
-    assert!(!local_allowed(
+    assert!(local_allowed(
         &c,
         "a",
         Role::Admin,

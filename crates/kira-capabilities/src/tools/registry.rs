@@ -44,7 +44,7 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.read"],
+        required_perms: &[],
     },
     HostToolRule {
         id: "mcp_list",
@@ -72,49 +72,63 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
         direct_only: true,
         admin_only: true,
         requires_workspace: true,
-        required_perms: &["workspace.write"],
+        required_perms: &[],
     },
     HostToolRule {
         id: "workspace.document",
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.read"],
+        required_perms: &[],
     },
     HostToolRule {
         id: "workspace.image",
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.read", "workspace.write"],
+        required_perms: &[],
     },
     HostToolRule {
         id: "workspace.search",
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.read", "workspace.list"],
+        required_perms: &[],
     },
     HostToolRule {
         id: "workspace.save_sticker",
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.read", "workspace.write"],
+        required_perms: &[],
     },
     HostToolRule {
         id: "workspace.move",
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.read", "workspace.write"],
+        required_perms: &[],
+    },
+    HostToolRule {
+        id: "workspace.edit",
+        direct_only: false,
+        admin_only: false,
+        requires_workspace: true,
+        required_perms: &[],
+    },
+    HostToolRule {
+        id: "workspace.archive",
+        direct_only: false,
+        admin_only: false,
+        requires_workspace: true,
+        required_perms: &[],
     },
     HostToolRule {
         id: "web_download",
         direct_only: false,
         admin_only: false,
         requires_workspace: true,
-        required_perms: &["workspace.write"],
+        required_perms: &[],
     },
 ];
 
@@ -144,8 +158,9 @@ pub fn evaluate_host_policy(
     if !allows(tool) {
         return false;
     }
+    let legacy = policy.mode == chat_core::permissions::Mode::Legacy;
     if tool.starts_with("workspace.")
-        && (!config.workspace.enabled || role < options.workspace_min_role)
+        && (!config.workspace.enabled || (legacy && role < options.workspace_min_role))
     {
         return false;
     }
@@ -167,16 +182,17 @@ pub fn evaluate_host_policy(
 
     match tool {
         "intent_manage" | "intent_read" => {
-            options.background_tasks && role >= options.background_min_role
+            options.background_tasks && (!legacy || role >= options.background_min_role)
         }
         "audio_transcribe" => options.transcription_enabled,
         "mcp_list" | "mcp_call" => !options.mcp_url.is_empty() && !options.mcp_tools.is_empty(),
         "web_search" => options.web_search_enabled,
-        crate::web_fetch::TOOL => options.web_fetch_enabled && role >= options.web_fetch_min_role,
+        crate::web_fetch::TOOL => {
+            options.web_fetch_enabled && (!legacy || role >= options.web_fetch_min_role)
+        }
         crate::web_download::TOOL => {
             options.web_fetch_enabled
-                && role >= options.web_fetch_min_role
-                && role >= options.workspace_min_role
+                && (!legacy || (role >= options.web_fetch_min_role && role >= options.workspace_min_role))
         }
         "workspace.overwrite" => options.workspace_overwrite,
         _ => true,
@@ -303,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_save_sticker_requires_read_and_write_but_allows_group_users() {
+    fn workspace_save_sticker_allows_group_users_without_hidden_siblings() {
         let mut config = Config::default();
         config.workspace.enabled = true;
         config.tools.workspace_min_role = Role::User;
@@ -331,7 +347,7 @@ mod tests {
             .internal
             .min_role
             .insert("workspace.read".into(), Role::User);
-        assert!(!evaluate_host_policy(
+        assert!(evaluate_host_policy(
             &config,
             "kira-web",
             Role::User,

@@ -140,7 +140,7 @@ semantic_calls_per_day = 0
 web_search_enabled = true
 web_fetch_enabled = false
 # 关闭时只读用户给出的域名、链接或搜索结果。开启后可自主选择公网 HTTPS 网站并跟进链接。
-web_browse = false
+web_browse = true
 web_fetch_min_role = "user"
 
 # 私聊后台任务。模型整理占用主动额度，持续联网还需允许自主浏览。

@@ -91,7 +91,7 @@ impl Default for Tools {
         Self {
             web_search_enabled: true,
             web_fetch_enabled: false,
-            web_browse: false,
+            web_browse: true,
             web_download_max_mb: 1024,
             web_download_ttl_hours: 72,
             web_download_allowed_extensions: [
@@ -102,7 +102,9 @@ impl Default for Tools {
                 "xml", "html", "css", "log", "srt", "vtt", "ass", "lrc",
                 "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "mp4", "webm", "mkv", "mov",
                 "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
-                "ttf", "otf", "woff2", "psd", "fig",
+                "ttf", "otf", "woff", "woff2", "psd", "fig",
+                "zst", "tif", "tiff", "heif", "jxl", "glb", "gltf", "obj", "stl",
+                "tex", "bib", "parquet", "ipynb", "ics", "vcf", "ndjson", "geojson",
             ]
             .into_iter()
             .map(str::to_owned)

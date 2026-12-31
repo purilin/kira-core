@@ -165,12 +165,10 @@ const FIELDS: &[Field] = &[
         get: |c| {
             json!(
                 if c.permissions.internal.mode == chat_core::permissions::Mode::Roles {
-                    c.tools.web_fetch_min_role.max(
-                        c.permissions
-                            .internal
-                            .required_role("web_fetch")
-                            .unwrap_or_default(),
-                    )
+                    c.permissions
+                        .internal
+                        .required_role("web_fetch")
+                        .unwrap_or(c.tools.web_fetch_min_role)
                 } else {
                     c.tools.web_fetch_min_role
                 }
@@ -657,6 +655,7 @@ fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(),
                         && id != "*"
                         && !id
                             .strip_suffix(".*")
+                            .or_else(|| id.strip_suffix("_*"))
                             .is_some_and(|p| !p.is_empty() && !p.contains(['.', '_', '*']))
                     {
                         return Err(invalid_field());
@@ -707,6 +706,7 @@ fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(),
             .and_then(Item::as_table_like_mut)
         && (rules.contains_key("web_fetch")
             || rules.contains_key("web.*")
+            || rules.contains_key("web_*")
             || rules.contains_key("*"))
     {
         rules.insert(

@@ -386,17 +386,7 @@ impl CatalogProvider for ToolRuntime {
             if allowed {
                 visible.push(tool);
             } else if tool.target.client_id.starts_with("host:") {
-                let reason = if !direct
-                    && matches!(
-                        tool.spec.id.as_str(),
-                        "runtime_status"
-                            | "intent_read"
-                            | "audio_transcribe"
-                            | "mcp_list"
-                            | "mcp_call"
-                            | "intent_manage"
-
-                    ) {
+                let reason = if !direct && registry::is_direct_only(&tool.spec.id) {
                     "private_only"
                 } else if policy.effective_role(&scope.client_id, role) < role {
                     "adapter_role_ceiling"

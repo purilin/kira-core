@@ -48,9 +48,11 @@ impl InternalPermissions {
         if let Some((prefix, _)) = tool.split_once(['.', '_'])
             && !prefix.is_empty()
         {
-            let wildcard = format!("{prefix}.*");
-            if let Some(&role) = self.min_role.get(&wildcard) {
-                return Some(role);
+            for sep in ['.', '_'] {
+                let wildcard = format!("{prefix}{sep}*");
+                if let Some(&role) = self.min_role.get(&wildcard) {
+                    return Some(role);
+                }
             }
         }
         self.min_role.get("*").copied()
@@ -133,5 +135,25 @@ mod tests {
         // Adapter ceiling still caps effective role even under wildcards
         assert!(!rules.allows("platform_b", Role::Admin, "memory_manage"));
         assert!(rules.allows("platform_b", Role::Admin, "workspace.move"));
+    }
+
+    #[test]
+    fn underscore_wildcard_rules_match_family_tools() {
+        let config: Permissions = toml::from_str(
+            r#"
+            [internal]
+            mode = "roles"
+            [internal.min_role]
+            "web_*" = "user"
+            [internal.trusted_role_ceiling]
+            platform_a = "admin"
+        "#,
+        )
+        .unwrap();
+        let rules = config.internal;
+        assert_eq!(rules.required_role("web_fetch"), Some(Role::User));
+        assert_eq!(rules.required_role("web_download"), Some(Role::User));
+        assert!(rules.allows("platform_a", Role::User, "web_download"));
+        assert!(!rules.allows("platform_a", Role::Guest, "web_download"));
     }
 }

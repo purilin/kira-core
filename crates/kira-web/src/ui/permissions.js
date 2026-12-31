@@ -14,13 +14,16 @@ const localTools = new Map([
   ["runtime_status","运行状态 · 仅管理员"],
   ["workspace.document","读取文档"], ["workspace.image","图片另存"],
   ["workspace.list","列出文件"], ["workspace.read","读取文件"], ["workspace.search","搜索文件"],
-  ["workspace.write","写入文件"], ["workspace.mkdir","创建目录"], ["workspace.move","移动或重命名文件"], ["workspace.overwrite","覆盖文件 · 仅管理员"],
+  ["workspace.write","写入文件"], ["workspace.edit","编辑笔记文件"], ["workspace.mkdir","创建目录"], ["workspace.move","移动或重命名文件"], ["workspace.archive","归档清理文件"], ["workspace.overwrite","覆盖文件 · 仅管理员"],
   ["workspace.save_attachment","保存附件"], ["workspace.save_sticker","收藏工作区表情"], ["workspace.upload","上传文件"]
 ]);
 function inheritedToolRole(policy, id) {
   if (!policy || !id) return null;
   const match = id.match(/^([^._]+)[._]/);
-  if (match && Object.hasOwn(policy, match[1] + ".*")) return policy[match[1] + ".*"];
+  if (match) {
+    if (Object.hasOwn(policy, match[1] + ".*")) return policy[match[1] + ".*"];
+    if (Object.hasOwn(policy, match[1] + "_*")) return policy[match[1] + "_*"];
+  }
   if (Object.hasOwn(policy, "*")) return policy["*"];
   return null;
 }
@@ -98,7 +101,7 @@ function permissionHints(info, path, readOnly) {
   }
   const required={
     "tools.web_search_enabled":["web_search"],
-    "tools.transcription_enabled":["audio_transcribe","workspace.read"],
+    "tools.transcription_enabled":["audio_transcribe"],
     "tools.mcp_tools":["mcp_list","mcp_call"],
     "tools.background_tasks":["intent_read","intent_manage"],
     "image_generation.min_role":["workspace.read","workspace.upload"]
@@ -119,7 +122,7 @@ function permissionHints(info, path, readOnly) {
     enabled.onchange = () => setPermission(toolRoles,"web_fetch",enabled.checked ? draftValue(path) : null);
     row.append(enabled,document.createTextNode("允许使用网页阅读工具"));
     info.append(row);
-    if (inherited) hint("当前由通配符规则（web.* 或 *）授权，如需关闭请调整对应通配符。");
+    if (inherited) hint("当前由通配符规则（web.*、web_* 或 *）授权，如需关闭请调整对应通配符。");
     else if (!enabled.checked) hint("未授权，开启阅读开关后仍不可用。");
   }
   if (["image_generation.min_role","tts.min_role","tools.web_fetch_min_role"].includes(path)) {
@@ -154,7 +157,7 @@ function permissionMap(path, title, detail, readOnly) {
   if (platforms) panel.append(el("p","", "未设置上限的适配器最多按访客处理。账号级 ID 可跨群识别同一个人，权限由适配器单独上报和复核。"));
   if (!platforms && !strict) return panel;
   if (!platforms) {
-    panel.append(el("p","", "支持通配符分组规则（如 workspace.*、web.* 或 *），精确工具名优先于分组通配符和全局通配符。"));
+    panel.append(el("p","", "支持通配符分组规则（如 workspace.*、web.*、web_* 或 *），精确工具名优先于分组通配符和全局通配符。"));
     if (!readOnly) {
       const presets = el("div","permission-presets");
       const baseMap = () => {
@@ -266,7 +269,7 @@ function permissionMap(path, title, detail, readOnly) {
   if (strict && !readOnly) {
     const add = el("form","permission-add");
     const id = el("input","field-input");
-    id.placeholder = platforms ? "离线适配器 client_id" : "自定义工具 ID 或通配符（如 workspace.*、*）";
+    id.placeholder = platforms ? "离线适配器 client_id" : "自定义工具 ID 或通配符（如 workspace.*、web_*、*）";
     id.setAttribute("aria-label",id.placeholder);
     id.maxLength = 256;
     id.required = true;
@@ -283,8 +286,8 @@ function permissionMap(path, title, detail, readOnly) {
         id.setCustomValidity("请填写新 ID。已有条目及绘图、网页阅读请直接修改对应设置。");
         return id.reportValidity();
       }
-      if (!platforms && key.includes("*") && key !== "*" && !/^[^._*]+\.\*$/.test(key)) {
-        id.setCustomValidity("通配符仅支持 * 或单段前缀（如 workspace.*、web.*）。");
+      if (!platforms && key.includes("*") && key !== "*" && !/^[^._*]+[._]\*$/.test(key)) {
+        id.setCustomValidity("通配符仅支持 * 或单段前缀（如 workspace.*、web_*）。");
         return id.reportValidity();
       }
       setPermission(path,key,select.value);

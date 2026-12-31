@@ -260,11 +260,25 @@ impl Workspace {
                 json!(["path", "data"]),
             ),
             spec(
-                "workspace.move",
-                "Move or rename a regular file within the shared workspace without overwriting an existing destination. Useful for archiving downloads from download/ into long-term directories like collections/ or notes/.",
+                "workspace.edit",
+                "Edit an existing UTF-8 text file under notes/ or collections/ by replacing an exact text snippet. Set replace_all=true to replace all occurrences.",
                 EffectKind::Write,
-                json!({"from":path,"to":path}),
+                json!({"path":path,"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}}),
+                json!(["path", "old_text", "new_text"]),
+            ),
+            spec(
+                "workspace.move",
+                "Move or rename a regular file within the shared workspace without overwriting an existing destination. Pass on_conflict='rename' to auto-suffix (-1, -2) if the destination exists. Useful for archiving downloads from download/ into long-term directories like collections/ or notes/.",
+                EffectKind::Write,
+                json!({"from":path,"to":path,"on_conflict":{"type":"string","enum":["error","rename"]}}),
                 json!(["from", "to"]),
+            ),
+            spec(
+                "workspace.archive",
+                "Safely archive a mistaken or obsolete regular file into archive/<path> (reversible soft-delete, auto-suffixes on collision).",
+                EffectKind::Write,
+                json!({"path":path}),
+                json!(["path"]),
             ),
             spec(
                 "workspace.mkdir",
@@ -287,17 +301,27 @@ impl Workspace {
             return ActionStatus::Rejected;
         };
         if action.effect.as_ref() != Some(&spec.effect)
-            || args.to_string().len() > 16 * 1024
             || !matches_schema(args, &spec.input_schema)
         {
             return ActionStatus::Rejected;
+        }
+        let max_arg_bytes = match spec.id.as_str() {
+            "workspace.write" | "workspace.edit" => 64 * 1024,
+            _ => 16 * 1024,
+        };
+        if args.to_string().len() > max_arg_bytes {
+            return ActionStatus::RejectedWith(json!({
+                "code": "argument_too_large",
+                "max_bytes": max_arg_bytes,
+            }));
         }
         let result = match spec.id.as_str() {
             "workspace.move" => {
                 let from = args["from"].as_str().expect("validated from");
                 let to = args["to"].as_str().expect("validated to");
-                self.move_file(from, to)
-                    .map(|()| json!({"from": from, "to": to}))
+                let rename = args["on_conflict"].as_str() == Some("rename");
+                self.move_file_with_conflict(from, to, rename)
+                    .map(|final_to| json!({"from": from, "to": final_to}))
             }
             _ => {
                 let path = args["path"].as_str().expect("validated path");
@@ -307,6 +331,18 @@ impl Workspace {
                     "workspace.search" => self.search(path, args["query"].as_str().unwrap()),
                     "workspace.list" => self.list(path, args["after"].as_str().unwrap_or_default()),
                     "workspace.mkdir" => self.mkdir(path).map(|()| json!({})),
+                    "workspace.archive" => self
+                        .archive_file(path)
+                        .map(|archived_to| json!({"from": path, "to": archived_to})),
+                    "workspace.edit" => {
+                        let old_text = args["old_text"].as_str().expect("validated old_text");
+                        let new_text = args["new_text"].as_str().expect("validated new_text");
+                        let replace_all = args["replace_all"] == true;
+                        match self.edit_text(path, old_text, new_text, replace_all) {
+                            Ok(replaced) => Ok(json!({"path": path, "replaced": replaced})),
+                            Err(code) => return ActionStatus::RejectedWith(json!({"code": code})),
+                        }
+                    }
                     "workspace.read" => self.read(
                         path,
                         args["offset"].as_u64().unwrap_or(0),
@@ -316,7 +352,7 @@ impl Workspace {
                         let data = args["data"].as_str().expect("validated data");
                         if args["append"] == true {
                             if args["encoding"] == "base64" || args["create_only"] == false {
-                                Err(io::ErrorKind::InvalidInput.into())
+                                return ActionStatus::RejectedWith(json!({"code": "invalid_arguments"}));
                             } else {
                                 self.append_text(path, data.as_bytes()).map(|()| json!({}))
                             }
@@ -527,6 +563,15 @@ impl Workspace {
     }
 
     pub fn move_file(&self, from: &str, to: &str) -> io::Result<()> {
+        self.move_file_with_conflict(from, to, false).map(|_| ())
+    }
+
+    pub fn move_file_with_conflict(
+        &self,
+        from: &str,
+        to: &str,
+        rename_on_conflict: bool,
+    ) -> io::Result<String> {
         let mut src_parts = components(from)?;
         let mut dst_parts = components(to)?;
         if src_parts.is_empty() || dst_parts.is_empty() || src_parts == dst_parts {
@@ -539,18 +584,11 @@ impl Workspace {
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let dst_dir = self.directory(dst_parts, true)?;
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-        fs::renameat_with(
-            &src_dir,
-            src_name,
-            &dst_dir,
-            dst_name,
-            fs::RenameFlags::NOREPLACE,
-        )?;
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        return Err(io::ErrorKind::Unsupported.into());
-        Ok(())
+        let dst_dir = self.directory(dst_parts.clone(), true)?;
+        let final_name = rename_noreplace(&src_dir, src_name, &dst_dir, dst_name, rename_on_conflict)?;
+        let mut final_parts: Vec<String> = dst_parts.into_iter().map(str::to_owned).collect();
+        final_parts.push(final_name);
+        Ok(final_parts.join("/"))
     }
 
     pub fn append_text(&self, path: &str, data: &[u8]) -> io::Result<()> {
@@ -574,16 +612,102 @@ impl Workspace {
     }
 
     pub fn archive_note(&self, path: &str) -> io::Result<()> {
+        self.archive_file(path).map(|_| ())
+    }
+
+    pub fn archive_file(&self, path: &str) -> io::Result<String> {
         let mut parts = components(path)?;
+        if parts.is_empty() || parts[0] == "archive" {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
         let source = self.directory(parts.clone(), false)?;
+        let stat = fs::statat(&source, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         parts.insert(0, "archive");
-        let archive = self.directory(parts, true)?;
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-        fs::renameat_with(&source, name, &archive, name, fs::RenameFlags::NOREPLACE)?;
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        return Err(io::ErrorKind::Unsupported.into());
-        Ok(())
+        let archive = self.directory(parts.clone(), true)?;
+        let final_name = rename_noreplace(&source, name, &archive, name, true)?;
+        let mut final_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+        final_parts.push(final_name);
+        Ok(final_parts.join("/"))
+    }
+
+    pub fn edit_text(
+        &self,
+        path: &str,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+    ) -> Result<usize, &'static str> {
+        if old_text.is_empty() {
+            return Err("invalid_arguments");
+        }
+        let parts = components(path).map_err(|_| "invalid_path")?;
+        if parts.len() < 2 || !matches!(parts[0], "notes" | "collections") {
+            return Err("permission_denied");
+        }
+        let mut parent = parts.clone();
+        let name = parent.pop().ok_or("invalid_path")?;
+        let dir = self.directory(parent, false).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "not_found"
+            } else {
+                "file_operation_failed"
+            }
+        })?;
+        let fd = fs::openat(&dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(|e| {
+            if e == rustix::io::Errno::NOENT {
+                "not_found"
+            } else if e == rustix::io::Errno::LOOP {
+                "permission_denied"
+            } else {
+                "file_operation_failed"
+            }
+        })?;
+        let stat = fs::fstat(&fd).map_err(|_| "file_operation_failed")?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err("permission_denied");
+        }
+        if stat.st_size < 0 || stat.st_size > 512 * 1024 {
+            return Err("file_too_large");
+        }
+        let mut raw = Vec::new();
+        File::from(fd)
+            .read_to_end(&mut raw)
+            .map_err(|_| "file_operation_failed")?;
+        let content = String::from_utf8(raw).map_err(|_| "invalid_encoding")?;
+        let matches = content.matches(old_text).count();
+        if matches == 0 {
+            return Err("text_not_found");
+        }
+        if matches > 1 && !replace_all {
+            return Err("multiple_matches");
+        }
+        let replaced = if replace_all { matches } else { 1 };
+        let removed_bytes = replaced
+            .checked_mul(old_text.len())
+            .ok_or("file_too_large")?;
+        let added_bytes = replaced
+            .checked_mul(new_text.len())
+            .ok_or("file_too_large")?;
+        let final_len = content
+            .len()
+            .checked_sub(removed_bytes)
+            .and_then(|v| v.checked_add(added_bytes))
+            .ok_or("file_too_large")?;
+        if final_len > 512 * 1024 {
+            return Err("file_too_large");
+        }
+        let updated = if replace_all {
+            content.replace(old_text, new_text)
+        } else {
+            content.replacen(old_text, new_text, 1)
+        };
+        self.write(path, updated.as_bytes())
+            .map_err(|_| "file_operation_failed")?;
+        Ok(replaced)
     }
 
     fn directory(&self, parts: Vec<&str>, create: bool) -> io::Result<OwnedFd> {
@@ -598,6 +722,55 @@ impl Workspace {
             dir = fs::openat(&dir, part, DIRECTORY, Mode::empty())?;
         }
         Ok(dir)
+    }
+}
+
+fn split_stem_ext(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 => (stem, ext),
+        _ => (name, ""),
+    }
+}
+
+fn rename_noreplace(
+    src_dir: &OwnedFd,
+    src_name: &str,
+    dst_dir: &OwnedFd,
+    dst_name: &str,
+    rename_on_conflict: bool,
+) -> io::Result<String> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        match fs::renameat_with(src_dir, src_name, dst_dir, dst_name, fs::RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(dst_name.to_owned()),
+            Err(rustix::io::Errno::EXIST) if rename_on_conflict => {}
+            Err(err) => return Err(err.into()),
+        }
+        let (stem, ext) = split_stem_ext(dst_name);
+        for n in 1..=99u32 {
+            let candidate = if ext.is_empty() {
+                format!("{stem}-{n}")
+            } else {
+                format!("{stem}-{n}.{ext}")
+            };
+            match fs::renameat_with(
+                src_dir,
+                src_name,
+                dst_dir,
+                &candidate,
+                fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => return Ok(candidate),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (src_dir, src_name, dst_dir, dst_name, rename_on_conflict);
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -806,5 +979,68 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!dir.path().join("download/dup.txt").exists());
         assert!(dir.path().join("download/link.pdf").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn edit_archive_and_move_rename_work_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+
+        // edit_text replaces exact substring in notes/ and rejects non-unique without replace_all.
+        workspace
+            .append_text("notes/todo.md", b"- item a
+- item a
+")
+            .unwrap();
+        assert_eq!(
+            workspace
+                .edit_text("notes/todo.md", "item a", "item b", false)
+                .unwrap_err(),
+            "multiple_matches"
+        );
+        let replaced = workspace
+            .edit_text("notes/todo.md", "item a", "item b", true)
+            .unwrap();
+        assert_eq!(replaced, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/todo.md")).unwrap(),
+            "- item b
+- item b
+"
+        );
+        // edit_text rejects download/ root.
+        workspace.append_text("download/raw.txt", b"hello").unwrap();
+        assert_eq!(
+            workspace
+                .edit_text("download/raw.txt", "hello", "world", false)
+                .unwrap_err(),
+            "permission_denied"
+        );
+
+        // archive_file moves into archive/ and auto-suffixes on collision.
+        let archived1 = workspace.archive_file("notes/todo.md").unwrap();
+        assert_eq!(archived1, "archive/notes/todo.md");
+        assert!(!dir.path().join("notes/todo.md").exists());
+        workspace.append_text("notes/todo.md", b"v2").unwrap();
+        let archived2 = workspace.archive_file("notes/todo.md").unwrap();
+        assert_eq!(archived2, "archive/notes/todo-1.md");
+        // Cannot archive something already in archive/.
+        assert!(workspace.archive_file("archive/notes/todo.md").is_err());
+
+        // move_file_with_rename auto-suffixes when target exists.
+        workspace.append_text("download/a.txt", b"first").unwrap();
+        workspace.append_text("download/b.txt", b"second").unwrap();
+        let moved1 = workspace
+            .move_file_with_conflict("download/a.txt", "collections/doc.txt", true)
+            .unwrap();
+        assert_eq!(moved1, "collections/doc.txt");
+        let moved2 = workspace
+            .move_file_with_conflict("download/b.txt", "collections/doc.txt", true)
+            .unwrap();
+        assert_eq!(moved2, "collections/doc-1.txt");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("collections/doc-1.txt")).unwrap(),
+            "second"
+        );
     }
 }

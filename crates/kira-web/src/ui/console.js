@@ -45,7 +45,7 @@ const descriptions = {
   "permissions.internal.mode": ["授权模式", "兼容模式只检查各功能自身的权限。逐项授权还会限制平台可上报的最高角色，未授权的内部工具默认关闭。"],
   "permissions.internal.trusted_role_ceiling": ["平台信任上限", "限制每个适配器可授予的最高角色。实际身份由平台按机器人账号和用户 ID 核实。"],
   "permissions.internal.min_role": ["内部工具白名单", "选择最低角色即授权，留空表示禁用。绘图和语音各有独立权限，无需在这里重复授权。"],
-  "tools.transcription_enabled":["音频转写","管理员私聊可按需发送工作区音频至转写服务。需工作区读取权限，最大 8 MiB。"],
+  "tools.transcription_enabled":["音频转写","按需发送工作区音频至转写服务，最大 8 MiB。"],
   "tools.transcription_url":["转写地址与密钥","OpenAI 兼容的完整转写地址，支持 HTTPS 或本机回环 HTTP。更换地址后需单独保存密钥。"],
   "tools.transcription_model":["转写模型","例如 whisper-1 或 openai/whisper-large-v3。支持 MP3、WAV、OGG、FLAC、M4A 和常见 MP4。转写会上传整个文件。"],
   "tools.transcription_daily_limit":["每日转写次数","按 UTC 日重置，请求发出前扣次。设为 0 停止转写。",0,10000],
@@ -1082,12 +1082,12 @@ function renderToolStatus() {
     "MCP 服务":"tools.mcp_url","共享工作区":"workspace.enabled","语音回复":"tts.enabled","图像生成":"image_generation.enabled"
   };
   const files = status.workspace_enabled;
-  const unlisted = key => status.permissions === "roles" && !active[toolRoles]?.[key] && "未授权";
+  const unlisted = key => status.permissions === "roles" && !effectiveToolRole(active[toolRoles], key) && "未授权";
   for (const [symbol, title, enabled, missing] of [
     ["search", "网页搜索", active["tools.web_search_enabled"], unlisted("web_search") || (!status.search_key_configured && "缺少密钥")],
     ["network", "阅读链接", active["tools.web_fetch_enabled"], unlisted("web_fetch")],
     ["clock","后台任务",active["tools.background_tasks"],unlisted("intent_read") || unlisted("intent_manage")],
-    ["sound","音频转写",active["tools.transcription_enabled"],!files ? "需工作区" : unlisted("workspace.read") || unlisted("audio_transcribe") || (!active["tools.transcription_daily_limit"] && "额度为零")],
+    ["sound","音频转写",active["tools.transcription_enabled"],!files ? "需工作区" : unlisted("audio_transcribe") || (!active["tools.transcription_daily_limit"] && "额度为零")],
     ...(state.config.can_write ? [["network","MCP 服务",Boolean(active["tools.mcp_url"]), !active["tools.mcp_tools"]?.length ? "未选工具" : unlisted("mcp_call") || unlisted("mcp_list")]] : []),
     ["sound","语音回复",active["tts.enabled"],!active["tts.daily_limit"] && "额度为零"],
     ["spark","图像生成",active["image_generation.enabled"],!files ? "需工作区" : !active["image_generation.daily_limit"] && "额度为零"],

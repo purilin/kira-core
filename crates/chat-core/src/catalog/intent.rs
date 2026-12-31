@@ -174,8 +174,50 @@ pub(crate) fn rank(text: &str) -> Vec<&'static str> {
         ),
         ("workspace_search", if file && find { 9 } else { 0 }),
         (
+            "web_download",
+            if has(&["下载", "download", "存下来", "拉下来", "保存到本地", "下下来"])
+                && (url || web || file || has(&["github", "release", "安装包", "压缩包", "pdf", "源码", "资源"]))
+            {
+                10
+            } else {
+                0
+            },
+        ),
+        (
+            "workspace_move",
+            if has(&["移动", "重命名", "改名", "挪到", "移到", "move", "rename"])
+                && (file || has(&["download", "collections", "notes", "目录", "长期"]))
+            {
+                9
+            } else {
+                0
+            },
+        ),
+        (
+            "workspace_archive",
+            if has(&["归档", "软删除", "删掉", "删除", "清理掉", "archive", "remove", "delete"])
+                && (file || has(&["notes", "collections", "草稿", "笔记", "文件"]))
+            {
+                8
+            } else {
+                0
+            },
+        ),
+        (
+            "workspace_edit",
+            if has(&["修改", "编辑", "改一下", "替换", "更新", "edit", "replace"])
+                && (file || has(&["笔记", "notes", "collections", "清单", "文档"]))
+            {
+                8
+            } else {
+                0
+            },
+        ),
+        (
             "workspace_list",
-            if file && has(&["列出", "有哪些", "目录", "list", "ls "]) {
+            if (file && has(&["列出", "有哪些", "有什么", "有啥", "目录", "list", "ls "]))
+                || has(&["download/", "notes/", "collections/", "下载目录", "工作区里"])
+            {
                 6
             } else {
                 0

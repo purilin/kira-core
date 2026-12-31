@@ -100,7 +100,11 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         ("web_search", " web_search: public web."),
         ("web_fetch", " web_fetch: read HTTPS pages."),
         ("web_download", " web_download: download public HTTPS files into download/."),
+        ("workspace_list", " workspace_list: list workspace directories and files with size and modified time."),
+        ("workspace_write", " workspace_write: create or append workspace notes and files."),
+        ("workspace_edit", " workspace_edit: edit existing UTF-8 text notes in notes/ or collections/."),
         ("workspace_move", " workspace_move: move or rename workspace files."),
+        ("workspace_archive", " workspace_archive: safely archive mistaken or obsolete files into archive/."),
         ("workspace_search", " workspace_search: find files or text."),
     ] {
         if !visible.contains(name)
@@ -148,7 +152,11 @@ fn relevant(name: &str, query: &str) -> bool {
         "web_download" => &[
             "下载", "download", "保存文件", "拉取", "压缩包", "链接", "url", "https://",
         ],
-        "workspace_move" => &["移动", "归档", "重命名", "改名", "move", "rename"],
+        "workspace_list" => &["列出", "目录", "有哪些文件", "看看文件", "list", "files"],
+        "workspace_write" => &["写入", "新建笔记", "记笔记", "保存笔记", "write", "note"],
+        "workspace_edit" => &["编辑", "修改", "更新笔记", "改一下", "替换", "edit", "update"],
+        "workspace_archive" => &["归档", "删除", "删掉", "移除", "清理", "archive", "delete"],
+        "workspace_move" => &["移动", "归档", "重命名", "改名", "整理", "move", "rename"],
         "web_search" => &["搜索", "联网", "上网", "搜一下", "网上", "search"],
         "audio_transcribe" => &["语音转文字", "听录音", "转写", "音频", "transcribe"],
         "mcp_list" | "mcp_call" => &["mcp", "外接工具", "扩展服务"],
@@ -207,7 +215,12 @@ fn message_text(event: &Event) -> impl Iterator<Item = &str> {
 
 /// Restricted mode allows a literal link or bare domain/path, never parameters
 /// invented by the model. An optional scheme and trailing root slash are benign.
-pub(super) fn supplied_url(url: &str, unread: &[Event], exchanges: &[ToolExchange]) -> bool {
+pub(super) fn supplied_url(
+    url: &str,
+    unread: &[Event],
+    exchanges: &[ToolExchange],
+    allow_fetched_links: bool,
+) -> bool {
     let bare = url.strip_prefix("https://").unwrap_or(url);
     if bare.is_empty()
         || bare.contains("://")
@@ -248,11 +261,21 @@ pub(super) fn supplied_url(url: &str, unread: &[Event], exchanges: &[ToolExchang
         })
         || exchanges.iter().any(|step| {
             step.calls.iter().zip(&step.results).any(|(call, result)| {
-                call.name == "web_search"
-                    && result["status"] == "succeeded"
-                    && result["data"]["results"]
+                if result["status"] != "succeeded" {
+                    return false;
+                }
+                if call.name == "web_search" {
+                    return result["data"]["results"]
                         .as_array()
-                        .is_some_and(|hits| hits.iter().any(|hit| hit["url"] == url))
+                        .is_some_and(|hits| hits.iter().any(|hit| hit["url"] == url));
+                }
+                if allow_fetched_links && call.name == "web_fetch" {
+                    return result["data"]["url"] == url
+                        || result["data"]["links"]
+                            .as_array()
+                            .is_some_and(|links| links.iter().any(|link| link["url"] == url));
+                }
+                false
             })
         })
 }
@@ -533,8 +556,10 @@ pub(super) fn prefer_next(
             crate::catalog::IMAGE_GENERATE if result["data"]["sent_to_chat"] != true => {
                 "workspace.upload"
             }
-            "workspace_search" => "workspace.read",
+            "workspace_search" | "workspace_list" => "workspace.read",
             "web_search" => "web_fetch",
+            "web_fetch" => "web_download",
+            "web_download" => "workspace.move",
             _ => continue,
         };
         if let Some(tool) = catalog
@@ -737,15 +762,15 @@ mod discovery_tests {
         let event:Event=serde_json::from_value(json!({"account":"bot","actor":"a","kind":"message",
             "external_event_id":"e","conversation":"room","content":{"parts":[{"type":"text","text":"看看https://example.org/a。"}]}})).unwrap();
         let events = [event];
-        assert!(supplied_url("https://example.org/a", &events, &[]));
-        assert!(!supplied_url("https://example.org/a?extra=1", &events, &[]));
-        assert!(!supplied_url("https://example.org", &events, &[]));
-        assert!(!supplied_url("https://ample.org/a", &events, &[]));
+        assert!(supplied_url("https://example.org/a", &events, &[], false));
+        assert!(!supplied_url("https://example.org/a?extra=1", &events, &[], false));
+        assert!(!supplied_url("https://example.org", &events, &[], false));
+        assert!(!supplied_url("https://ample.org/a", &events, &[], false));
         let bare: Event =
             serde_json::from_value(json!({"account":"bot","actor":"a","kind":"message",
             "external_event_id":"e","conversation":"room","content":{"text":"看看example.org。"}}))
             .unwrap();
-        assert!(supplied_url("https://example.org/", &[bare], &[]));
+        assert!(supplied_url("https://example.org/", &[bare], &[], false));
         let mut exchange = ToolExchange {
             calls: vec![RequestedCall {
                 id: Some("1".into()),
@@ -759,10 +784,30 @@ mod discovery_tests {
         assert!(supplied_url(
             "https://example.org/b",
             &events,
-            std::slice::from_ref(&exchange)
+            std::slice::from_ref(&exchange),
+            false,
         ));
         exchange.calls[0].name = "web_fetch".into();
-        assert!(!supplied_url("https://example.org/b", &events, &[exchange]));
+        exchange.results = vec![json!({
+            "status": "succeeded",
+            "data": {
+                "url": "https://example.org/page",
+                "links": [{"url": "https://example.org/file.zip"}]
+            }
+        })];
+        // Restricted web_fetch still blocks multi-hop links, while web_download trusts fetched links.
+        assert!(!supplied_url(
+            "https://example.org/file.zip",
+            &events,
+            std::slice::from_ref(&exchange),
+            false,
+        ));
+        assert!(supplied_url(
+            "https://example.org/file.zip",
+            &events,
+            &[exchange],
+            true,
+        ));
     }
 
     #[test]
