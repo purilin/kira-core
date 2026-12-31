@@ -85,7 +85,7 @@ impl Evaluation<'_> {
                     Some(args) => platform_api::call(catalog, origin, args),
                     None => Effect::Failed("invalid_arguments"),
                 }
-            } else if call.name == "web_fetch"
+            } else if matches!(call.name.as_str(), "web_fetch" | "web_download")
                 && !catalog.web_browse
                 && !call
                     .arguments

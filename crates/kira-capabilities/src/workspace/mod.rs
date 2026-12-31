@@ -63,6 +63,52 @@ impl Drop for StagedFile {
     }
 }
 
+pub struct DownloadStaging {
+    dir: OwnedFd,
+    temp: String,
+    file: Option<File>,
+}
+
+impl DownloadStaging {
+    pub fn take_file(&mut self) -> Option<File> {
+        self.file.take()
+    }
+
+    pub fn put_file(&mut self, file: File) {
+        self.file = Some(file);
+    }
+
+    pub fn publish_as(&mut self, name: &str) -> io::Result<()> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        fs::renameat_with(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            name,
+            fs::RenameFlags::NOREPLACE,
+        )?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        fs::linkat(
+            &self.dir,
+            self.temp.as_str(),
+            &self.dir,
+            name,
+            AtFlags::empty(),
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for DownloadStaging {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty());
+    }
+}
+
 impl Workspace {
     pub const TARGET: &str = "host:workspace";
 
@@ -208,10 +254,17 @@ impl Workspace {
             ),
             spec(
                 "workspace.write",
-                "Create a new file and parent directories. Save shared Markdown notes under notes/ and bookmarks (title, source, tags) under collections/. Only request create_only=false for an explicitly authorized replacement.",
+                "Create a new file (or append UTF-8 text with append=true) and parent directories. Save shared Markdown notes under notes/ and bookmarks (title, source, tags) under collections/. Only request create_only=false for an explicitly authorized replacement.",
                 EffectKind::Write,
-                json!({"path":path,"data":{"type":"string"},"encoding":encoding,"create_only":{"type":"boolean"}}),
+                json!({"path":path,"data":{"type":"string"},"encoding":encoding,"create_only":{"type":"boolean"},"append":{"type":"boolean"}}),
                 json!(["path", "data"]),
+            ),
+            spec(
+                "workspace.move",
+                "Move or rename a regular file within the shared workspace without overwriting an existing destination. Useful for archiving downloads from download/ into long-term directories like collections/ or notes/.",
+                EffectKind::Write,
+                json!({"from":path,"to":path}),
+                json!(["from", "to"]),
             ),
             spec(
                 "workspace.mkdir",
@@ -239,38 +292,56 @@ impl Workspace {
         {
             return ActionStatus::Rejected;
         }
-        let path = args["path"].as_str().expect("validated path");
         let result = match spec.id.as_str() {
-            "workspace.image" => self.edit_image(path, args),
-            "workspace.document" => return ActionStatus::Rejected,
-            "workspace.search" => self.search(path, args["query"].as_str().unwrap()),
-            "workspace.list" => self.list(path, args["after"].as_str().unwrap_or_default()),
-            "workspace.mkdir" => self.mkdir(path).map(|()| json!({})),
-            "workspace.read" => self.read(
-                path,
-                args["offset"].as_u64().unwrap_or(0),
-                args["encoding"] == "base64",
-            ),
-            "workspace.write" => {
-                let data = args["data"].as_str().expect("validated data");
-                let write = |bytes: &[u8]| {
-                    if args["create_only"] != false {
-                        self.stage_attachment(path, bytes)?.publish_new()
-                    } else {
-                        self.write(path, bytes)
-                    }
-                };
-                if args["encoding"] == "base64" {
-                    STANDARD
-                        .decode(data)
-                        .map_err(io::Error::other)
-                        .and_then(|bytes| write(&bytes))
-                } else {
-                    write(data.as_bytes())
-                }
-                .map(|()| json!({}))
+            "workspace.move" => {
+                let from = args["from"].as_str().expect("validated from");
+                let to = args["to"].as_str().expect("validated to");
+                self.move_file(from, to)
+                    .map(|()| json!({"from": from, "to": to}))
             }
-            _ => unreachable!(),
+            _ => {
+                let path = args["path"].as_str().expect("validated path");
+                match spec.id.as_str() {
+                    "workspace.image" => self.edit_image(path, args),
+                    "workspace.document" => return ActionStatus::Rejected,
+                    "workspace.search" => self.search(path, args["query"].as_str().unwrap()),
+                    "workspace.list" => self.list(path, args["after"].as_str().unwrap_or_default()),
+                    "workspace.mkdir" => self.mkdir(path).map(|()| json!({})),
+                    "workspace.read" => self.read(
+                        path,
+                        args["offset"].as_u64().unwrap_or(0),
+                        args["encoding"] == "base64",
+                    ),
+                    "workspace.write" => {
+                        let data = args["data"].as_str().expect("validated data");
+                        if args["append"] == true {
+                            if args["encoding"] == "base64" || args["create_only"] == false {
+                                Err(io::ErrorKind::InvalidInput.into())
+                            } else {
+                                self.append_text(path, data.as_bytes()).map(|()| json!({}))
+                            }
+                        } else {
+                            let write = |bytes: &[u8]| {
+                                if args["create_only"] != false {
+                                    self.stage_attachment(path, bytes)?.publish_new()
+                                } else {
+                                    self.write(path, bytes)
+                                }
+                            };
+                            if args["encoding"] == "base64" {
+                                STANDARD
+                                    .decode(data)
+                                    .map_err(io::Error::other)
+                                    .and_then(|bytes| write(&bytes))
+                            } else {
+                                write(data.as_bytes())
+                            }
+                            .map(|()| json!({}))
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
         };
         match result {
             Ok(data) => ActionStatus::checked_output(data, &spec.output_schema),
@@ -296,22 +367,31 @@ impl Workspace {
             if name <= after || matches!(name, "." | "..") || name.starts_with(".kira-tmp-") {
                 continue;
             }
-            let kind = match FileType::from_raw_mode(
-                fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
-            ) {
+            let stat = fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let kind = match FileType::from_raw_mode(stat.st_mode) {
                 FileType::RegularFile => "file",
                 FileType::Directory => "directory",
                 _ => continue,
             };
-            entries.insert((name.to_owned(), kind));
+            let size_bytes = if kind == "file" {
+                Some(stat.st_size.max(0) as u64)
+            } else {
+                None
+            };
+            let modified_at = stat.st_mtime.max(0) as u64;
+            entries.insert((name.to_owned(), kind, size_bytes, modified_at));
             if entries.len() > PAGE_SIZE + 1 {
                 entries.pop_last();
             }
         }
         let mut page = Vec::new();
         let mut cursor = None;
-        for (name, kind) in entries.iter().take(PAGE_SIZE) {
-            page.push(json!({"name":name,"kind":kind}));
+        for (name, kind, size_bytes, modified_at) in entries.iter().take(PAGE_SIZE) {
+            let mut item = json!({"name": name, "kind": kind, "modified_at": modified_at});
+            if let Some(size) = size_bytes {
+                item["size_bytes"] = json!(size);
+            }
+            page.push(item);
             cursor = Some(name);
         }
         Ok(json!({"entries":page,"next_after":cursor.filter(|_| entries.len() > PAGE_SIZE)}))
@@ -411,6 +491,87 @@ impl Workspace {
         Ok(staged)
     }
 
+    pub fn begin_download(&self, filename: &str) -> io::Result<DownloadStaging> {
+        let parts = components(filename)?;
+        if parts.len() != 1 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let dir = self.directory(vec!["download"], true)?;
+        let temp = format!(".kira-tmp-{}", uuid::Uuid::new_v4());
+        let fd = fs::openat(
+            &dir,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        Ok(DownloadStaging {
+            dir,
+            temp,
+            file: Some(File::from(fd)),
+        })
+    }
+
+    pub fn prune_downloads(&self, ttl: std::time::Duration) -> io::Result<usize> {
+        let dir = match fs::openat(&self.0, "download", DIRECTORY, Mode::empty()) {
+            Ok(dir) => dir,
+            Err(rustix::io::Errno::NOENT) => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let cutoff = now_secs.saturating_sub(ttl.as_secs());
+        prune_dir_older_than(&dir, cutoff, 0)
+    }
+
+    pub fn move_file(&self, from: &str, to: &str) -> io::Result<()> {
+        let mut src_parts = components(from)?;
+        let mut dst_parts = components(to)?;
+        if src_parts.is_empty() || dst_parts.is_empty() || src_parts == dst_parts {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let src_name = src_parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let dst_name = dst_parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let src_dir = self.directory(src_parts, false)?;
+        let stat = fs::statat(&src_dir, src_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let dst_dir = self.directory(dst_parts, true)?;
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        fs::renameat_with(
+            &src_dir,
+            src_name,
+            &dst_dir,
+            dst_name,
+            fs::RenameFlags::NOREPLACE,
+        )?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        return Err(io::ErrorKind::Unsupported.into());
+        Ok(())
+    }
+
+    pub fn append_text(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        let mut parts = components(path)?;
+        let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = self.directory(parts, true)?;
+        let fd = fs::openat(
+            &dir,
+            name,
+            OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let stat = fs::fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut file = File::from(fd);
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
     pub fn archive_note(&self, path: &str) -> io::Result<()> {
         let mut parts = components(path)?;
         let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
@@ -437,6 +598,43 @@ impl Workspace {
         }
         Ok(dir)
     }
+}
+
+fn prune_dir_older_than(dir: &OwnedFd, cutoff_secs: u64, depth: usize) -> io::Result<usize> {
+    if depth > 8 {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let iter_fd = fs::openat(dir, ".", DIRECTORY, Mode::empty())?;
+    for entry in fs::Dir::read_from(&iter_fd)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if matches!(name, "." | "..") || name.starts_with(".kira-tmp-") {
+            continue;
+        }
+        let Ok(stat) = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => {
+                if (stat.st_mtime.max(0) as u64) <= cutoff_secs
+                    && fs::unlinkat(dir, name, AtFlags::empty()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+            FileType::Directory => {
+                if let Ok(sub) = fs::openat(dir, name, DIRECTORY, Mode::empty()) {
+                    removed += prune_dir_older_than(&sub, cutoff_secs, depth + 1)?;
+                    let _ = fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(removed)
 }
 
 fn components(path: &str) -> io::Result<Vec<&str>> {
@@ -533,5 +731,69 @@ mod tests {
             std::fs::read(temp.path().join("secret")).unwrap(),
             b"private"
         );
+    }
+
+    #[test]
+    fn move_append_list_metadata_and_prune_downloads_work_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+
+        // Append creates or extends UTF-8 text files.
+        workspace.append_text("notes/log.md", b"line1\n").unwrap();
+        workspace.append_text("notes/log.md", b"line2\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/log.md")).unwrap(),
+            "line1\nline2\n"
+        );
+
+        // List returns size_bytes and modified_at.
+        let listed = workspace.list("notes", "").unwrap();
+        let entry = &listed["entries"][0];
+        assert_eq!(entry["name"], "log.md");
+        assert_eq!(entry["size_bytes"], 12);
+        assert!(entry["modified_at"].as_u64().unwrap_or(0) > 0);
+
+        // Stage a download, move it to collections/, and verify NOREPLACE.
+        let mut staged = workspace.begin_download("guide.pdf").unwrap();
+        staged.take_file().unwrap().write_all(b"%PDF-1.7").unwrap();
+        staged.publish_as("guide.pdf").unwrap();
+        workspace
+            .move_file("download/guide.pdf", "collections/guide.pdf")
+            .unwrap();
+        assert!(!dir.path().join("download/guide.pdf").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("collections/guide.pdf")).unwrap(),
+            b"%PDF-1.7"
+        );
+        workspace.append_text("download/dup.txt", b"x").unwrap();
+        assert_eq!(
+            workspace
+                .move_file("download/dup.txt", "collections/guide.pdf")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(workspace.move_file("download/dup.txt", "download/dup.txt").is_err());
+
+        // Symlink move must be rejected.
+        symlink(
+            dir.path().join("collections/guide.pdf"),
+            dir.path().join("download/link.pdf"),
+        )
+        .unwrap();
+        assert!(
+            workspace
+                .move_file("download/link.pdf", "collections/link.pdf")
+                .is_err()
+        );
+
+        // Prune with zero TTL removes regular files under download/ (leaves symlinks & tmp files alone).
+        let _inflight = workspace.begin_download("inflight.txt").unwrap();
+        let removed = workspace
+            .prune_downloads(std::time::Duration::from_secs(0))
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!dir.path().join("download/dup.txt").exists());
+        assert!(dir.path().join("download/link.pdf").symlink_metadata().is_ok());
     }
 }

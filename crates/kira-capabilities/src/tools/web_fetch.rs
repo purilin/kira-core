@@ -53,6 +53,14 @@ fn public(ip: IpAddr) -> bool {
             | [203, 0, 113, _]
     )
 }
+pub(crate) fn validate_url(input: &str) -> Result<Url, &'static str> {
+    parse(input)
+}
+
+pub(crate) fn resolve_redirect(base: &Url, href: &str) -> Result<Url, &'static str> {
+    link(base, href)
+}
+
 fn parse(input: &str) -> Result<Url, &'static str> {
     if input.is_empty()
         || input.len() > 2048
@@ -198,8 +206,10 @@ fn extract(body: &str, html: bool, base: &Url, browse: bool) -> Result<Value, &'
     }
 }
 
-async fn request(url: &Url, accept: &str) -> Result<reqwest::Response, &'static str> {
-    let host = url.domain().unwrap();
+pub(crate) async fn pinned_client(
+    host: &str,
+    total_timeout: Option<Duration>,
+) -> Result<reqwest::Client, &'static str> {
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
         .await
         .map_err(|_| "dns_failed")?
@@ -209,16 +219,22 @@ async fn request(url: &Url, accept: &str) -> Result<reqwest::Response, &'static 
     if addresses.is_empty() || addresses.iter().any(|addr| !public(addr.ip())) {
         return Err("address_denied");
     }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .https_only(true)
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
         .resolve_to_addrs(host, &addresses)
         .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(|_| "client_failed")?;
+        .retry(reqwest::retry::never());
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder.build().map_err(|_| "client_failed")
+}
+
+async fn request(url: &Url, accept: &str) -> Result<reqwest::Response, &'static str> {
+    let host = url.domain().unwrap();
+    let client = pinned_client(host, Some(Duration::from_secs(30))).await?;
     client
         .get(url.clone())
         .header("Accept", accept)

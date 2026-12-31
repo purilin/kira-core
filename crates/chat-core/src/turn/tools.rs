@@ -99,6 +99,8 @@ pub(super) fn discovery_hints(catalog: &Catalog, offered: &mut [OfferedTool]) {
         ),
         ("web_search", " web_search: public web."),
         ("web_fetch", " web_fetch: read HTTPS pages."),
+        ("web_download", " web_download: download public HTTPS files into download/."),
+        ("workspace_move", " workspace_move: move or rename workspace files."),
         ("workspace_search", " workspace_search: find files or text."),
     ] {
         if !visible.contains(name)
@@ -143,6 +145,10 @@ fn relevant(name: &str, query: &str) -> bool {
         "web_fetch" => &[
             "网页", "网址", "链接", "网站", "打开", "访问", "url", "https://", "browse",
         ],
+        "web_download" => &[
+            "下载", "download", "保存文件", "拉取", "压缩包", "链接", "url", "https://",
+        ],
+        "workspace_move" => &["移动", "归档", "重命名", "改名", "move", "rename"],
         "web_search" => &["搜索", "联网", "上网", "搜一下", "网上", "search"],
         "audio_transcribe" => &["语音转文字", "听录音", "转写", "音频", "transcribe"],
         "mcp_list" | "mcp_call" => &["mcp", "外接工具", "扩展服务"],
@@ -670,7 +676,7 @@ pub(super) fn find_tools(
         let category = match name.as_str() {
             "image_generate" | "image_open" => "images",
             "voice" => "voice",
-            "web_search" | "web_fetch" => "web",
+            "web_search" | "web_fetch" | "web_download" => "web",
             "history_search" => "history",
             "runtime_status" => "status",
             "memory_manage" => "memory",

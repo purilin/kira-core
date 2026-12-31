@@ -39,10 +39,16 @@ impl ToolRuntime {
             integrations::TARGET => self.integration(action).await,
             chat_core::inbox::behavior::TARGET => self.intent(action).await,
             crate::ai::image::TARGET => self.dispatch_drawing(action).await,
-            crate::web_fetch::TARGET => {
-                let browse = self.settings.borrow().tools.web_browse;
-                crate::web_fetch::run(action, browse).await
-            }
+            crate::web_fetch::TARGET => match action.tool.as_deref() {
+                Some(crate::web_download::TOOL) => {
+                    let tools = self.settings.borrow().tools.clone();
+                    crate::web_download::run(action, self.workspace.clone(), &tools).await
+                }
+                _ => {
+                    let browse = self.settings.borrow().tools.web_browse;
+                    crate::web_fetch::run(action, browse).await
+                }
+            },
             super::SEARCH_TARGET => self.dispatch_web_search(action).await,
             super::STATUS_TARGET => self.dispatch_runtime_status(&action).await,
             super::HISTORY_TARGET => self.dispatch_history_search(action).await,

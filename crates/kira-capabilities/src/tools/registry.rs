@@ -102,6 +102,20 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
         requires_workspace: true,
         required_perms: &["workspace.read", "workspace.write"],
     },
+    HostToolRule {
+        id: "workspace.move",
+        direct_only: false,
+        admin_only: false,
+        requires_workspace: true,
+        required_perms: &["workspace.read", "workspace.write"],
+    },
+    HostToolRule {
+        id: "web_download",
+        direct_only: false,
+        admin_only: false,
+        requires_workspace: true,
+        required_perms: &["workspace.write"],
+    },
 ];
 
 pub fn host_tool_rule(tool: &str) -> Option<&'static HostToolRule> {
@@ -158,7 +172,9 @@ pub fn evaluate_host_policy(
         "audio_transcribe" => options.transcription_enabled,
         "mcp_list" | "mcp_call" => !options.mcp_url.is_empty() && !options.mcp_tools.is_empty(),
         "web_search" => options.web_search_enabled,
-        crate::web_fetch::TOOL => options.web_fetch_enabled && role >= options.web_fetch_min_role,
+        crate::web_fetch::TOOL | crate::web_download::TOOL => {
+            options.web_fetch_enabled && role >= options.web_fetch_min_role
+        }
         "workspace.overwrite" => options.workspace_overwrite,
         _ => true,
     }

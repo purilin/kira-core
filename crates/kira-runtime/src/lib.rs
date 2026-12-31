@@ -35,7 +35,7 @@ pub async fn run(
         dispatcher::dispatch(&inbox, &tools, settings.clone()),
         recover_claims(&inbox, settings.clone()),
         intents::run_intents(&inbox, &tools, models.clone()),
-        maintenance::maintain(&inbox, models.clone()),
+        maintenance::maintain(&inbox, models.clone(), tools.workspace()),
     );
 }
 

@@ -1,5 +1,6 @@
 //! Build the per-conversation tool catalog and route authorized actions to local or platform tools.
 
+pub mod web_download;
 pub mod web_fetch;
 pub mod web_search;
 
@@ -72,6 +73,10 @@ impl ToolRuntime {
     pub async fn can_resume_chat(&self, scope: &Scope) -> bool {
         let enabled = self.settings.borrow().attention.continuation_enabled;
         enabled && self.platforms.can_send_message(scope).await
+    }
+
+    pub fn workspace(&self) -> Option<Arc<Workspace>> {
+        self.workspace.clone()
     }
 
     pub fn search_configured(&self) -> bool {
@@ -495,6 +500,7 @@ impl CatalogProvider for ToolRuntime {
             });
         }
         if self.settings.borrow().tools.web_fetch_enabled {
+            let tools_cfg = self.settings.borrow().tools.clone();
             tools.push(CatalogTool {
                 model_name: crate::web_fetch::TOOL.into(),
                 platform: "web".into(),
@@ -502,8 +508,23 @@ impl CatalogProvider for ToolRuntime {
                     client_id: crate::web_fetch::TARGET.into(),
                     ..scope.clone()
                 },
-                spec: crate::web_fetch::spec(self.settings.borrow().tools.web_browse),
+                spec: crate::web_fetch::spec(tools_cfg.web_browse),
             });
+            if self.workspace.is_some() {
+                tools.push(CatalogTool {
+                    model_name: crate::web_download::TOOL.into(),
+                    platform: "web".into(),
+                    target: Scope {
+                        client_id: crate::web_fetch::TARGET.into(),
+                        ..scope.clone()
+                    },
+                    spec: crate::web_download::spec(
+                        tools_cfg.web_browse,
+                        tools_cfg.web_download_max_mb,
+                        tools_cfg.web_download_ttl_hours,
+                    ),
+                });
+            }
         }
         if self.search_configured() && self.settings.borrow().tools.web_search_enabled {
             tools.push(CatalogTool {
@@ -627,6 +648,9 @@ impl CatalogProvider for ToolRuntime {
         }
         if !settings.tools.web_fetch_enabled {
             blocked.insert("web_fetch".into(), "disabled");
+            blocked.insert("web_download".into(), "disabled");
+        } else if self.workspace.is_none() {
+            blocked.insert("web_download".into(), "workspace_disabled");
         }
         if !settings.tools.web_search_enabled || !self.search_configured() {
             blocked.insert(

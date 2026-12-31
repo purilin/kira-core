@@ -60,6 +60,9 @@ pub struct Tools {
     pub web_search_enabled: bool,
     pub web_fetch_enabled: bool,
     pub web_browse: bool,
+    pub web_download_max_mb: u64,
+    pub web_download_ttl_hours: u64,
+    pub web_download_allowed_extensions: Vec<String>,
     pub transcription_enabled: bool,
     pub transcription_url: String,
     pub transcription_model: String,
@@ -89,6 +92,21 @@ impl Default for Tools {
             web_search_enabled: true,
             web_fetch_enabled: false,
             web_browse: false,
+            web_download_max_mb: 1024,
+            web_download_ttl_hours: 72,
+            web_download_allowed_extensions: [
+                "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif", "heic",
+                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf",
+                "epub", "mobi", "azw3",
+                "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml",
+                "xml", "html", "css", "log", "srt", "vtt", "ass", "lrc",
+                "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "mp4", "webm", "mkv", "mov",
+                "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+                "ttf", "otf", "woff2", "psd", "fig",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             transcription_enabled: false,
             transcription_url: "https://api.openai.com/v1/audio/transcriptions".into(),
             transcription_model: "whisper-1".into(),
@@ -394,6 +412,24 @@ impl Config {
         };
         if tools.mcp_tools.len() > 32 || tools.mcp_tools.iter().any(|n| !valid(n)) {
             return Err("tools.mcp_tools: up to 32 tool names (letters, digits, period, underscore, hyphen)".into());
+        }
+        if tools.web_download_max_mb == 0 || tools.web_download_max_mb > 10240 {
+            return Err("tools.web_download_max_mb: expected 1..=10240 MiB".into());
+        }
+        if tools.web_download_ttl_hours == 0 || tools.web_download_ttl_hours > 8760 {
+            return Err("tools.web_download_ttl_hours: expected 1..=8760 hours".into());
+        }
+        if tools.web_download_allowed_extensions.len() > 128
+            || tools.web_download_allowed_extensions.iter().any(|ext| {
+                ext.is_empty()
+                    || ext.len() > 16
+                    || !ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+        {
+            return Err(
+                "tools.web_download_allowed_extensions: up to 128 lowercase alphanumeric extensions without dots"
+                    .into(),
+            );
         }
         if tools.transcription_model.len() > 128
             || !tools

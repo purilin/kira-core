@@ -1,11 +1,12 @@
 use kira_capabilities::ai::runtime::Models;
 use chat_core::{config::Config, inbox::Inbox};
-use kira_capabilities::ai::ChatDriver;
-use std::time::Duration;
+use kira_capabilities::{ai::ChatDriver, workspace::Workspace};
+use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep};
 
-pub async fn maintain(inbox: &Inbox, mut models: Models) {
+pub async fn maintain(inbox: &Inbox, mut models: Models, workspace: Option<Arc<Workspace>>) {
     let mut last_prune = None;
+    let mut last_download_prune = None;
     let mut delay = 2;
     loop {
         tokio::select! {
@@ -17,7 +18,9 @@ pub async fn maintain(inbox: &Inbox, mut models: Models) {
             inbox,
             &active.config,
             active.driver.as_deref(),
+            workspace.as_ref(),
             &mut last_prune,
+            &mut last_download_prune,
         )
         .await
         {
@@ -35,7 +38,9 @@ async fn maintain_once(
     inbox: &Inbox,
     config: &Config,
     driver: Option<&ChatDriver>,
+    workspace: Option<&Arc<Workspace>>,
     last_prune: &mut Option<Instant>,
+    last_download_prune: &mut Option<Instant>,
 ) -> Result<bool, String> {
     if inbox
         .has_delivery_backlog()
@@ -67,6 +72,25 @@ async fn maintain_once(
             .await
             .map_err(|e| e.to_string())?;
         *last_prune = Some(Instant::now());
+        if let Some(ws) = workspace
+            && last_download_prune.is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
+        {
+            *last_download_prune = Some(Instant::now());
+            let ws = ws.clone();
+            let ttl = Duration::from_secs(config.tools.web_download_ttl_hours.saturating_mul(3600));
+            match tokio::task::spawn_blocking(move || ws.prune_downloads(ttl)).await {
+                Ok(Ok(removed)) if removed > 0 => {
+                    tracing::info!(event = "workspace.downloads_pruned", removed);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(event = "workspace.downloads_prune_failed", %error);
+                }
+                Err(error) => {
+                    tracing::warn!(event = "workspace.downloads_prune_failed", %error);
+                }
+            }
+        }
         let zone = &config.social_contact.timezone;
         if let Some(driver) = driver
             && inbox
