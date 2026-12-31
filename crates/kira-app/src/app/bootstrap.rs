@@ -28,6 +28,7 @@ pub async fn connect_inbox(paths: &Paths) -> AppResult<chat_core::inbox::Inbox> 
 
 /// Assembles all runtime layers and runs the gateway, admin server, worker, and config watcher.
 pub async fn serve(mut paths: Paths) -> AppResult<()> {
+    let started_at = std::time::Instant::now();
     // 1. Configuration & paths
     if !paths.explicit && !paths.config.exists() {
         config_watch::initialize(&paths.config)?;
@@ -86,7 +87,12 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
         effective = %config_watch::effective(&paths, &config, &initial_source, tools.search_configured())
     );
 
-    let gateway = gateway::Gateway::new(inbox.clone(), platforms, plugins, settings.clone());
+    let host_commands = Arc::new(kira_capabilities::commands::HostCommands::new(
+        started_at,
+        platforms.clone(),
+    ));
+    let gateway = gateway::Gateway::new(inbox.clone(), platforms, plugins, settings.clone())
+        .with_commands(host_commands);
     let admin = match config.admin.listen {
         Some(address) => {
             let router = admin::router(

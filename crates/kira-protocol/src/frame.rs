@@ -3,6 +3,7 @@
 use crate::{
     adapter_config::AdapterConfigDeclaration,
     authorization::{ActionAuthorization, Authorization, AuthorizationAck, Check, Decision},
+    command::{CommandResultFrame, CommandSpec},
     event::{ConversationKind, Event},
     media::{MediaAck, MediaCapabilities, MediaErrorCode, MediaRequestFrame},
     message::MessageSendCapabilities,
@@ -119,7 +120,7 @@ impl Hello {
 }
 
 /// Handshake acknowledgement sent by `chatd` after accepting `hello`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct HelloAck {
     pub version: u32,
     pub client_id: String,
@@ -137,6 +138,8 @@ pub struct HelloAck {
     pub media: Option<MediaAck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<AuthorizationAck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandSpec>,
 }
 
 /// Error frame sent by `chatd` when a handshake or event frame is rejected.
@@ -262,6 +265,19 @@ pub enum ClientFrame {
         #[serde(default)]
         code: Value,
     },
+    #[serde(rename = "command.invoke")]
+    CommandInvoke {
+        request_id: Uuid,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        #[serde(default)]
+        args: Value,
+    },
 }
 
 impl ClientFrame {
@@ -318,6 +334,8 @@ pub enum ServerFrame {
         revision: String,
         changes: Value,
     },
+    #[serde(rename = "command.result")]
+    CommandResult(CommandResultFrame),
 }
 
 #[cfg(test)]
@@ -393,6 +411,13 @@ mod contract_tests {
             authorization: Some(AuthorizationAck {
                 version: crate::AUTHORIZATION_VERSION,
             }),
+            commands: vec![CommandSpec {
+                name: crate::COMMAND_SYSINFO.into(),
+                default_trigger: Some("/sysinfo".into()),
+                description: "Host system info".into(),
+                min_role: Some(Role::Admin),
+                args_schema: None,
+            }],
         });
         let ack_json = serde_json::to_value(&ack).unwrap();
         assert_eq!(ack_json["type"], "hello_ack");
@@ -483,6 +508,36 @@ mod contract_tests {
         assert_eq!(decode_media_chunk(&frame), Some((id, Some((3, b"hello".as_slice())))));
         assert_eq!(decode_media_chunk(&frame[..16]), Some((id, None)));
         assert_eq!(decode_media_chunk(&frame[..15]), None);
+    }
+
+    #[test]
+    fn command_invoke_and_result_round_trip() {
+        let req_id = Uuid::nil();
+        let invoke = ClientFrame::CommandInvoke {
+            request_id: req_id,
+            command: crate::COMMAND_SYSINFO.into(),
+            account: Some("bot".into()),
+            conversation: Some("room".into()),
+            actor: Some("u1".into()),
+            args: json!({}),
+        };
+        let wire = serde_json::to_value(&invoke).unwrap();
+        assert_eq!(wire["type"], "command.invoke");
+        assert_eq!(wire["command"], "sysinfo");
+        let decoded: ClientFrame = serde_json::from_value(wire).unwrap();
+        assert!(matches!(decoded, ClientFrame::CommandInvoke { command, .. } if command == "sysinfo"));
+
+        let res = ServerFrame::CommandResult(CommandResultFrame::ok(
+            req_id,
+            crate::COMMAND_SYSINFO,
+            Some("[sysinfo] ok".into()),
+            json!({"uptime": {"process_secs": 10}}),
+        ));
+        let wire = serde_json::to_value(&res).unwrap();
+        assert_eq!(wire["type"], "command.result");
+        assert_eq!(wire["ok"], true);
+        assert_eq!(wire["summary"], "[sysinfo] ok");
+        assert_eq!(serde_json::from_value::<ServerFrame>(wire).unwrap(), res);
     }
 
     #[test]

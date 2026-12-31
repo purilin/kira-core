@@ -7,6 +7,7 @@ edition.workspace = true
 chat-core.workspace = true
 kira-ai.workspace = true
 kira-gateway.workspace = true
+kira-protocol.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time", "process", "io-util"] }
 reqwest = { workspace = true, features = ["json"] }
 serde.workspace = true
@@ -14,7 +15,7 @@ serde_json.workspace = true
 base64.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "system"] }
 scraper.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true

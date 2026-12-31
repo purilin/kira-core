@@ -7,6 +7,7 @@
 
 pub mod adapter_config;
 pub mod authorization;
+pub mod command;
 pub mod event;
 pub mod frame;
 pub mod media;
@@ -32,6 +33,10 @@ pub use adapter_config::{
 pub use authorization::{
     AUTHORIZATION_VERSION, ActionAuthorization, Authorization, AuthorizationAck, Check, Decision,
     EventAuthorization, Role,
+};
+pub use command::{
+    COMMAND_SYSINFO, CommandError, CommandResultFrame, CommandSpec, MAX_COMMAND_ARGS_BYTES,
+    MAX_COMMANDS,
 };
 pub use event::{
     ConversationKind, ConversationOptions, Delivery, Event, Hint, MAX_PARTS_PER_EVENT,

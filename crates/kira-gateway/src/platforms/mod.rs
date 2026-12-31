@@ -203,6 +203,10 @@ impl PlatformSessions {
             .collect()
     }
 
+    pub async fn online_count(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
+
     pub async fn admin_adapters(&self, can_write: bool) -> Vec<serde_json::Value> {
         let sessions = self.sessions.lock().await;
         let mut entries: Vec<_> = sessions

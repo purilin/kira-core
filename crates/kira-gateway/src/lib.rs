@@ -1,8 +1,10 @@
 pub use chat_core::digest;
 mod auth_cache;
 pub mod clients;
+pub mod commands;
 pub mod platforms;
 pub mod plugins;
+use crate::commands::{CommandContext, CommandHandler};
 use crate::platforms::authorization::Decision;
 pub mod files;
 pub mod replies;
@@ -31,9 +33,10 @@ use chat_core::{
     turn::ActionStatus,
 };
 use kira_protocol::{
-    AUTHORIZATION_VERSION, ActionFrame, AuthorizationAck, ClientFrame, ErrorFrame, Hello, HelloAck,
-    MEDIA_VERSION, MediaAck, MessageSendCapabilities, PROTOCOL_VERSION, ServerFrame,
-    TOOL_MEDIA_FETCH, TOOL_MESSAGE_SEND, decode_media_chunk,
+    AUTHORIZATION_VERSION, ActionFrame, AuthorizationAck, Check, ClientFrame, CommandError,
+    CommandResultFrame, CommandSpec, ErrorFrame, Hello, HelloAck, MAX_COMMAND_ARGS_BYTES,
+    MAX_COMMANDS, MEDIA_VERSION, MediaAck, MessageSendCapabilities, PROTOCOL_VERSION, Role,
+    ServerFrame, TOOL_MEDIA_FETCH, TOOL_MESSAGE_SEND, decode_media_chunk,
 };
 use serde_json::{Value, json};
 use std::{
@@ -53,6 +56,7 @@ pub struct Gateway {
     downloads: files::Downloads,
     auth_cache: Arc<auth_cache::AuthCache>,
     settings: tokio::sync::watch::Receiver<Config>,
+    commands: Option<Arc<dyn CommandHandler>>,
 }
 
 // Reserved local identity, never usable as the SHA-256 digest of a bearer token.
@@ -74,7 +78,12 @@ impl Gateway {
             downloads: files::Downloads::default(),
             auth_cache: Arc::default(),
             settings,
+            commands: None,
         }
+    }
+    pub fn with_commands(mut self, handler: Arc<dyn CommandHandler>) -> Self {
+        self.commands = Some(handler);
+        self
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -355,6 +364,11 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
     if !tools.contains(TOOL_MESSAGE_SEND) {
         message_send = MessageSendCapabilities::default();
     }
+    let command_specs: Vec<CommandSpec> = gateway
+        .commands
+        .as_ref()
+        .map(|h| h.specs().into_iter().take(MAX_COMMANDS).collect())
+        .unwrap_or_default();
     let ack = ServerFrame::HelloAck(HelloAck {
         version: PROTOCOL_VERSION,
         client_id: client.clone(),
@@ -373,6 +387,7 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
         authorization: roles.then_some(AuthorizationAck {
             version: AUTHORIZATION_VERSION,
         }),
+        commands: command_specs.clone(),
     });
     if send_frame(&mut socket, &ack).await {
         tracing::info!(event = "adapter.connected", client_id = %client, media_fetch = media.fetch, attachment_fetch = media.attachments);
@@ -381,6 +396,8 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
             Duration::from_secs(15),
         );
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (cmd_reply_tx, mut cmd_reply_rx) = mpsc::channel::<ServerFrame>(16);
+        let cmd_semaphore = Arc::new(tokio::sync::Semaphore::new(4));
         let mut last_rx = tokio::time::Instant::now();
         loop {
             config_results.retain(|_, tx| !tx.is_closed());
@@ -408,6 +425,9 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                 }
                 Some(frame)=signal_rx.recv(), if processing || turn_status => {
                     if !send(&mut socket,frame).await {break;}
+                }
+                Some(frame) = cmd_reply_rx.recv() => {
+                    if !send_frame(&mut socket, &frame).await { break; }
                 }
                 Some(query) = config_rx.recv(), if config_ack.is_some() => {
                     if query.response.is_closed() {continue;}
@@ -643,6 +663,192 @@ async fn connection(mut socket: WebSocket, gateway: Gateway, client: String, dig
                                     _ => ImageStatus::Unavailable,
                                 };
                                 fail_upload(&mut uploads, request_id, reason);
+                            }
+                            Ok(ClientFrame::CommandInvoke {
+                                request_id,
+                                command,
+                                account,
+                                conversation,
+                                actor,
+                                args,
+                            }) => {
+                                let Some(handler) = gateway.commands.clone() else {
+                                    let err = ServerFrame::CommandResult(CommandResultFrame::err(
+                                        request_id,
+                                        command,
+                                        CommandError::new("commands_disabled"),
+                                    ));
+                                    if !send_frame(&mut socket, &err).await { break; }
+                                    continue;
+                                };
+                                let Some(spec) = command_specs.iter().find(|s| s.name == command).cloned() else {
+                                    let err = ServerFrame::CommandResult(CommandResultFrame::err(
+                                        request_id,
+                                        command,
+                                        CommandError::new("unknown_command"),
+                                    ));
+                                    if !send_frame(&mut socket, &err).await { break; }
+                                    continue;
+                                };
+                                let normalized_args = if args.is_null() { json!({}) } else { args };
+                                let args_bytes = serde_json::to_vec(&normalized_args).map(|b| b.len()).unwrap_or(usize::MAX);
+                                if args_bytes > MAX_COMMAND_ARGS_BYTES
+                                    || spec.args_schema.as_ref().is_some_and(|s| !matches_schema(&normalized_args, s))
+                                {
+                                    let err = ServerFrame::CommandResult(CommandResultFrame::err(
+                                        request_id,
+                                        command,
+                                        CommandError::new("invalid_arguments"),
+                                    ));
+                                    if !send_frame(&mut socket, &err).await { break; }
+                                    continue;
+                                }
+                                if let Some(ref acct) = account
+                                    && !accounts.contains(acct)
+                                {
+                                    let err = ServerFrame::CommandResult(CommandResultFrame::err(
+                                        request_id,
+                                        command,
+                                        CommandError::new("invalid_account"),
+                                    ));
+                                    if !send_frame(&mut socket, &err).await { break; }
+                                    continue;
+                                }
+                                if client == WEB_CLIENT
+                                    && let Some(ref conv) = conversation
+                                    && !matches!(conv.as_str(), "direct" | "group")
+                                {
+                                    let err = ServerFrame::CommandResult(CommandResultFrame::err(
+                                        request_id,
+                                        command,
+                                        CommandError::new("invalid_conversation"),
+                                    ));
+                                    if !send_frame(&mut socket, &err).await { break; }
+                                    continue;
+                                }
+                                let Ok(permit) = cmd_semaphore.clone().try_acquire_owned() else {
+                                    let err = ServerFrame::CommandResult(CommandResultFrame::err(
+                                        request_id,
+                                        command,
+                                        CommandError::new("busy"),
+                                    ));
+                                    if !send_frame(&mut socket, &err).await { break; }
+                                    continue;
+                                };
+                                let gw = gateway.clone();
+                                let client_id = client.clone();
+                                let client_digest = digest.clone();
+                                let reply_tx = cmd_reply_tx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    if gw.platforms.current(&client_id, session).await.is_none()
+                                        || !gw.verify_client(&client_id, &client_digest).await
+                                    {
+                                        return;
+                                    }
+                                    let min_role = spec.min_role.unwrap_or(Role::Guest);
+                                    let resolved_role = if min_role <= Role::Guest {
+                                        None
+                                    } else if !roles {
+                                        let _ = reply_tx
+                                            .send(ServerFrame::CommandResult(CommandResultFrame::err(
+                                                request_id,
+                                                command,
+                                                CommandError::with_message(
+                                                    "forbidden",
+                                                    "adapter authorization is required for this command",
+                                                ),
+                                            )))
+                                            .await;
+                                        return;
+                                    } else {
+                                        let (Some(acct), Some(conv), Some(act)) = (
+                                            account.as_deref().filter(|s| !s.is_empty()),
+                                            conversation.as_deref().filter(|s| !s.is_empty()),
+                                            actor.as_deref().filter(|s| !s.is_empty()),
+                                        ) else {
+                                            let _ = reply_tx
+                                                .send(ServerFrame::CommandResult(CommandResultFrame::err(
+                                                    request_id,
+                                                    command,
+                                                    CommandError::with_message(
+                                                        "unauthorized",
+                                                        "account, conversation, and actor are required for role check",
+                                                    ),
+                                                )))
+                                                .await;
+                                            return;
+                                        };
+                                        let scope = Scope {
+                                            client_id: client_id.clone(),
+                                            account: acct.to_owned(),
+                                            conversation: conv.to_owned(),
+                                        };
+                                        let check = Check {
+                                            origin: scope.clone(),
+                                            actors: vec![act.to_owned()],
+                                            target: scope.clone(),
+                                            operation: format!("command.{}", spec.name),
+                                            arguments: None,
+                                            action_id: None,
+                                        };
+                                        match gw.platforms.check(&scope, check).await {
+                                            Some(decision) if decision.allowed && decision.role >= min_role => {
+                                                Some(decision.role)
+                                            }
+                                            Some(_) => {
+                                                let _ = reply_tx
+                                                    .send(ServerFrame::CommandResult(CommandResultFrame::err(
+                                                        request_id,
+                                                        command,
+                                                        CommandError::new("forbidden"),
+                                                    )))
+                                                    .await;
+                                                return;
+                                            }
+                                            None => {
+                                                let _ = reply_tx
+                                                    .send(ServerFrame::CommandResult(CommandResultFrame::err(
+                                                        request_id,
+                                                        command,
+                                                        CommandError::new("authz_unavailable"),
+                                                    )))
+                                                    .await;
+                                                return;
+                                            }
+                                        }
+                                    };
+                                    let ctx = CommandContext {
+                                        client_id: client_id.clone(),
+                                        account,
+                                        conversation,
+                                        actor,
+                                        role: resolved_role,
+                                    };
+                                    let result_frame = match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        handler.execute(ctx, &command, normalized_args),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(output)) => ServerFrame::CommandResult(
+                                            CommandResultFrame::ok(request_id, command, output.summary, output.data),
+                                        ),
+                                        Ok(Err(err)) => ServerFrame::CommandResult(
+                                            CommandResultFrame::err(request_id, command, err),
+                                        ),
+                                        Err(_) => ServerFrame::CommandResult(CommandResultFrame::err(
+                                            request_id,
+                                            command,
+                                            CommandError::new("timeout"),
+                                        )),
+                                    };
+                                    if gw.platforms.current(&client_id, session).await.is_some()
+                                        && gw.verify_client(&client_id, &client_digest).await
+                                    {
+                                        let _ = reply_tx.send(result_frame).await;
+                                    }
+                                });
                             }
                             Ok(ClientFrame::Hello(_)) => {
                                 if !send_frame(&mut socket, &event_error("unsupported_frame", None)).await { break; }

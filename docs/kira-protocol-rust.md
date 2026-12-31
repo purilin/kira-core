@@ -126,7 +126,7 @@ fn build_hello() -> ClientFrame {
 ```rust
 match serde_json::from_str::<ServerFrame>(&text)? {
     ServerFrame::HelloAck(ack) => {
-        // ack.client_id, ack.actor_scope, ack.media, ack.message_send, ack.adapter_config ...
+        // ack.client_id, ack.actor_scope, ack.media, ack.message_send, ack.adapter_config, ack.commands ...
     }
     ServerFrame::Error(err) => {
         // 例如 code = "invalid_hello" / "invalid_capabilities" / "invalid_conversation_guidance"
@@ -280,6 +280,10 @@ async fn handle_server_frame(frame: ServerFrame) {
             // 失败返回 ConfigErrorResult::new("stale_config" | "invalid_value", msg)
             let _ = (request_id, account, revision, changes);
         }
+        ServerFrame::CommandResult(res) => {
+            // 按 res.request_id 匹配对应的 command.invoke；res.ok=true 时可直接发 res.summary 或按 res.data 渲染
+            let _ = res;
+        }
     }
 }
 ```
@@ -304,3 +308,27 @@ cargo check --all-targets
 - **文件下载认证**：`message.send` 的 `voice`/`sticker` 和 `file.upload` 里的 `download_path`（`/v1/files/{id}`）是短时会话票据（动作结束、过期或连接被替换前可重试下载），下载时必须携带同一适配器的 `Authorization: Bearer <token>`，且必须在动作超时前拉取完毕。
 - **`action_id` 幂等**：网络闪断时同一个动作不会自动重发，但适配器侧仍建议按 `action_id` 去重。
 - **二进制媒体分片**：务必使用 `kira_protocol::encode_media_chunk(request_id, chunk_index, slice)`，分片序号从 `0` 连续递增，单片不超过 `MAX_CHUNK_BYTES`（256 KiB）。
+
+## 7. 调用宿主内置命令（`command.invoke` / `command.result`）
+
+握手成功后可从 `ack.commands` 读取 Core 提供的内置命令列表（例如 `COMMAND_SYSINFO` 对应默认触发词 `/sysinfo`）。在平台层拦截到触发词后直接发送 `ClientFrame::CommandInvoke`，并在主读循环中匹配 `ServerFrame::CommandResult`：
+
+```rust
+use kira_protocol::{COMMAND_SYSINFO, ClientFrame, ServerFrame};
+use serde_json::json;
+use uuid::Uuid;
+
+let req_id = Uuid::new_v4();
+let frame = ClientFrame::CommandInvoke {
+    request_id: req_id,
+    command: COMMAND_SYSINFO.into(),
+    account: Some("bot".into()),
+    conversation: Some("room".into()),
+    actor: Some("u1".into()),
+    args: json!({}),
+};
+// 发送后继续驱动连接读循环，避免阻塞网关下发的 authz.check：
+// ServerFrame::CommandResult(res) if res.ok => {
+//     if let Some(text) = res.summary { /* 直接回发给平台 */ }
+// }
+```

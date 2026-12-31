@@ -256,3 +256,52 @@ Core 发 `authz.check` 时，`check` 对象包含来源、请求的发言人数�
 ```
 
 适配器可据此展示「正在处理」，按账号、会话和触发事件 ID 匹配。不需要回执，不产生动作。每次工具续轮可再次开始处理。模型仍可选择沉默，调用失败也会结束状态。通知允许丢失，收到结束、连接断开或 TTL 到期时应清除展示。
+
+## 客户端内置命令
+
+Core 可在 `hello_ack.commands` 中声明宿主提供的内置命令清单（若宿主未注册任何命令则省略该字段，旧适配器可安全忽略）：
+
+```json
+{
+  "type": "hello_ack",
+  "version": 1,
+  "client_id": "qq",
+  "commands": [
+    {
+      "name": "sysinfo",
+      "default_trigger": "/sysinfo",
+      "description": "获取宿主系统基本信息、性能指标与运行时长",
+      "min_role": "admin",
+      "args_schema": { "type": "object", "properties": {}, "additionalProperties": false }
+    }
+  ]
+}
+```
+
+适配器可根据各平台习惯决定触发方式（例如注册 Telegram/Discord 斜杠命令 `/sysinfo`，或在 QQ 拦截 `/sysinfo` / `#状态`），拦截后**无需上报普通 `event`**（不入收件箱、不消耗模型额度），直接发送 `command.invoke`：
+
+```json
+{"type":"command.invoke","request_id":"00000000-0000-0000-0000-000000000001","command":"sysinfo","account":"bot","conversation":"room","actor":"u1","args":{}}
+```
+
+Core 异步执行并返回 `command.result`（按 `request_id` 关联，可能与其他帧乱序到达）：
+
+```json
+{
+  "type": "command.result",
+  "request_id": "00000000-0000-0000-0000-000000000001",
+  "command": "sysinfo",
+  "ok": true,
+  "summary": "[sysinfo] kira-core v0.1.0\n系统: ...",
+  "data": { "system": {}, "metrics": {}, "uptime": {}, "degraded_fields": [] }
+}
+```
+
+- `summary` 是可直接回复给用户的纯文本；`data` 是结构化 JSON，方便适配器做富文本/卡片/设备屏幕渲染。
+- **鉴权与防越权**：当命令声明 `min_role` 高于 `guest`（如 `sysinfo` 默认 `admin`）时，外部适配器必须启用 `authorization` 并在 `command.invoke` 中携带 `account`、`conversation` 与 `actor`。网关会先下发 `authz.check`（`operation` 为 `"command.<name>"`，例如 `"command.sysinfo"`），校验 `decision.allowed && decision.role >= min_role` 后才执行；未启用角色模式或缺少调用者上下文时一律拒绝。
+- **防死锁**：适配器发送 `command.invoke` 后不要阻塞主读循环，需持续响应网关下发的 `authz.check`。
+- **错误响应**：执行失败或鉴权拒绝时返回 `ok: false` 与结构化 `error`：
+  ```json
+  {"type":"command.result","request_id":"00000000-0000-0000-0000-000000000001","command":"sysinfo","ok":false,"error":{"code":"forbidden"}}
+  ```
+  常见 `error.code`：`commands_disabled`、`unknown_command`、`invalid_arguments`、`invalid_account`、`invalid_conversation`、`busy`、`unauthorized`、`forbidden`、`authz_unavailable`、`timeout`。
