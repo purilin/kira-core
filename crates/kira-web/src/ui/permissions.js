@@ -3,7 +3,7 @@
 const toolRoles = "permissions.internal.min_role";
 const ceilings = "permissions.internal.trusted_role_ceiling";
 const roleLabels = {guest:"访客", user:"用户", admin:"管理员"};
-const adminOnlyTools = new Set(["mcp_list","mcp_call","runtime_status","workspace.overwrite"]);
+const adminOnlyTools = new Set(["mcp_list","mcp_call","runtime_status","workspace.overwrite","workspace.shared_write"]);
 const localTools = new Map([
   ["web_search","网页搜索"], ["web_download","下载网页文件"], ["history_search","聊天记录"], ["image_open","查看图片"],
   ["attention_watch","等待新消息"], ["attention_focus","临时关注"], ["memory_manage","管理记忆"],
@@ -14,7 +14,7 @@ const localTools = new Map([
   ["runtime_status","运行状态 · 仅管理员"],
   ["workspace.document","读取文档"], ["workspace.image","图片另存"],
   ["workspace.list","列出文件"], ["workspace.read","读取文件"], ["workspace.search","搜索文件"],
-  ["workspace.write","写入文件"], ["workspace.edit","编辑笔记文件"], ["workspace.mkdir","创建目录"], ["workspace.move","移动或重命名文件"], ["workspace.archive","归档清理文件"], ["workspace.overwrite","覆盖文件 · 仅管理员"],
+  ["workspace.write","写入文件"], ["workspace.edit","编辑笔记文件"], ["workspace.mkdir","创建目录"], ["workspace.move","移动或重命名文件"], ["workspace.archive","归档清理文件"], ["workspace.overwrite","覆盖文件 · 仅管理员"], ["workspace.shared_write","写入共享区 shared/ · 仅管理员私聊"],
   ["workspace.save_attachment","保存附件"], ["workspace.save_sticker","收藏工作区表情"], ["workspace.upload","上传文件"]
 ]);
 function inheritedToolRole(policy, id) {

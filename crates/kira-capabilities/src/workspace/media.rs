@@ -119,6 +119,19 @@ async fn document(file: tempfile::NamedTempFile, ext: &str, page: u64) -> io::Re
 }
 
 impl Workspace {
+    pub async fn document_scoped(
+        self: std::sync::Arc<Self>,
+        origin: Scope,
+        path: String,
+        page: u64,
+        offset: usize,
+    ) -> ActionStatus {
+        let Ok(physical) = self.resolve_physical(&origin, &path) else {
+            return error("invalid_or_large_file");
+        };
+        self.document(physical, page, offset).await
+    }
+
     pub async fn document(
         self: std::sync::Arc<Self>,
         path: String,
@@ -155,6 +168,24 @@ impl Workspace {
             &json!({"type":"object"}),
         )
     }
+    pub(super) fn edit_image_scoped(
+        &self,
+        origin: &Scope,
+        path: &str,
+        args: &Value,
+    ) -> io::Result<Value> {
+        let physical_src = self.resolve_physical(origin, path)?;
+        let dest = args["destination"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let physical_dest = self.resolve_physical(origin, dest)?;
+        let mut routed_args = args.clone();
+        routed_args["destination"] = json!(physical_dest);
+        let mut res = self.edit_image(&physical_src, &routed_args)?;
+        res["path"] = json!(dest);
+        Ok(res)
+    }
+
     pub(super) fn edit_image(&self, path: &str, args: &Value) -> io::Result<Value> {
         let src = self.snapshot_bounded::<{ 8 * 1024 * 1024 }>(path)?;
         let mut reader =

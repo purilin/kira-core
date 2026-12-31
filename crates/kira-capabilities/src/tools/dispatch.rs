@@ -147,7 +147,12 @@ impl ToolRuntime {
             data["upload_error"] = json!("upload_busy");
             return ActionStatus::SucceededWith(data);
         };
-        let upload = match tokio::task::spawn_blocking(move || workspace.snapshot(&path)).await {
+        let snap_origin = origin.clone();
+        let upload = match tokio::task::spawn_blocking(move || {
+            workspace.snapshot_scoped(&snap_origin, &path)
+        })
+        .await
+        {
             Ok(Ok(upload)) => upload,
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
                 data["sent_to_chat"] = json!(false);
@@ -279,8 +284,12 @@ impl ToolRuntime {
                 let Some(path) = args["path"].as_str() else {
                     return ActionStatus::RejectedWith(json!({"code":"invalid_arguments"}));
                 };
+                let Some(origin) = action.origin.clone() else {
+                    return ActionStatus::RejectedWith(json!({"code":"missing_origin"}));
+                };
                 workspace
-                    .document(
+                    .document_scoped(
+                        origin,
                         path.to_owned(),
                         args["page"].as_u64().unwrap_or(1),
                         args["offset"].as_u64().unwrap_or(0) as usize,
@@ -311,8 +320,12 @@ impl ToolRuntime {
                     return ActionStatus::RejectedWith(json!({"code":"upload_busy"}));
                 };
                 let path = args["path"].as_str().expect("validated path").to_owned();
-                let upload =
-                    match tokio::task::spawn_blocking(move || workspace.snapshot(&path)).await {
+                let snap_origin = origin.clone();
+                let upload = match tokio::task::spawn_blocking(move || {
+                    workspace.snapshot_scoped(&snap_origin, &path)
+                })
+                .await
+                {
                         Ok(Ok(upload)) => upload,
                         Ok(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
                             return ActionStatus::RejectedWith(json!({"code":"too_large"}));
@@ -419,9 +432,12 @@ impl ToolRuntime {
         };
         let size = bytes.len();
         let destination = path.clone();
-        let staged =
-            tokio::task::spawn_blocking(move || workspace.stage_attachment(&destination, &bytes))
-                .await;
+        let stage_origin = origin.clone();
+        let physical_sticker_path = workspace.resolve_physical(&origin, &path).ok();
+        let staged = tokio::task::spawn_blocking(move || {
+            workspace.stage_attachment_scoped(&stage_origin, &destination, &bytes)
+        })
+        .await;
         let staged = match staged {
             Ok(Ok(staged)) => staged,
             Ok(Err(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -445,11 +461,12 @@ impl ToolRuntime {
             Ok(()) => {
                 let mut result = json!({"path":path,"size_bytes":size});
                 if let Some((digest, mime, description)) = approval {
+                    let stored_path = physical_sticker_path.as_deref().unwrap_or(&path);
                     match self
                         .inbox
                         .save_sticker(
                             Some((&origin, source.seq)),
-                            &path,
+                            stored_path,
                             &digest,
                             mime,
                             &description,
@@ -498,9 +515,16 @@ impl ToolRuntime {
         if description.is_empty() {
             return reject("invalid_arguments");
         }
+        let Some(origin) = action.origin.clone() else {
+            return reject("missing_origin");
+        };
         let read_path = path.clone();
+        let read_ws = workspace.clone();
         let file = match tokio::task::spawn_blocking(move || {
-            workspace.snapshot_bounded::<{ crate::workspace::stickers::LIMIT }>(&read_path)
+            read_ws.snapshot_bounded_scoped::<{ crate::workspace::stickers::LIMIT }>(
+                &origin,
+                &read_path,
+            )
         })
         .await
         {
@@ -510,19 +534,34 @@ impl ToolRuntime {
             }
             _ => return reject("file_unavailable"),
         };
-        let Ok((_, digest, mime)) = crate::workspace::stickers::validate(file.bytes.to_vec()).await
+        let Ok((validated_bytes, digest, mime)) =
+            crate::workspace::stickers::validate(file.bytes.to_vec()).await
         else {
             return reject("invalid_sticker");
         };
+        let ext = match mime {
+            "image/webp" => "webp",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        let mat_digest = digest.clone();
+        let Ok(Ok(sticker_path)) = tokio::task::spawn_blocking(move || {
+            workspace.materialize_sticker(&validated_bytes, &mat_digest, ext)
+        })
+        .await
+        else {
+            return reject("file_operation_failed");
+        };
         let Ok(Some(sticker_id)) = self
             .inbox
-            .save_sticker(None, &path, &digest, mime, &description)
+            .save_sticker(None, &sticker_path, &digest, mime, &description)
             .await
         else {
             return reject("invalid_arguments");
         };
         ActionStatus::SucceededWith(json!({
-            "path": path,
+            "path": sticker_path,
             "sticker_id": sticker_id,
             "mime": mime,
             "shared": true

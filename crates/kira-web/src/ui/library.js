@@ -1,6 +1,6 @@
 "use strict";
 const libraryPanel=(()=>{
-  const root=$("library-view"), folders=[["","全部文件"],["notes","笔记"],["collections","收藏"],["archive","归档"]];
+  const root=$("library-view"), folders=[["","全部文件"],["shared","共享区"],["stickers","表情库"],["sessions","会话区"],["notes","笔记"],["collections","收藏"],["archive","归档"]];
   const mini=(label,fn)=>button(label,"small secondary",fn);
   let seq=0,dir="",query="",dirty=false,busy=false;
   const leave=()=>!busy&&(!dirty||confirm("放弃尚未保存的笔记？"));
@@ -41,7 +41,7 @@ const libraryPanel=(()=>{
         if(busy)return;
         if(!title.value.trim()||/[\\/]/.test(title.value)){setNotice("请使用不含路径的标题","danger");return;}
         if(archive&&!confirm("将已保存的版本移入归档？未保存的内容将丢弃。"))return;
-        const target=path||((dir==="collections"?"collections":"notes")+"/"+title.value.trim().replace(/\.md$/,"")+".md");
+        const baseDir=((dir==="shared"||(dir.startsWith("shared/")&&!dir.startsWith("shared/archive")))||/^sessions\/[^/]+\/[^/]+\/[^/]+\/(notes|collections)(\/|$)/.test(dir))?dir:(dir==="collections"?"shared/collections":"shared/notes");const target=path||(baseDir+"/"+title.value.trim().replace(/\.md$/,"")+".md");
         root.inert=busy=true;
         try{
           await request("/library",{method:"PUT",body:{path:target,revision:data.revision,text:content.value,archive}});

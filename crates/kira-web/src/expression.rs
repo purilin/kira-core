@@ -134,7 +134,7 @@ async fn import(State(state): State<AdminState>, Json(input): Json<Import>) -> A
     };
     let path = input.path.clone();
     let file = tokio::task::spawn_blocking(move || {
-        workspace.snapshot_bounded::<{ crate::workspace::stickers::LIMIT }>(&path)
+        workspace.snapshot_sticker::<{ crate::workspace::stickers::LIMIT }>(&path)
     })
     .await
     .map_err(ApiError::internal)?

@@ -3,9 +3,10 @@ mod inspect;
 mod media;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chat_core::{
-    catalog::{EffectKind, ToolSpec, matches_schema},
+    catalog::{EffectKind, Scope, ToolSpec, matches_schema},
     turn::{Action, ActionStatus},
 };
+use sha2::{Digest, Sha256};
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, FileType, Mode, OFlags},
@@ -109,6 +110,79 @@ impl Drop for DownloadStaging {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceZone {
+    Session,
+    Shared,
+    Stickers,
+}
+
+/// Encodes an arbitrary platform/account/conversation identifier into a safe,
+/// collision-free, human-readable single directory segment (`<slug>--<sha256-16>`).
+pub fn encode_scope_segment(raw: &str) -> String {
+    let mut slug = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            slug.push(ch);
+        } else if ch == '.' && !slug.is_empty() {
+            slug.push('.');
+        } else if !slug.ends_with('_') && !slug.is_empty() {
+            slug.push('_');
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    let slug = slug.strip_prefix("kira-tmp-").unwrap_or(slug);
+    let prefix = if slug.is_empty() { "s" } else { slug };
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("{prefix}--{hex}")
+}
+
+pub fn session_prefix(origin: &Scope) -> io::Result<[String; 4]> {
+    if origin.client_id.trim().is_empty()
+        || origin.client_id.starts_with("host:")
+        || origin.account.trim().is_empty()
+        || origin.conversation.trim().is_empty()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok([
+        "sessions".to_owned(),
+        encode_scope_segment(&origin.client_id),
+        encode_scope_segment(&origin.account),
+        encode_scope_segment(&origin.conversation),
+    ])
+}
+
+pub(crate) fn resolve_logical_parts(
+    origin: &Scope,
+    path: &str,
+) -> io::Result<(WorkspaceZone, Vec<String>, Vec<String>)> {
+    let parts = components(path)?;
+    if parts.first().copied() == Some("sessions") {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if parts.first().copied() == Some("shared") {
+        let logical: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+        return Ok((WorkspaceZone::Shared, logical.clone(), logical));
+    }
+    if parts.first().copied() == Some("stickers") {
+        let logical: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+        return Ok((WorkspaceZone::Stickers, logical.clone(), logical));
+    }
+    let logical: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+    let mut physical = session_prefix(origin)?.to_vec();
+    physical.extend(logical.iter().cloned());
+    Ok((WorkspaceZone::Session, logical, physical))
+}
+
 impl Workspace {
     pub const TARGET: &str = "host:workspace";
 
@@ -149,7 +223,7 @@ impl Workspace {
             category: "files".into(),
             effect: EffectKind::Write,
             min_role: None,
-            description: "将共享工作区里已有的图片（如自己生成的画作 generated/ 或 stickers/ 中的图片）收藏进表情库以便聊天时通过 sticker_id 发送。".into(),
+            description: "将当前会话工作区、共享区或表情库里已有的图片（如 generated/、shared/ 或 stickers/ 中的图片）收藏进表情库以便聊天时通过 sticker_id 发送。".into(),
             usage: "传入工作区中已存在图片的相对路径 path（如 generated/xxx.png 或 stickers/xxx.png）和简短画面、情绪、适用场景关键词 sticker。收藏后可在所有支持表情的会话复用。".into(),
             input_schema: json!({
                 "type": "object",
@@ -315,35 +389,47 @@ impl Workspace {
                 "max_bytes": max_arg_bytes,
             }));
         }
+        let Some(origin) = action
+            .origin
+            .as_ref()
+            .filter(|s| !s.client_id.starts_with("host:"))
+        else {
+            return ActionStatus::RejectedWith(json!({"code": "missing_origin"}));
+        };
         let result = match spec.id.as_str() {
             "workspace.move" => {
                 let from = args["from"].as_str().expect("validated from");
                 let to = args["to"].as_str().expect("validated to");
                 let rename = args["on_conflict"].as_str() == Some("rename");
-                self.move_file_with_conflict(from, to, rename)
+                self.move_file_scoped(origin, from, to, rename)
                     .map(|final_to| json!({"from": from, "to": final_to}))
             }
             _ => {
                 let path = args["path"].as_str().expect("validated path");
                 match spec.id.as_str() {
-                    "workspace.image" => self.edit_image(path, args),
+                    "workspace.image" => self.edit_image_scoped(origin, path, args),
                     "workspace.document" => return ActionStatus::Rejected,
-                    "workspace.search" => self.search(path, args["query"].as_str().unwrap()),
-                    "workspace.list" => self.list(path, args["after"].as_str().unwrap_or_default()),
-                    "workspace.mkdir" => self.mkdir(path).map(|()| json!({})),
+                    "workspace.search" => {
+                        self.search_scoped(origin, path, args["query"].as_str().unwrap())
+                    }
+                    "workspace.list" => {
+                        self.list_scoped(origin, path, args["after"].as_str().unwrap_or_default())
+                    }
+                    "workspace.mkdir" => self.mkdir_scoped(origin, path).map(|()| json!({})),
                     "workspace.archive" => self
-                        .archive_file(path)
+                        .archive_file_scoped(origin, path)
                         .map(|archived_to| json!({"from": path, "to": archived_to})),
                     "workspace.edit" => {
                         let old_text = args["old_text"].as_str().expect("validated old_text");
                         let new_text = args["new_text"].as_str().expect("validated new_text");
                         let replace_all = args["replace_all"] == true;
-                        match self.edit_text(path, old_text, new_text, replace_all) {
+                        match self.edit_text_scoped(origin, path, old_text, new_text, replace_all) {
                             Ok(replaced) => Ok(json!({"path": path, "replaced": replaced})),
                             Err(code) => return ActionStatus::RejectedWith(json!({"code": code})),
                         }
                     }
-                    "workspace.read" => self.read(
+                    "workspace.read" => self.read_scoped(
+                        origin,
                         path,
                         args["offset"].as_u64().unwrap_or(0),
                         args["encoding"] == "base64",
@@ -354,14 +440,15 @@ impl Workspace {
                             if args["encoding"] == "base64" || args["create_only"] == false {
                                 return ActionStatus::RejectedWith(json!({"code": "invalid_arguments"}));
                             } else {
-                                self.append_text(path, data.as_bytes()).map(|()| json!({}))
+                                self.append_text_scoped(origin, path, data.as_bytes())
+                                    .map(|()| json!({}))
                             }
                         } else {
                             let write = |bytes: &[u8]| {
                                 if args["create_only"] != false {
-                                    self.stage_attachment(path, bytes)?.publish_new()
+                                    self.stage_attachment_scoped(origin, path, bytes)?.publish_new()
                                 } else {
-                                    self.write(path, bytes)
+                                    self.write_scoped(origin, path, bytes)
                                 }
                             };
                             if args["encoding"] == "base64" {
@@ -499,7 +586,7 @@ impl Workspace {
     fn stage(&self, path: &str, data: &[u8], new_file: bool) -> io::Result<StagedFile> {
         let mut parts = components(path)?;
         let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
-        let dir = self.directory(parts, new_file)?;
+        let dir = self.directory(parts, true)?;
         match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) if new_file => return Err(io::ErrorKind::AlreadyExists.into()),
             Ok(stat)
@@ -548,18 +635,53 @@ impl Workspace {
     }
 
     pub fn prune_downloads(&self, ttl: std::time::Duration) -> io::Result<usize> {
-        let dir = match fs::openat(&self.0, "download", DIRECTORY, Mode::empty()) {
-            Ok(dir) => dir,
-            Err(rustix::io::Errno::NOENT) => return Ok(0),
-            Err(error) => return Err(error.into()),
-        };
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let cutoff = now_secs.saturating_sub(ttl.as_secs());
         let tmp_cutoff = now_secs.saturating_sub(ttl.as_secs().max(3600));
-        prune_dir_older_than(&dir, cutoff, tmp_cutoff, 0)
+        let mut removed = 0usize;
+        // 1. Legacy root download/
+        match fs::openat(&self.0, "download", DIRECTORY, Mode::empty()) {
+            Ok(dir) => removed += prune_dir_older_than(&dir, cutoff, tmp_cutoff, 0)?,
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // 2. Per-session sessions/<client>/<account>/<conversation>/download/
+        let sessions_dir = match fs::openat(&self.0, "sessions", DIRECTORY, Mode::empty()) {
+            Ok(dir) => dir,
+            Err(rustix::io::Errno::NOENT) => return Ok(removed),
+            Err(error) => return Err(error.into()),
+        };
+        let read_subdirs = |parent: &OwnedFd| -> Vec<OwnedFd> {
+            let Ok(iter) = fs::Dir::read_from(parent) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for entry in iter.flatten() {
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if matches!(name, "." | "..") || name.starts_with(".kira-tmp-") {
+                    continue;
+                }
+                if let Ok(sub) = fs::openat(parent, name, DIRECTORY, Mode::empty()) {
+                    out.push(sub);
+                }
+            }
+            out
+        };
+        for client_dir in read_subdirs(&sessions_dir) {
+            for account_dir in read_subdirs(&client_dir) {
+                for conv_dir in read_subdirs(&account_dir) {
+                    if let Ok(dl_dir) = fs::openat(&conv_dir, "download", DIRECTORY, Mode::empty()) {
+                        removed += prune_dir_older_than(&dl_dir, cutoff, tmp_cutoff, 0)?;
+                    }
+                }
+            }
+        }
+        Ok(removed)
     }
 
     pub fn move_file(&self, from: &str, to: &str) -> io::Result<()> {
@@ -617,16 +739,29 @@ impl Workspace {
 
     pub fn archive_file(&self, path: &str) -> io::Result<String> {
         let mut parts = components(path)?;
-        if parts.is_empty() || parts[0] == "archive" {
+        if parts.is_empty() || parts[0] == "archive" || parts[0] == "stickers" {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let archive_insert_idx = if parts[0] == "shared" {
+            if parts.len() < 2 || parts[1] == "archive" {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            1
+        } else if parts[0] == "sessions" {
+            if parts.len() < 5 || parts[4] == "archive" {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            4
+        } else {
+            0
+        };
         let name = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
         let source = self.directory(parts.clone(), false)?;
         let stat = fs::statat(&source, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        parts.insert(0, "archive");
+        parts.insert(archive_insert_idx, "archive");
         let archive = self.directory(parts.clone(), true)?;
         let final_name = rename_noreplace(&source, name, &archive, name, true)?;
         let mut final_parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
@@ -706,6 +841,438 @@ impl Workspace {
             content.replacen(old_text, new_text, 1)
         };
         self.write(path, updated.as_bytes())
+            .map_err(|_| "file_operation_failed")?;
+        Ok(replaced)
+    }
+
+    pub fn is_shared_path(path: &str) -> bool {
+        components(path).is_ok_and(|p| p.first().copied() == Some("shared"))
+    }
+
+    pub fn is_stickers_path(path: &str) -> bool {
+        components(path).is_ok_and(|p| p.first().copied() == Some("stickers"))
+    }
+
+    pub fn is_sessions_path(path: &str) -> bool {
+        components(path).is_ok_and(|p| p.first().copied() == Some("sessions"))
+    }
+
+    pub fn resolve_physical(&self, origin: &Scope, path: &str) -> io::Result<String> {
+        let (_, _, physical) = resolve_logical_parts(origin, path)?;
+        Ok(physical.join("/"))
+    }
+
+    /// Safely migrates legacy root directories (`notes`, `collections`, `generated`, `archive`)
+    /// into `shared/` on startup without overwriting existing targets or following symlinks.
+    pub fn migrate_legacy_root_to_shared(&self) -> io::Result<()> {
+        for legacy in ["notes", "collections", "generated", "archive"] {
+            let stat = match fs::statat(&self.0, legacy, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                continue;
+            }
+            match fs::mkdirat(&self.0, "shared", Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(err) => return Err(err.into()),
+            }
+            let shared_dir = fs::openat(&self.0, "shared", DIRECTORY, Mode::empty())?;
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            let res = fs::renameat_with(
+                &self.0,
+                legacy,
+                &shared_dir,
+                legacy,
+                fs::RenameFlags::NOREPLACE,
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            let res = match fs::statat(&shared_dir, legacy, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Err(rustix::io::Errno::EXIST),
+                Err(rustix::io::Errno::NOENT) => fs::renameat(&self.0, legacy, &shared_dir, legacy),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = res
+                && err != rustix::io::Errno::EXIST
+                && err != rustix::io::Errno::NOTEMPTY
+            {
+                tracing::warn!(event = "workspace.legacy_migration_skipped", dir = legacy, error = %err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a sticker file by stored path, falling back to `shared/<path>` for legacy root paths
+    /// migrated into `shared/` on upgrade.
+    pub fn snapshot_sticker<const LIMIT: u64>(
+        &self,
+        path: &str,
+    ) -> io::Result<crate::platforms::UploadFile> {
+        match self.snapshot_bounded::<LIMIT>(path) {
+            Ok(file) => Ok(file),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && !Self::is_shared_path(path)
+                    && !Self::is_sessions_path(path)
+                    && !Self::is_stickers_path(path) =>
+            {
+                let fallback = format!("shared/{path}");
+                self.snapshot_bounded::<LIMIT>(&fallback)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Materializes a validated sticker into the global content-addressed `stickers/<digest>.<ext>` store.
+    pub fn materialize_sticker(&self, bytes: &[u8], digest: &str, ext: &str) -> io::Result<String> {
+        if digest.is_empty()
+            || digest.len() > 128
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        let ext = match ext.as_str() {
+            "png" | "webp" | "jpg" | "jpeg" | "gif" => ext,
+            _ => "png".to_owned(),
+        };
+        let path = format!("stickers/{digest}.{ext}");
+        match self.stage_attachment(&path, bytes).and_then(|s| s.publish_new()) {
+            Ok(()) => Ok(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(path),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn snapshot_scoped(&self, origin: &Scope, path: &str) -> io::Result<crate::platforms::UploadFile> {
+        let physical = self.resolve_physical(origin, path)?;
+        self.snapshot(&physical)
+    }
+
+    pub fn snapshot_bounded_scoped<const LIMIT: u64>(
+        &self,
+        origin: &Scope,
+        path: &str,
+    ) -> io::Result<crate::platforms::UploadFile> {
+        let physical = self.resolve_physical(origin, path)?;
+        self.snapshot_bounded::<LIMIT>(&physical)
+    }
+
+    pub fn list_scoped(&self, origin: &Scope, path: &str, after: &str) -> io::Result<Value> {
+        let (zone, logical, physical) = resolve_logical_parts(origin, path)?;
+        let is_session_root = zone == WorkspaceZone::Session && logical.is_empty();
+        let mut entries = BTreeSet::new();
+        let refs: Vec<&str> = physical.iter().map(String::as_str).collect();
+        match self.directory(refs, false) {
+            Ok(dir) => {
+                for entry in fs::Dir::read_from(&dir)? {
+                    let entry = entry?;
+                    let Ok(name) = entry.file_name().to_str() else {
+                        continue;
+                    };
+                    if name <= after
+                        || matches!(name, "." | "..")
+                        || name.starts_with(".kira-tmp-")
+                    {
+                        continue;
+                    }
+                    let stat = fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    let kind = match FileType::from_raw_mode(stat.st_mode) {
+                        FileType::RegularFile => "file",
+                        FileType::Directory => "directory",
+                        _ => continue,
+                    };
+                    let size_bytes = if kind == "file" {
+                        Some(stat.st_size.max(0) as u64)
+                    } else {
+                        None
+                    };
+                    let modified_at = stat.st_mtime.max(0) as u64;
+                    entries.insert((name.to_owned(), kind, size_bytes, modified_at));
+                    if entries.len() > PAGE_SIZE + 1 {
+                        entries.pop_last();
+                    }
+                }
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && (is_session_root
+                        || (zone == WorkspaceZone::Shared && logical.len() == 1)
+                        || (zone == WorkspaceZone::Stickers && logical.len() == 1)) => {}
+            Err(err) => return Err(err),
+        }
+        if is_session_root {
+            for virt in ["shared", "stickers"] {
+                if virt > after && !entries.iter().any(|(n, _, _, _)| n == virt) {
+                    let modified_at = fs::statat(&self.0, virt, AtFlags::SYMLINK_NOFOLLOW)
+                        .ok()
+                        .map(|s| s.st_mtime.max(0) as u64)
+                        .unwrap_or(0);
+                    entries.insert((virt.to_owned(), "directory", None, modified_at));
+                    if entries.len() > PAGE_SIZE + 1 {
+                        entries.pop_last();
+                    }
+                }
+            }
+        }
+        let mut page = Vec::new();
+        let mut cursor = None;
+        for (name, kind, size_bytes, modified_at) in entries.iter().take(PAGE_SIZE) {
+            let mut item = json!({"name": name, "kind": kind, "modified_at": modified_at});
+            if let Some(size) = size_bytes {
+                item["size_bytes"] = json!(size);
+            }
+            page.push(item);
+            cursor = Some(name);
+        }
+        Ok(json!({"entries":page,"next_after":cursor.filter(|_| entries.len() > PAGE_SIZE)}))
+    }
+
+    pub fn read_scoped(
+        &self,
+        origin: &Scope,
+        path: &str,
+        offset: u64,
+        binary: bool,
+    ) -> io::Result<Value> {
+        let physical = self.resolve_physical(origin, path)?;
+        self.read(&physical, offset, binary)
+    }
+
+    pub fn write_scoped(&self, origin: &Scope, path: &str, data: &[u8]) -> io::Result<()> {
+        let physical = self.resolve_physical(origin, path)?;
+        self.write(&physical, data)
+    }
+
+    pub fn stage_attachment_scoped(
+        &self,
+        origin: &Scope,
+        path: &str,
+        bytes: &[u8],
+    ) -> io::Result<StagedFile> {
+        let physical = self.resolve_physical(origin, path)?;
+        self.stage_attachment(&physical, bytes)
+    }
+
+    pub fn append_text_scoped(&self, origin: &Scope, path: &str, data: &[u8]) -> io::Result<()> {
+        let physical = self.resolve_physical(origin, path)?;
+        self.append_text(&physical, data)
+    }
+
+    pub fn mkdir_scoped(&self, origin: &Scope, path: &str) -> io::Result<()> {
+        let physical = self.resolve_physical(origin, path)?;
+        self.mkdir(&physical)
+    }
+
+    pub fn begin_download_scoped(
+        &self,
+        origin: &Scope,
+        filename: &str,
+    ) -> io::Result<DownloadStaging> {
+        let parts = components(filename)?;
+        if parts.len() != 1 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut dir_parts = session_prefix(origin)?.to_vec();
+        dir_parts.push("download".to_owned());
+        let refs: Vec<&str> = dir_parts.iter().map(String::as_str).collect();
+        let dir = self.directory(refs, true)?;
+        let temp = format!(".kira-tmp-{}", uuid::Uuid::new_v4());
+        let fd = fs::openat(
+            &dir,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        Ok(DownloadStaging {
+            dir,
+            temp,
+            file: Some(File::from(fd)),
+        })
+    }
+
+    pub fn move_file_scoped(
+        &self,
+        origin: &Scope,
+        from: &str,
+        to: &str,
+        rename_on_conflict: bool,
+    ) -> io::Result<String> {
+        let (_, src_logical, mut src_physical) = resolve_logical_parts(origin, from)?;
+        let (_, mut dst_logical, mut dst_physical) = resolve_logical_parts(origin, to)?;
+        if src_logical.is_empty() || dst_logical.is_empty() || src_physical == dst_physical {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let src_name = src_physical.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let dst_name = dst_physical.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let src_refs: Vec<&str> = src_physical.iter().map(String::as_str).collect();
+        let dst_refs: Vec<&str> = dst_physical.iter().map(String::as_str).collect();
+        let src_dir = self.directory(src_refs, false)?;
+        let stat = fs::statat(&src_dir, src_name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let dst_dir = self.directory(dst_refs, true)?;
+        let final_name = rename_noreplace(
+            &src_dir,
+            src_name.as_str(),
+            &dst_dir,
+            dst_name.as_str(),
+            rename_on_conflict,
+        )?;
+        dst_logical.pop();
+        dst_logical.push(final_name);
+        Ok(dst_logical.join("/"))
+    }
+
+    pub fn archive_file_scoped(&self, origin: &Scope, path: &str) -> io::Result<String> {
+        let (zone, logical, mut physical) = resolve_logical_parts(origin, path)?;
+        if zone == WorkspaceZone::Stickers {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (archive_logical_prefix, archive_physical_dir) = match zone {
+            WorkspaceZone::Session => {
+                if logical.is_empty() || logical[0] == "archive" {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                let mut lp = vec!["archive".to_owned()];
+                lp.extend(logical[..logical.len() - 1].iter().cloned());
+                let mut pp = session_prefix(origin)?.to_vec();
+                pp.extend(lp.iter().cloned());
+                (lp, pp)
+            }
+            WorkspaceZone::Shared => {
+                if logical.len() < 2 || logical[1] == "archive" {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                let mut lp = vec!["shared".to_owned(), "archive".to_owned()];
+                lp.extend(logical[1..logical.len() - 1].iter().cloned());
+                (lp.clone(), lp)
+            }
+            WorkspaceZone::Stickers => unreachable!(),
+        };
+        let name = physical.pop().ok_or(io::ErrorKind::InvalidInput)?;
+        let src_refs: Vec<&str> = physical.iter().map(String::as_str).collect();
+        let source = self.directory(src_refs, false)?;
+        let stat = fs::statat(&source, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let dst_refs: Vec<&str> = archive_physical_dir.iter().map(String::as_str).collect();
+        let archive = self.directory(dst_refs, true)?;
+        let final_name = rename_noreplace(&source, name.as_str(), &archive, name.as_str(), true)?;
+        let mut final_logical = archive_logical_prefix;
+        final_logical.push(final_name);
+        Ok(final_logical.join("/"))
+    }
+
+    pub fn edit_text_scoped(
+        &self,
+        origin: &Scope,
+        path: &str,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+    ) -> Result<usize, &'static str> {
+        if old_text.is_empty() {
+            return Err("invalid_arguments");
+        }
+        let (zone, logical, physical) = resolve_logical_parts(origin, path).map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "invalid_path"
+            }
+        })?;
+        match zone {
+            WorkspaceZone::Session => {
+                if logical.len() < 2 || !matches!(logical[0].as_str(), "notes" | "collections") {
+                    return Err("permission_denied");
+                }
+            }
+            WorkspaceZone::Shared => {
+                if logical.len() < 2 || logical[1] == "archive" {
+                    return Err("permission_denied");
+                }
+            }
+            WorkspaceZone::Stickers => return Err("permission_denied"),
+        }
+        self.edit_text_physical(&physical.join("/"), old_text, new_text, replace_all)
+    }
+
+    fn edit_text_physical(
+        &self,
+        physical_path: &str,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+    ) -> Result<usize, &'static str> {
+        let parts = components(physical_path).map_err(|_| "invalid_path")?;
+        let mut parent = parts.clone();
+        let name = parent.pop().ok_or("invalid_path")?;
+        let dir = self.directory(parent, false).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "not_found"
+            } else {
+                "file_operation_failed"
+            }
+        })?;
+        let fd = fs::openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            if e == rustix::io::Errno::NOENT {
+                "not_found"
+            } else if e == rustix::io::Errno::LOOP {
+                "permission_denied"
+            } else {
+                "file_operation_failed"
+            }
+        })?;
+        let stat = fs::fstat(&fd).map_err(|_| "file_operation_failed")?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
+            return Err("permission_denied");
+        }
+        if stat.st_size < 0 || stat.st_size > 512 * 1024 {
+            return Err("file_too_large");
+        }
+        let mut raw = Vec::new();
+        File::from(fd)
+            .read_to_end(&mut raw)
+            .map_err(|_| "file_operation_failed")?;
+        let content = String::from_utf8(raw).map_err(|_| "invalid_encoding")?;
+        let matches = content.matches(old_text).count();
+        if matches == 0 {
+            return Err("text_not_found");
+        }
+        if matches > 1 && !replace_all {
+            return Err("multiple_matches");
+        }
+        let replaced = if replace_all { matches } else { 1 };
+        let removed_bytes = replaced
+            .checked_mul(old_text.len())
+            .ok_or("file_too_large")?;
+        let added_bytes = replaced
+            .checked_mul(new_text.len())
+            .ok_or("file_too_large")?;
+        let final_len = content
+            .len()
+            .checked_sub(removed_bytes)
+            .and_then(|v| v.checked_add(added_bytes))
+            .ok_or("file_too_large")?;
+        if final_len > 512 * 1024 {
+            return Err("file_too_large");
+        }
+        let updated = if replace_all {
+            content.replace(old_text, new_text)
+        } else {
+            content.replacen(old_text, new_text, 1)
+        };
+        self.write(physical_path, updated.as_bytes())
             .map_err(|_| "file_operation_failed")?;
         Ok(replaced)
     }
@@ -1042,5 +1609,102 @@ mod tests {
             std::fs::read_to_string(dir.path().join("collections/doc-1.txt")).unwrap(),
             "second"
         );
+    }
+
+    #[test]
+    fn session_isolation_shared_zone_stickers_and_scoped_prune_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let scope_a = Scope {
+            client_id: "qq".into(),
+            account: "bot1".into(),
+            conversation: "dm:alice/1".into(),
+        };
+        let scope_b = Scope {
+            client_id: "qq".into(),
+            account: "bot1".into(),
+            conversation: "group:999".into(),
+        };
+
+        // Empty session list still injects virtual shared/ and stickers/ directories.
+        let root_a = workspace.list_scoped(&scope_a, "", "").unwrap();
+        let names: Vec<&str> = root_a["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(names.contains(&"shared"));
+        assert!(names.contains(&"stickers"));
+
+        // Writes in session A are isolated from session B.
+        workspace
+            .write_scoped(&scope_a, "notes/secret.md", b"alice secret")
+            .unwrap();
+        assert!(workspace.read_scoped(&scope_b, "notes/secret.md", 0, false).is_err());
+        let search_b = workspace.search_scoped(&scope_b, "", "secret").unwrap();
+        assert!(search_b["matches"].as_array().unwrap().is_empty());
+        let search_a = workspace.search_scoped(&scope_a, "", "secret").unwrap();
+        assert_eq!(search_a["matches"][0]["path"], "notes/secret.md");
+
+        // Direct access to physical sessions/ path is blocked.
+        assert_eq!(
+            workspace.list_scoped(&scope_a, "sessions", "").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            workspace
+                .read_scoped(&scope_b, "sessions/anything", 0, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Moving from session A to shared/ publishes it for session B to read, and archiving shared/ stays in shared/archive/.
+        let published = workspace
+            .move_file_scoped(&scope_a, "notes/secret.md", "shared/faq.md", false)
+            .unwrap();
+        assert_eq!(published, "shared/faq.md");
+        let read_b = workspace.read_scoped(&scope_b, "shared/faq.md", 0, false).unwrap();
+        assert_eq!(read_b["data"], "alice secret");
+        let archived = workspace.archive_file_scoped(&scope_a, "shared/faq.md").unwrap();
+        assert_eq!(archived, "shared/archive/faq.md");
+
+        // Materialized sticker is deduplicated in global stickers/<digest>.<ext>.
+        let s1 = workspace.materialize_sticker(b"pngbytes", "deadbeef", "png").unwrap();
+        let s2 = workspace.materialize_sticker(b"pngbytes", "deadbeef", "png").unwrap();
+        assert_eq!(s1, "stickers/deadbeef.png");
+        assert_eq!(s2, s1);
+
+        // Per-session download pruning removes expired files under sessions/*/*/*/download/.
+        let mut dl = workspace.begin_download_scoped(&scope_a, "pack.zip").unwrap();
+        dl.take_file().unwrap().write_all(b"zip").unwrap();
+        dl.publish_as("pack.zip").unwrap();
+        let pruned = workspace
+            .prune_downloads(std::time::Duration::from_secs(0))
+            .unwrap();
+        assert_eq!(pruned, 1);
+
+        // Legacy sticker path fallback after migration to shared/
+        workspace.write("shared/generated/legacy.png", b"legacy-png").unwrap();
+        let legacy = workspace.snapshot_sticker::<1024>("generated/legacy.png").unwrap();
+        assert_eq!(legacy.bytes.as_ref(), b"legacy-png");
+
+        // Invalid digest is rejected by materialize_sticker
+        assert!(workspace.materialize_sticker(b"x", "../evil", "png").is_err());
+        assert!(workspace.materialize_sticker(b"x", "", "png").is_err());
+
+        // Zone-aware archive_file (used by WebUI library.rs)
+        workspace.write("shared/notes/doc.md", b"shared-doc").unwrap();
+        let archived_shared = workspace.archive_file("shared/notes/doc.md").unwrap();
+        assert_eq!(archived_shared, "shared/archive/notes/doc.md");
+        assert!(workspace.archive_file("shared/archive/notes/doc.md").is_err());
+
+        let sess_note = workspace.resolve_physical(&scope_a, "notes/s.md").unwrap();
+        workspace.write(&sess_note, b"sess-doc").unwrap();
+        let archived_sess = workspace.archive_file(&sess_note).unwrap();
+        assert!(archived_sess.starts_with("sessions/"));
+        assert!(archived_sess.ends_with("/archive/notes/s.md"));
+        assert!(workspace.archive_file(&archived_sess).is_err());
     }
 }

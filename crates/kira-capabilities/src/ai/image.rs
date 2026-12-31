@@ -28,7 +28,7 @@ pub fn spec(provider: ImageProvider) -> ToolSpec {
     ToolSpec {
         id: TOOL.into(),
         category: "images".into(),
-        description: "按文字生成一张图，保存到共享工作区并默认发回当前会话。".into(),
+        description: "按文字生成一张图，保存到当前会话工作区 generated/ 并默认发回当前会话。".into(),
         usage: "仅在明确要求创作或改图时使用。请顺手提供一个简短可读的 title 作为保存文件名。改图必须带一张指定的参考图，prompt 写出保留和修改的内容。早期图片可用 history_search 找 ID。缺图或失败时询问，勿自行改成文生图。默认自动发回当前会话（send_to_chat=true）；若只需保存不发送则传 send_to_chat=false。如果是创作表情包且希望直接收进表情库复用，可附带简短情绪与画面关键词 sticker。".into(),
         effect: EffectKind::Write,
         activity_kind: None,
@@ -177,10 +177,11 @@ async fn reference_image(
             media.bytes
         }
         (None, Some(path)) => {
+            let origin = action.origin.clone().ok_or("missing_origin")?;
             let workspace = workspace.clone();
             let path = path.to_owned();
             tokio::task::spawn_blocking(move || {
-                workspace.snapshot_bounded::<{ MAX_IMAGE_BYTES as u64 }>(&path)
+                workspace.snapshot_bounded_scoped::<{ MAX_IMAGE_BYTES as u64 }>(&origin, &path)
             })
             .await
             .map_err(|_| "reference_unavailable")?
@@ -440,9 +441,12 @@ impl Drawing {
         let sticker_digest = sticker_desc
             .as_ref()
             .map(|_| crate::workspace::stickers::checksum(&bytes));
+        let save_origin = origin.clone();
+        let save_ws = workspace.clone();
+        let sticker_bytes = sticker_desc.as_ref().map(|_| bytes.clone());
         let save_result = tokio::task::spawn_blocking(move || {
-            match workspace
-                .stage_attachment(&primary_path, &bytes)?
+            match save_ws
+                .stage_attachment_scoped(&save_origin, &primary_path, &bytes)?
                 .publish_new()
             {
                 Ok(()) => Ok(primary_path),
@@ -450,8 +454,8 @@ impl Drawing {
                     if err.kind() == std::io::ErrorKind::AlreadyExists
                         && fallback_path != primary_path =>
                 {
-                    workspace
-                        .stage_attachment(&fallback_path, &bytes)?
+                    save_ws
+                        .stage_attachment_scoped(&save_origin, &fallback_path, &bytes)?
                         .publish_new()?;
                     Ok(fallback_path)
                 }
@@ -481,18 +485,37 @@ impl Drawing {
             "mime": mime.as_str(),
             "provider": provider
         });
-        if let (Some(description), Some(digest)) = (sticker_desc, sticker_digest) {
+        if let (Some(description), Some(digest), Some(raw_sticker)) =
+            (sticker_desc, sticker_digest, sticker_bytes)
+        {
             if !platforms.reply_media(origin).await.stickers {
                 output["sticker_saved"] = json!(false);
                 output["sticker_error"] = json!("stickers_unsupported");
-            } else if let Ok(Some(sticker_id)) = inbox
-                .save_sticker(None, &path, &digest, mime.as_str(), &description)
-                .await
-            {
-                output["sticker_id"] = json!(sticker_id);
             } else {
-                output["sticker_saved"] = json!(false);
-                output["sticker_error"] = json!("invalid_sticker_description");
+                let mat_ws = workspace.clone();
+                let mat_digest = digest.clone();
+                let mat_ext = extension.to_owned();
+                match tokio::task::spawn_blocking(move || {
+                    mat_ws.materialize_sticker(&raw_sticker, &mat_digest, &mat_ext)
+                })
+                .await
+                {
+                    Ok(Ok(sticker_path)) => {
+                        if let Ok(Some(sticker_id)) = inbox
+                            .save_sticker(None, &sticker_path, &digest, mime.as_str(), &description)
+                            .await
+                        {
+                            output["sticker_id"] = json!(sticker_id);
+                        } else {
+                            output["sticker_saved"] = json!(false);
+                            output["sticker_error"] = json!("invalid_sticker_description");
+                        }
+                    }
+                    _ => {
+                        output["sticker_saved"] = json!(false);
+                        output["sticker_error"] = json!("sticker_save_failed");
+                    }
+                }
             }
         }
         ActionStatus::SucceededWith(output)

@@ -85,7 +85,7 @@ const CHAT: &str = "按顺序读完未读消息，自己决定要说话、等待
 const RECENT: &str =
     "其他会话的近期印象可以自然影响语气。不要强行换话题、泄露私聊细节或把共同话题当成对方经历。";
 const EXTERNAL: &str = "不要将密钥或聊天隐私放进网址或搜索词，按 web_fetch 的访问范围自行选择相关公开页面；需要找网址时优先用 web_search，不编造已读内容。下载公开文件用 web_download，必须起简短可读的新文件名，文件落在 download/ 临时区。";
-const FILES: &str = "工作目录跨会话共享，使用相对路径。笔记存 notes/，长期收藏存 collections/（用 Markdown 写标题、来源和标签），download/ 是网页下载临时区会定时自动清理。新文件用 workspace_write（续写可用 append=true），修改已有笔记用 workspace_edit，把下载文件移到长期目录或改名用 workspace_move（重名可设 on_conflict=rename），清理写错或过时的文件用 workspace_archive 安全移入 archive/。不要把私聊隐私写进共享笔记。读文档用 workspace_document，改图用 workspace_image。检查实际结果，仅按明确请求覆盖或上传指定文件。";
+const FILES: &str = "工作区默认隔离在当前会话目录（笔记存 notes/，长期收藏存 collections/，download/ 临时下载会定时清理）；shared/ 是管理员维护的跨会话共享区（所有会话可读，仅管理员私聊可写/改/归档），stickers/ 是全局表情库。新文件用 workspace_write（续写可用 append=true），改笔记用 workspace_edit，移动改名或发布到 shared/ 用 workspace_move（重名可设 on_conflict=rename），清理文件用 workspace_archive 安全移入 archive/。读文档用 workspace_document，改图用 workspace_image。检查实际结果，仅按明确请求覆盖或上传指定文件。";
 const DIRECT: &str =
     "私聊时可以自然提起相关经历或想法。把对话偏好和画像当作参考，以对方此刻的表达为准。";
 pub(super) const SCHEDULE: &str = "daily_schedule 是跨会话一致的虚拟作息背景，自然沿用当前时段、分清刚才与接下来，不逐项报时；睡眠中收到消息可像刚醒一样回应。availability=occupied 表示正在处理后台任务，不猜具体内容，不因此拒绝交流。recent_activity 是最近确认的真实活动，回答刚才在做什么时优先参考它，不推测涉及谁或具体内容。实际聊天、搜索、画图、任务结果以真实记录为准，日程不证明执行过，不编造具体结果。约定用 memory_manage 的 schedule。";

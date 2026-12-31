@@ -421,13 +421,39 @@ impl ToolRuntime {
         {
             return false;
         }
+        let args_ref = action.arguments.as_ref();
+        let workspace_targets_sessions = target.client_id == Workspace::TARGET
+            && args_ref.is_some_and(|v| {
+                ["path", "from", "to", "destination"]
+                    .iter()
+                    .filter_map(|k| v.get(*k).and_then(serde_json::Value::as_str))
+                    .any(Workspace::is_sessions_path)
+            });
+        if workspace_targets_sessions {
+            return false;
+        }
+        let shared_write = target.client_id == Workspace::TARGET
+            && args_ref.is_some_and(|v| match tool {
+                "workspace.write"
+                | "workspace.edit"
+                | "workspace.archive"
+                | "workspace.mkdir"
+                | "workspace.save_attachment" => v["path"]
+                    .as_str()
+                    .is_some_and(|p| Workspace::is_shared_path(p) || Workspace::is_stickers_path(p)),
+                "workspace.move" => [v["from"].as_str(), v["to"].as_str()]
+                    .into_iter()
+                    .flatten()
+                    .any(|p| Workspace::is_shared_path(p) || Workspace::is_stickers_path(p)),
+                "workspace.image" => v["destination"]
+                    .as_str()
+                    .is_some_and(|p| Workspace::is_shared_path(p) || Workspace::is_stickers_path(p)),
+                _ => false,
+            });
         let overwrite = target.client_id == Workspace::TARGET
             && tool == "workspace.write"
-            && action
-                .arguments
-                .as_ref()
-                .is_some_and(|v| v["create_only"] == false);
-        let needs_private = overwrite || registry::is_direct_only(tool);
+            && args_ref.is_some_and(|v| v["create_only"] == false);
+        let needs_private = overwrite || shared_write || registry::is_direct_only(tool);
         let direct = !needs_private
             || matches!(
                 self.inbox.action_is_private(action.action_id).await,
@@ -453,6 +479,16 @@ impl ToolRuntime {
             return false;
         }
         if overwrite && !self.local_allowed(&origin.client_id, origin_role, "workspace.overwrite", direct)
+        {
+            return false;
+        }
+        if shared_write
+            && !self.local_allowed(
+                &origin.client_id,
+                origin_role,
+                "workspace.shared_write",
+                direct,
+            )
         {
             return false;
         }

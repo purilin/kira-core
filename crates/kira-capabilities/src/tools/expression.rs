@@ -60,7 +60,7 @@ impl ToolRuntime {
             let workspace = self.workspace.clone()?;
             let bytes = tokio::task::spawn_blocking(move || {
                 let file = workspace
-                    .snapshot_bounded::<{ stickers::LIMIT }>(&record.path)
+                    .snapshot_sticker::<{ stickers::LIMIT }>(&record.path)
                     .ok()?;
                 (stickers::checksum(&file.bytes) == record.digest).then_some(file.bytes)
             })

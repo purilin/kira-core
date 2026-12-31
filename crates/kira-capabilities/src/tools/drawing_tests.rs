@@ -212,7 +212,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
         runtime.for_turn(&origin, &[event("before")]).await.unwrap()
     ));
     update.send_modify(|c| c.image_generation.min_role = Role::Guest);
-    std::fs::write(dir.path().join("not-an-image.png"), b"no").unwrap();
+    runtime.workspace.as_ref().unwrap().write_scoped(&origin, "not-an-image.png", b"no").unwrap();
     let driver = TestDriver::default();
     let day = chat_core::clock::utc_today();
     let (responder, fetch) = mock_adapter(&runtime.platforms, &inbox, original).await;
@@ -259,7 +259,7 @@ async fn drawing_obeys_roles_and_quota_and_saves_provider_output() {
     let results = driver.0.into_inner().unwrap();
     assert!(results[0].starts_with("generated/"));
     assert_eq!(
-        image::open(dir.path().join(&results[0])).unwrap().width(),
+        image::open(dir.path().join(runtime.workspace.as_ref().unwrap().resolve_physical(&origin, &results[0]).unwrap())).unwrap().width(),
         3
     );
     tokio::time::timeout(Duration::from_secs(2), fetch)

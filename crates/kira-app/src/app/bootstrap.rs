@@ -44,7 +44,11 @@ pub async fn serve(mut paths: Paths) -> AppResult<()> {
     let workspace = config
         .workspace
         .enabled
-        .then(|| workspace::Workspace::open(&paths.workspace))
+        .then(|| {
+            let ws = workspace::Workspace::open(&paths.workspace)?;
+            ws.migrate_legacy_root_to_shared()?;
+            Ok::<_, std::io::Error>(ws)
+        })
         .transpose()?
         .map(Arc::new);
 

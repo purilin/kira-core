@@ -68,6 +68,88 @@ impl Workspace {
         }
         Ok(json!({"matches":hits,"scanned":scanned,"truncated":partial}))
     }
+
+    pub fn search_scoped(&self, origin: &Scope, path: &str, query: &str) -> io::Result<Value> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (zone, _, physical_parts) = resolve_logical_parts(origin, path)?;
+        let physical_root = physical_parts.join("/");
+        let strip_prefix = if zone == WorkspaceZone::Session {
+            Some(format!("{}/", session_prefix(origin)?.join("/")))
+        } else {
+            None
+        };
+        let mut dirs = vec![(physical_root, 0)];
+        let mut hits = Vec::new();
+        let mut scanned = 0;
+        let mut partial = false;
+        'scan: while let Some((parent, depth)) = dirs.pop() {
+            let dir = match self.directory(components(&parent)?, false) {
+                Ok(dir) => dir,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && depth == 0 => break,
+                Err(err) => return Err(err),
+            };
+            for entry in fs::Dir::read_from(&dir)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if matches!(name, "." | "..") || name.starts_with(".kira-tmp-") {
+                    continue;
+                }
+                if scanned >= 192 || hits.len() >= 8 {
+                    partial = true;
+                    break 'scan;
+                }
+                scanned += 1;
+                let file = if parent.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{parent}/{name}")
+                };
+                if !Self::valid_destination(&file) {
+                    continue;
+                }
+                let Ok(stat) = fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                    continue;
+                };
+                match FileType::from_raw_mode(stat.st_mode) {
+                    FileType::Directory if depth < 4 => dirs.push((file, depth + 1)),
+                    FileType::Directory => partial = true,
+                    FileType::RegularFile => {
+                        let Ok((_, fd)) = self.open_file(&file) else {
+                            continue;
+                        };
+                        let mut data = Vec::new();
+                        fd.take(32769).read_to_end(&mut data)?;
+                        if data.len() > 32768 {
+                            partial = true;
+                            data.truncate(32768)
+                        }
+                        let text = String::from_utf8_lossy(&data);
+                        let line = (!data.contains(&0))
+                            .then(|| {
+                                text.lines()
+                                    .enumerate()
+                                    .find(|(_, s)| s.to_lowercase().contains(&query))
+                            })
+                            .flatten();
+                        if line.is_some() || name.to_lowercase().contains(&query) {
+                            let logical_file = strip_prefix
+                                .as_deref()
+                                .and_then(|pfx| file.strip_prefix(pfx))
+                                .unwrap_or(&file);
+                            hits.push(json!({"path":logical_file,"line":line.map(|(i,_)|i+1),"snippet":line.map(|(_,s)|s.chars().take(120).collect::<String>())}));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(json!({"matches":hits,"scanned":scanned,"truncated":partial}))
+    }
 }
 
 #[cfg(test)]
@@ -78,7 +160,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = std::sync::Arc::new(Workspace::open(dir.path()).unwrap());
         let action = |tool: &str, effect: &str, args: Value| {
-            serde_json::from_value::<Action>(json!({"client_id":"host:workspace","account":"bot","conversation":"dm","action_id":1,"tool":tool,"effect":effect,"arguments":args})).unwrap()
+            serde_json::from_value::<Action>(json!({"client_id":"host:workspace","account":"bot","conversation":"dm","origin":{"client_id":"qq","account":"bot","conversation":"dm"},"action_id":1,"tool":tool,"effect":effect,"arguments":args})).unwrap()
         };
         let create = action(
             "workspace.write",

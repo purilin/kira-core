@@ -200,7 +200,7 @@ impl ToolRuntime {
                 http: http_client()?,
             };
             match service {
-                Service::Transcription => transcription::run(self, &remote, &t, &args).await,
+                Service::Transcription => transcription::run(self, &remote, &t, action.origin.as_ref(), &args).await,
                 Service::Mcp => mcp::run(&remote, &t, &spec.id, &args).await,
             }
         };

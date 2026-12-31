@@ -75,6 +75,13 @@ const HOST_TOOL_RULES: &[HostToolRule] = &[
         required_perms: &[],
     },
     HostToolRule {
+        id: "workspace.shared_write",
+        direct_only: true,
+        admin_only: true,
+        requires_workspace: true,
+        required_perms: &[],
+    },
+    HostToolRule {
         id: "workspace.document",
         direct_only: false,
         admin_only: false,
@@ -365,6 +372,47 @@ mod tests {
             Role::User,
             "workspace.save_sticker",
             false,
+        ));
+    }
+
+    #[test]
+    fn workspace_shared_write_stays_admin_direct_even_under_wildcard() {
+        let mut config = Config::default();
+        config.workspace.enabled = true;
+        config.permissions.internal.mode = chat_core::permissions::Mode::Roles;
+        config
+            .permissions
+            .internal
+            .trusted_role_ceiling
+            .insert("qq".into(), Role::Admin);
+        config
+            .permissions
+            .internal
+            .min_role
+            .insert("workspace.*".into(), Role::User);
+        // Regular user is blocked even with workspace.* = user
+        assert!(!evaluate_host_policy(
+            &config,
+            "qq",
+            Role::User,
+            "workspace.shared_write",
+            true,
+        ));
+        // Admin in group chat is also blocked (direct_only)
+        assert!(!evaluate_host_policy(
+            &config,
+            "qq",
+            Role::Admin,
+            "workspace.shared_write",
+            false,
+        ));
+        // Admin in direct chat is allowed
+        assert!(evaluate_host_policy(
+            &config,
+            "qq",
+            Role::Admin,
+            "workspace.shared_write",
+            true,
         ));
     }
 }

@@ -24,7 +24,7 @@ pub fn spec(browse: bool, max_mb: u64, ttl_hours: u64) -> ToolSpec {
         category: "web".into(),
         effect: EffectKind::Write,
         description: format!(
-            "将公网 HTTPS 链接中的文件流式下载到共享工作区 download/ 目录（单文件上限 {max_mb} MiB，{ttl_hours} 小时后自动清理）。"
+            "将公网 HTTPS 链接中的文件流式下载到当前会话工作区 download/ 目录（单文件上限 {max_mb} MiB，{ttl_hours} 小时后自动清理）。"
         ),
         usage: if browse {
             "必须提供一个简短可读的 name 作为重命名后的文件名（可不带后缀，服务端会按白名单校验并自动补齐安全扩展名）。下载文件落在 download/ 临时区，确认需长期保存时请调用 workspace_move 移到 collections/ 或 notes/ 等目录。"
@@ -345,6 +345,7 @@ async fn download_request(url: &Url) -> Result<reqwest::Response, &'static str> 
 
 async fn perform_download(
     workspace: Arc<Workspace>,
+    origin: chat_core::catalog::Scope,
     tools: &Tools,
     input_url: &str,
     requested_name: &str,
@@ -414,7 +415,10 @@ async fn perform_download(
 
     let ws_stage = workspace.clone();
     let stage_name = primary_name.clone();
-    let mut staging = tokio::task::spawn_blocking(move || ws_stage.begin_download(&stage_name))
+    let stage_origin = origin.clone();
+    let mut staging = tokio::task::spawn_blocking(move || {
+        ws_stage.begin_download_scoped(&stage_origin, &stage_name)
+    })
         .await
         .map_err(|_| "download_save_failed")?
         .map_err(|_| "download_save_failed")?;
@@ -491,6 +495,9 @@ pub async fn run(
     let Some(workspace) = workspace else {
         return ActionStatus::RejectedWith(json!({"code": "workspace_disabled"}));
     };
+    let Some(origin) = action.origin.clone() else {
+        return ActionStatus::RejectedWith(json!({"code": "missing_origin"}));
+    };
     let spec = spec(
         tools.web_browse,
         tools.web_download_max_mb,
@@ -507,7 +514,7 @@ pub async fn run(
     let name = args["name"].as_str().unwrap_or_default();
     match tokio::time::timeout(
         TOTAL_TIMEOUT,
-        perform_download(workspace, tools, url, name),
+        perform_download(workspace, origin, tools, url, name),
     )
     .await
     .unwrap_or(Err("timeout"))

@@ -26,9 +26,19 @@ fn unavailable<T>(_: T) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "file_unavailable")
 }
 fn editable(path: &str) -> bool {
-    Workspace::valid_destination(path)
-        && (path.starts_with("notes/") || path.starts_with("collections/"))
-        && path.ends_with(".md")
+    if !Workspace::valid_destination(path) || !path.ends_with(".md") {
+        return false;
+    }
+    if path.starts_with("notes/")
+        || path.starts_with("collections/")
+        || (path.starts_with("shared/") && !path.starts_with("shared/archive/"))
+    {
+        return true;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.len() >= 6
+        && parts[0] == "sessions"
+        && matches!(parts[4], "notes" | "collections")
 }
 pub(super) async fn browse(
     State(s): State<AdminState>,
@@ -76,7 +86,7 @@ pub(super) async fn browse(
             return match found {
                 Err(e)
                     if e.kind() == std::io::ErrorKind::NotFound
-                        && matches!(q.path.as_str(), "notes" | "collections" | "archive") =>
+                        && matches!(q.path.as_str(), "shared" | "stickers" | "sessions" | "notes" | "collections" | "archive") =>
                 {
                     Ok(json!({"entries":[]}))
                 }

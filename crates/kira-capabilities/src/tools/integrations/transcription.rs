@@ -8,12 +8,15 @@ pub(super) async fn run(
     rt: &ToolRuntime,
     remote: &Remote<'_>,
     t: &Tools,
+    origin: Option<&chat_core::catalog::Scope>,
     args: &Value,
 ) -> Result<Value> {
     let ws = rt.workspace.clone().ok_or("workspace_disabled")?;
+    let origin = origin.cloned().ok_or("missing_origin")?;
     let path = args["path"].as_str().ok_or("missing_path")?.to_owned();
-    let file =
-        tokio::task::spawn_blocking(move || ws.snapshot_bounded::<{ 8 * 1024 * 1024 }>(&path))
+    let file = tokio::task::spawn_blocking(move || {
+        ws.snapshot_bounded_scoped::<{ 8 * 1024 * 1024 }>(&origin, &path)
+    })
             .await
             .ok()
             .and_then(|r| r.ok())
