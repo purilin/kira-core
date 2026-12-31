@@ -21,7 +21,7 @@ const groups = [
     ["后台任务", ["tools.background_tasks","tools.background_min_role"]],
     ["音频转写", ["tools.transcription_enabled","tools.transcription_url","tools.transcription_model","tools.transcription_daily_limit"]],
     ["MCP 服务", ["tools.mcp_url","tools.mcp_tools"]],
-    ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_browse", "tools.web_fetch_min_role"]],
+    ["网页访问", ["tools.web_search_enabled", "tools.web_fetch_enabled", "tools.web_browse", "tools.web_fetch_min_role", "tools.web_download_max_mb", "tools.web_download_ttl_hours", "tools.web_download_allowed_extensions"]],
     ["共享工作区", ["workspace.enabled", "tools.workspace_min_role", "tools.workspace_overwrite"]],
   ] },
   { id:"access", title:"身份与权限", icon:"user", sections:[
@@ -92,6 +92,9 @@ const settingAliases = {
   "image_generation.enabled":"文生图 图生图 参考图 改图 重绘 image edit img2img",
   "image_generation.min_role":"绘图权限 画图权限 图片权限",
   "tools.web_browse":"主动上网 浏览器 网页搜索 访问网页",
+  "tools.web_download_max_mb":"下载大小 单文件上限 MB GB web_download",
+  "tools.web_download_ttl_hours":"下载清理 过期时间 TTL 自动删除 download",
+  "tools.web_download_allowed_extensions":"下载白名单 后缀 扩展名 文件类型 extension",
 };
 const settingsLinks = [
   {id:"library",title:"共享工作区",symbol:"folder",keywords:"笔记 收藏 目录 工作区 Markdown 归档 预览 文档 文件"},

@@ -273,7 +273,12 @@ impl Inbox {
                    AND (p.step_no, p.ordinal) < (a.step_no, a.ordinal)
                    AND json_extract(p.payload, '$.client_id') = 'host:workspace'
                    AND json_extract(p.payload, '$.tool') IN ('workspace.write','workspace.save_attachment','workspace.move')
-                   AND json_extract(p.payload, '$.arguments.path') = json_extract(a.payload, '$.arguments.path')
+                   AND COALESCE(
+                       CASE WHEN json_extract(p.payload, '$.tool') = 'workspace.move'
+                            THEN json_extract(p.payload, '$.arguments.to')
+                            ELSE json_extract(p.payload, '$.arguments.path') END,
+                       ''
+                   ) = json_extract(a.payload, '$.arguments.path')
                    ORDER BY p.step_no DESC, p.ordinal DESC LIMIT 1)
                    NOT IN ('succeeded', 'pending', 'in_flight')",
         )

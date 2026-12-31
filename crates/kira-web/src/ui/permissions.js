@@ -3,8 +3,9 @@
 const toolRoles = "permissions.internal.min_role";
 const ceilings = "permissions.internal.trusted_role_ceiling";
 const roleLabels = {guest:"访客", user:"用户", admin:"管理员"};
+const adminOnlyTools = new Set(["mcp_list","mcp_call","runtime_status","workspace.overwrite"]);
 const localTools = new Map([
-  ["web_search","网页搜索"], ["history_search","聊天记录"], ["image_open","查看图片"],
+  ["web_search","网页搜索"], ["web_download","下载网页文件"], ["history_search","聊天记录"], ["image_open","查看图片"],
   ["attention_watch","等待新消息"], ["attention_focus","临时关注"], ["memory_manage","管理记忆"],
   ["contact_preference","联系偏好"], ["contact_relationship","主动联系"], ["contact_remember","记录联系线索"],
   ["schedule_read","查看日程"], ["schedule_plan","调整日程 · 仅私聊"], ["activity_change","切换活动 · 仅私聊"],
@@ -13,11 +14,23 @@ const localTools = new Map([
   ["runtime_status","运行状态 · 仅管理员"],
   ["workspace.document","读取文档"], ["workspace.image","图片另存"],
   ["workspace.list","列出文件"], ["workspace.read","读取文件"], ["workspace.search","搜索文件"],
-  ["workspace.write","写入文件"], ["workspace.mkdir","创建目录"], ["workspace.overwrite","覆盖文件 · 仅管理员"],
+  ["workspace.write","写入文件"], ["workspace.mkdir","创建目录"], ["workspace.move","移动或重命名文件"], ["workspace.overwrite","覆盖文件 · 仅管理员"],
   ["workspace.save_attachment","保存附件"], ["workspace.save_sticker","收藏工作区表情"], ["workspace.upload","上传文件"]
 ]);
+function inheritedToolRole(policy, id) {
+  if (!policy || !id) return null;
+  const match = id.match(/^([^._]+)[._]/);
+  if (match && Object.hasOwn(policy, match[1] + ".*")) return policy[match[1] + ".*"];
+  if (Object.hasOwn(policy, "*")) return policy["*"];
+  return null;
+}
+function effectiveToolRole(policy, id) {
+  if (!policy || !id) return null;
+  if (Object.hasOwn(policy, id)) return policy[id];
+  return inheritedToolRole(policy, id);
+}
 function permissionKeywords(path) {
-  if (path === toolRoles) return [...localTools].flat();
+  if (path === toolRoles) return [...localTools].flat().concat(["通配符","批量","预设","日常推荐"]);
   if (path === ceilings) return ["适配器","平台角色","身份上限"];
   if (path === "image_generation.min_role") return ["image_generate","白名单"];
   return [];
@@ -28,16 +41,20 @@ $("permission-view").addEventListener("click", () => {
   renderSettings();
 });
 
-function setPermission(path, key, value) {
-  const next = {...draftValue(path)};
-  if (value) next[key] = value;
-  else delete next[key];
+function setPermissions(path, next) {
   updateDraft(path, next);
   const expanded = [...document.querySelectorAll(".tool-family[open]")].map(node=>node.dataset.family);
   renderSettings();
   for (const group of document.querySelectorAll(".tool-family")) {
     if (expanded.includes(group.dataset.family)) group.open=true;
   }
+}
+
+function setPermission(path, key, value) {
+  const next = {...draftValue(path)};
+  if (value) next[key] = value;
+  else delete next[key];
+  setPermissions(path, next);
 }
 
 function permissionHints(info, path, readOnly) {
@@ -71,7 +88,7 @@ function permissionHints(info, path, readOnly) {
     }
   }
   if (path==="image_generation.min_role") {
-    const imageRole=policy.image_open;
+    const imageRole=effectiveToolRole(policy,"image_open");
     const higher=imageRole && Object.keys(roleLabels).indexOf(imageRole)>Object.keys(roleLabels).indexOf(draftValue(path));
     if (!imageRole || higher) {
       const warning=el("p","permission-warn",higher ? "聊天参考图需要「查看图片」权限，当前最低角色为"+roleLabels[imageRole]+"。" : "聊天图片暂不能用作参考图，需放行「查看图片」。");
@@ -86,22 +103,24 @@ function permissionHints(info, path, readOnly) {
     "tools.background_tasks":["intent_read","intent_manage"],
     "image_generation.min_role":["workspace.read","workspace.upload"]
   };
-  const missing=required[path]?.filter(id=>!policy[id]);
+  const missing=required[path]?.filter(id=>!effectiveToolRole(policy,id));
   if (missing?.length) {
     const warning=el("p","permission-warn", (path==="image_generation.min_role" ? "图片发回聊天还缺权限" : "工具白名单还未放行")+" · "+missing.map(id=>localTools.get(id).split(" · ")[0]).join("、"));
     warning.append(button("去授权 →","guide-link",()=>showPermission(missing[0])));
     info.append(warning);
   }
   if (path === "tools.web_fetch_min_role") {
+    const inherited = !Object.hasOwn(policy,"web_fetch") && inheritedToolRole(policy,"web_fetch");
     const row = el("label","permission-grant");
     const enabled = el("input");
     enabled.type = "checkbox";
-    enabled.checked = Boolean(policy.web_fetch);
-    enabled.disabled = readOnly;
+    enabled.checked = Boolean(effectiveToolRole(policy,"web_fetch"));
+    enabled.disabled = readOnly || Boolean(inherited);
     enabled.onchange = () => setPermission(toolRoles,"web_fetch",enabled.checked ? draftValue(path) : null);
     row.append(enabled,document.createTextNode("允许使用网页阅读工具"));
     info.append(row);
-    if (!enabled.checked) hint("未授权，开启阅读开关后仍不可用。");
+    if (inherited) hint("当前由通配符规则（web.* 或 *）授权，如需关闭请调整对应通配符。");
+    else if (!enabled.checked) hint("未授权，开启阅读开关后仍不可用。");
   }
   if (["image_generation.min_role","tts.min_role","tools.web_fetch_min_role"].includes(path)) {
     info.append(el("p","","平台信任上限未设置时，所有人按访客处理。"));
@@ -113,7 +132,7 @@ function toolFamily(id) {
   if (/^(schedule_|activity_|intent_)/.test(id)) return "日程与后台任务";
   if (/^(contact_|attention_|history_|memory_)/.test(id)) return "对话、记忆与联系";
   if (localTools.has(id)) return "联网、媒体与服务";
-  return "自定义工具";
+  return "自定义工具与通配符";
 }
 
 function permissionMap(path, title, detail, readOnly) {
@@ -134,10 +153,43 @@ function permissionMap(path, title, detail, readOnly) {
   panel.append(head,el("p","",detail));
   if (platforms) panel.append(el("p","", "未设置上限的适配器最多按访客处理。账号级 ID 可跨群识别同一个人，权限由适配器单独上报和复核。"));
   if (!platforms && !strict) return panel;
+  if (!platforms) {
+    panel.append(el("p","", "支持通配符分组规则（如 workspace.*、web.* 或 *），精确工具名优先于分组通配符和全局通配符。"));
+    if (!readOnly) {
+      const presets = el("div","permission-presets");
+      const baseMap = () => {
+        const next = {};
+        if (Object.hasOwn(values,"web_fetch")) next.web_fetch = values.web_fetch;
+        return next;
+      };
+      presets.append(
+        button("日常推荐","secondary small",() => {
+          const next = baseMap();
+          for (const id of localTools.keys()) next[id] = adminOnlyTools.has(id) ? "admin" : "user";
+          setPermissions(path, next);
+        }),
+        button("全部仅管理员","secondary small",() => {
+          const next = baseMap();
+          for (const id of localTools.keys()) next[id] = "admin";
+          setPermissions(path, next);
+        }),
+        button("全部清空","reset",() => {
+          setPermissions(path, baseMap());
+        }),
+        el("span","preset-hint","一键套用（会替换当前工具白名单与通配符），不影响独立管理的绘图与网页阅读开关")
+      );
+      panel.append(presets);
+    }
+  }
   const grids = new Map();
+  const familyKeys = new Map();
   for (const [id, name] of entries) {
     const family=platforms ? "平台" : toolFamily(id);
-    if (!grids.has(family)) grids.set(family,el("div","permission-grid"));
+    if (!grids.has(family)) {
+      grids.set(family,el("div","permission-grid"));
+      familyKeys.set(family,[]);
+    }
+    familyKeys.get(family).push(id);
     const grid=grids.get(family);
     const row = el("label","permission-item");
     const text = el("span");
@@ -151,7 +203,9 @@ function permissionMap(path, title, detail, readOnly) {
     const control = el("select","field-input");
     control.setAttribute("aria-label",name + " · " + title);
     control.dataset.key = id;
-    control.add(new Option(platforms ? "默认 · 访客" : "未授权",""));
+    const inherited = !platforms && !id.includes("*") ? inheritedToolRole(values, id) : null;
+    const fallbackLabel = platforms ? "默认 · 访客" : inherited ? "继承 · " + roleLabels[inherited] : "未授权";
+    control.add(new Option(fallbackLabel,""));
     for (const [role, label] of roles) control.add(new Option(platforms ? roleLabels[role] : label,role));
     control.disabled = readOnly || !strict;
     control.value = Object.hasOwn(values,id) ? values[id] : "";
@@ -174,22 +228,45 @@ function permissionMap(path, title, detail, readOnly) {
     let count=0;
     for (const row of grid.children) {
       const id=row.querySelector("select").dataset.key;
-      if (values[id]) count++;
+      const effective = id.includes("*") ? values[id] : effectiveToolRole(values, id);
+      if (effective) count++;
       const changed=values[id]!==state.config.configured?.[path]?.[id];
-      if ((query && query!=="权限" && settingMatches(query,id+" "+localTools.get(id))) || (state.review && changed)) {
+      if ((query && query!=="权限" && settingMatches(query,id+" "+(localTools.get(id) || ""))) || (state.review && changed)) {
         box.open=true;
         row.classList.add("matching-tool");
       }
     }
-    const title=el("summary","",family);
-    title.append(el("span","",count+" / "+grid.childElementCount+" 已授权"));
-    box.append(title,grid);
+    const summary=el("summary","",family);
+    summary.append(el("span","family-meta",count+" / "+grid.childElementCount+" 已授权"));
+    if (!readOnly && family !== "自定义工具与通配符") {
+      const batch = el("select","field-input family-batch");
+      batch.setAttribute("aria-label","批量设置 · " + family);
+      batch.add(new Option("批量设置…",""));
+      for (const [role, label] of roles) batch.add(new Option("全组 · " + label, role));
+      batch.add(new Option("全组取消授权","clear"));
+      batch.addEventListener("click", event => event.stopPropagation());
+      batch.addEventListener("change", event => {
+        event.stopPropagation();
+        const choice = batch.value;
+        if (!choice) return;
+        const next = {...values};
+        for (const id of familyKeys.get(family) || []) {
+          if (reserved.has(id)) continue;
+          if (choice === "clear") delete next[id];
+          else next[id] = adminOnlyTools.has(id) ? "admin" : choice;
+        }
+        setPermissions(path, next);
+        [...document.querySelectorAll(".tool-family")].find(node => node.dataset.family === family)?.querySelector("select.family-batch")?.focus();
+      });
+      summary.append(batch);
+    }
+    box.append(summary,grid);
     panel.append(box);
   }
   if (strict && !readOnly) {
     const add = el("form","permission-add");
     const id = el("input","field-input");
-    id.placeholder = platforms ? "离线适配器 client_id" : "自定义工具 ID";
+    id.placeholder = platforms ? "离线适配器 client_id" : "自定义工具 ID 或通配符（如 workspace.*、*）";
     id.setAttribute("aria-label",id.placeholder);
     id.maxLength = 256;
     id.required = true;
@@ -204,6 +281,10 @@ function permissionMap(path, title, detail, readOnly) {
       const key = id.value.trim();
       if (!key || entries.has(key) || (!platforms && reserved.has(key))) {
         id.setCustomValidity("请填写新 ID。已有条目及绘图、网页阅读请直接修改对应设置。");
+        return id.reportValidity();
+      }
+      if (!platforms && key.includes("*") && key !== "*" && !/^[^._*]+\.\*$/.test(key)) {
+        id.setCustomValidity("通配符仅支持 * 或单段前缀（如 workspace.*、web.*）。");
         return id.reportValidity();
       }
       setPermission(path,key,select.value);

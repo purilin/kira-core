@@ -168,9 +168,7 @@ const FIELDS: &[Field] = &[
                     c.tools.web_fetch_min_role.max(
                         c.permissions
                             .internal
-                            .min_role
-                            .get("web_fetch")
-                            .copied()
+                            .required_role("web_fetch")
                             .unwrap_or_default(),
                     )
                 } else {
@@ -178,6 +176,21 @@ const FIELDS: &[Field] = &[
                 }
             )
         },
+    },
+    Field {
+        path: "tools.web_download_max_mb",
+        kind: ValueType::Integer,
+        get: |c| json!(c.tools.web_download_max_mb),
+    },
+    Field {
+        path: "tools.web_download_ttl_hours",
+        kind: ValueType::Integer,
+        get: |c| json!(c.tools.web_download_ttl_hours),
+    },
+    Field {
+        path: "tools.web_download_allowed_extensions",
+        kind: ValueType::StringList,
+        get: |c| json!(c.tools.web_download_allowed_extensions),
     },
     Field {
         path: "tools.workspace_min_role",
@@ -639,6 +652,15 @@ fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(),
                     if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
                         return Err(invalid_field());
                     }
+                    if key == ROLE_MAP
+                        && id.contains('*')
+                        && id != "*"
+                        && !id
+                            .strip_suffix(".*")
+                            .is_some_and(|p| !p.is_empty() && !p.contains(['.', '_', '*']))
+                    {
+                        return Err(invalid_field());
+                    }
                     roles.insert(id, toml_edit::value(role_str));
                 }
                 if key == ROLE_MAP {
@@ -680,11 +702,17 @@ fn apply(document: &mut DocumentMut, changes: &Map<String, Value>) -> Result<(),
             .get_mut("permissions")
             .and_then(|v| v.get_mut("internal"))
         && internal.get("mode").and_then(Item::as_str) == Some("roles")
-        && let Some(entry) = internal
+        && let Some(rules) = internal
             .get_mut("min_role")
-            .and_then(|v| v.get_mut("web_fetch"))
+            .and_then(Item::as_table_like_mut)
+        && (rules.contains_key("web_fetch")
+            || rules.contains_key("web.*")
+            || rules.contains_key("*"))
     {
-        *entry = toml_edit::value(role.as_str().unwrap_or("user"));
+        rules.insert(
+            "web_fetch",
+            toml_edit::value(role.as_str().unwrap_or("user")),
+        );
     }
     // Only an explicit change of the drawing threshold may remove the old
     // floor. Editing unrelated tools must not silently grant drawing access.

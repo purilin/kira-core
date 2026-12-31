@@ -130,8 +130,11 @@
 .settings-state:not([open]) {margin:0}
 #settings-content .permission-warn .guide-link {margin-left:10px}
 .tool-family {margin-top:10px;border:1px solid var(--border);border-radius:10px;padding:0 12px}
-.tool-family summary {padding:12px 0;color:var(--ink);cursor:pointer;font-weight:600;font-size:13px}
-.tool-family summary span {float:right;color:var(--muted);font-size:12px;font-weight:400}
+.tool-family summary {display:flex;align-items:center;gap:8px;padding:10px 0;color:var(--ink);cursor:pointer;font-weight:600;font-size:13px}
+.tool-family summary .family-meta {margin-left:auto;color:var(--muted);font-size:12px;font-weight:400}
+.tool-family summary select.family-batch {width:auto;min-width:112px;padding:3px 8px;font-size:12px;font-weight:400}
+.permission-presets {display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 4px}
+.permission-presets .preset-hint {color:var(--muted);font-size:12px}
 .tool-family .permission-grid {margin:0 0 10px}
 .matching-tool {background:var(--accent-tint)}
 @media(max-width:620px) {

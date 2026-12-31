@@ -57,6 +57,9 @@ const descriptions = {
   "tools.web_search_enabled": ["搜索公开网页", "通过 Brave Search 查资料。开启后仍需密钥，每天最多请求 20 次。"],
   "tools.web_fetch_enabled": ["阅读链接", "直接提取公网 HTTPS 网页正文，无需搜索密钥。支持省略 https://，不携带登录凭据。"],
   "tools.web_fetch_min_role": ["网页阅读权限", "未声明角色的适配器按访客处理。"],
+  "tools.web_download_max_mb": ["单文件下载上限", "单次通过 web_download 下载文件的最大体积（MiB），默认 1024 MiB（1 GiB）。", 1, 10240],
+  "tools.web_download_ttl_hours": ["下载目录清理周期", "download/ 目录下临时文件的保留小时数，默认 72 小时。移动到长期目录的文件不会被清理。", 1, 8760],
+  "tools.web_download_allowed_extensions": ["允许下载的后缀白名单", "每行一个小写扩展名（不含点，如 pdf、png、zip），最多 128 项。不在白名单内的文件会被拒绝下载。"],
   "workspace.enabled": ["启用工作区", "对所有会话共用。关闭后也无法保存附件、上传文件或生成图片。修改后需重启。"],
   "tools.workspace_min_role": ["文件操作的最低角色", "影响列目录、搜索、读写、保存附件和上传。工作区中的文件可被其他获准会话读取。"],
   "tools.workspace_overwrite": ["允许覆盖文件", "仅限已验证的管理员私聊，且必须在写文件时明确请求。关闭后只可新建。"],
@@ -648,7 +651,7 @@ function renderField(path) {
   const googleName = path === "model.name" && usesGoogleAcp();
   const thinkingLevel = path === "model.acp_thinking_level";
   const choices = thinkingLevel ? [[null, "沿用模型默认值"]] : options[path];
-  const keywords = path === "attention.wake_keywords" || path === "tools.mcp_tools";
+  const keywords = path === "attention.wake_keywords" || path === "tools.mcp_tools" || path === "tools.web_download_allowed_extensions";
   const readOnly = !state.config.can_write || !state.config.configured || state.saving;
   if (schema.type === "object") return permissionMap(path, title, detail, readOnly);
   const field = el("div", "field" + (schema.multiline || keywords ? " wide" : ""));
@@ -657,7 +660,7 @@ function renderField(path) {
   const label = el("label", "", title);
   label.htmlFor = path;
   const unit = path.endsWith("_ms") ? "毫秒" : path.endsWith("_secs") ? "秒"
-    : path.endsWith("_minutes") ? "分钟" : path.endsWith("_hour") ? "点"
+    : path.endsWith("_minutes") ? "分钟" : path.endsWith("_hours") ? "小时" : path.endsWith("_hour") ? "点" : path.endsWith("_mb") ? "MiB"
     : path.endsWith("_per_day") || path.endsWith("_daily_limit") || path.endsWith(".daily_limit") ? "次 / 天"
     : path==="turn.history_bytes" ? "字节" : path==="turn.history_items" ? "条" : "";
   const range = min!==undefined && max!==undefined ? min+" – "+max : min!==undefined ? "≥ "+min : "";
@@ -765,7 +768,7 @@ function renderField(path) {
     field.classList.toggle("dirty", state.draft.has(path));
     error.hidden = !state.invalid.has(path);
     error.textContent = state.invalid.has(path)
-      ? (path === "tools.mcp_tools" ? "最多 32 项，名称为 1–128 位英文字母、数字、点、下划线或短横线。" : keywords ? "最多 64 个关键词，每个最多 128 字节。" : schema.multiline ? "请输入人格内容，或选择恢复默认。" : googleName ? "模型 ID 只能包含英文、数字及 _ . : / -，最多 128 字符。" : "请输入"+(schema.type==="integer" ? "整数" : "数值")+"（"+range+"）。") : "";
+      ? (path === "tools.mcp_tools" ? "最多 32 项，名称为 1–128 位英文字母、数字、点、下划线或短横线。" : path === "tools.web_download_allowed_extensions" ? "最多 128 项，每项为 1–16 位小写英文字母或数字（不含点）。" : keywords ? "最多 64 个关键词，每个最多 128 字节。" : schema.multiline ? "请输入人格内容，或选择恢复默认。" : googleName ? "模型 ID 只能包含英文、数字及 _ . : / -，最多 128 字符。" : "请输入"+(schema.type==="integer" ? "整数" : "数值")+"（"+range+"）。") : "";
     const declared = (state.config.configured_paths || []).includes(path);
     origin.textContent = !state.config.configured ? "显示运行值 · 磁盘配置无效"
       : state.draft.has(path) ? (state.draft.get(path) === null ? "恢复默认 · 待保存" : "修改待保存")
@@ -783,8 +786,15 @@ function renderField(path) {
       invalid = input.validity.badInput || !input.validity.valid;
       if (!Number.isFinite(value) && value !== null) invalid = true;
     } else if (keywords) {
-      value = [...new Set(input.value.split(/\r?\n/).map(word => word.trim()).filter(Boolean))];
-      invalid = path==="tools.mcp_tools" ? value.length>32 || value.some(n=>!/^[a-zA-Z0-9_.-]{1,128}$/.test(n)) : value.length > 64 || value.some(word => new TextEncoder().encode(word).length > 128);
+      const normalize = path === "tools.web_download_allowed_extensions"
+        ? word => word.trim().toLowerCase().replace(/^\./, "")
+        : word => word.trim();
+      value = [...new Set(input.value.split(/\r?\n/).map(normalize).filter(Boolean))];
+      invalid = path === "tools.mcp_tools"
+        ? value.length > 32 || value.some(n => !/^[a-zA-Z0-9_.-]{1,128}$/.test(n))
+        : path === "tools.web_download_allowed_extensions"
+          ? value.length > 128 || value.some(n => !/^[a-z0-9]{1,16}$/.test(n))
+          : value.length > 64 || value.some(word => new TextEncoder().encode(word).length > 128);
     } else {
       const optional = ["persona.prompts_file","tts.model","tts.voice","tts.base_url","timezone", "image_generation.agy_model", "image_generation.model", "image_generation.base_url"].includes(path);
       value = optional ? input.value.trim() || null : input.value;

@@ -522,7 +522,8 @@ impl Workspace {
             .unwrap_or_default()
             .as_secs();
         let cutoff = now_secs.saturating_sub(ttl.as_secs());
-        prune_dir_older_than(&dir, cutoff, 0)
+        let tmp_cutoff = now_secs.saturating_sub(ttl.as_secs().max(3600));
+        prune_dir_older_than(&dir, cutoff, tmp_cutoff, 0)
     }
 
     pub fn move_file(&self, from: &str, to: &str) -> io::Result<()> {
@@ -600,7 +601,12 @@ impl Workspace {
     }
 }
 
-fn prune_dir_older_than(dir: &OwnedFd, cutoff_secs: u64, depth: usize) -> io::Result<usize> {
+fn prune_dir_older_than(
+    dir: &OwnedFd,
+    cutoff_secs: u64,
+    tmp_cutoff_secs: u64,
+    depth: usize,
+) -> io::Result<usize> {
     if depth > 8 {
         return Ok(0);
     }
@@ -611,7 +617,7 @@ fn prune_dir_older_than(dir: &OwnedFd, cutoff_secs: u64, depth: usize) -> io::Re
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
-        if matches!(name, "." | "..") || name.starts_with(".kira-tmp-") {
+        if matches!(name, "." | "..") {
             continue;
         }
         let Ok(stat) = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
@@ -619,7 +625,12 @@ fn prune_dir_older_than(dir: &OwnedFd, cutoff_secs: u64, depth: usize) -> io::Re
         };
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile => {
-                if (stat.st_mtime.max(0) as u64) <= cutoff_secs
+                let effective_cutoff = if name.starts_with(".kira-tmp-") {
+                    tmp_cutoff_secs
+                } else {
+                    cutoff_secs
+                };
+                if (stat.st_mtime.max(0) as u64) <= effective_cutoff
                     && fs::unlinkat(dir, name, AtFlags::empty()).is_ok()
                 {
                     removed += 1;
@@ -627,7 +638,7 @@ fn prune_dir_older_than(dir: &OwnedFd, cutoff_secs: u64, depth: usize) -> io::Re
             }
             FileType::Directory => {
                 if let Ok(sub) = fs::openat(dir, name, DIRECTORY, Mode::empty()) {
-                    removed += prune_dir_older_than(&sub, cutoff_secs, depth + 1)?;
+                    removed += prune_dir_older_than(&sub, cutoff_secs, tmp_cutoff_secs, depth + 1)?;
                     let _ = fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
                 }
             }

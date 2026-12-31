@@ -47,7 +47,12 @@ pub fn spec(browse: bool, max_mb: u64, ttl_hours: u64) -> ToolSpec {
 }
 
 fn extract_extension(name: &str) -> Option<String> {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .trim_end_matches('.');
     let (_, ext) = base.rsplit_once('.')?;
     let ext = ext.trim().to_ascii_lowercase();
     if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -76,8 +81,9 @@ fn sanitize_stem(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_sep = false;
     let mut count = 0usize;
+    const MAX_STEM_BYTES: usize = 180;
     for ch in stem.chars() {
-        if count >= max_chars {
+        if count >= max_chars || out.len() + ch.len_utf8() > MAX_STEM_BYTES {
             break;
         }
         if ch.is_control()
@@ -129,13 +135,33 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
 
 fn content_disposition_filename(header: Option<&str>) -> Option<String> {
     let header = header?;
-    for part in header.split(';').skip(1) {
-        let part = part.trim();
-        if let Some(rest) = part
-            .strip_prefix("filename*=")
-            .or_else(|| part.strip_prefix("FILENAME*="))
-        {
-            let value = rest.trim().trim_matches('"');
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(header[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(header[start..].trim());
+
+    for part in parts.iter().skip(1) {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("filename*") {
+            let value = v.trim().trim_matches('"');
             let encoded = value.split("''").nth(1).unwrap_or(value);
             if let Some(decoded) = percent_decode_utf8(encoded)
                 && !decoded.trim().is_empty()
@@ -144,13 +170,12 @@ fn content_disposition_filename(header: Option<&str>) -> Option<String> {
             }
         }
     }
-    for part in header.split(';').skip(1) {
-        let part = part.trim();
-        if let Some(rest) = part
-            .strip_prefix("filename=")
-            .or_else(|| part.strip_prefix("FILENAME="))
-        {
-            let value = rest.trim().trim_matches('"').trim();
+    for part in parts.iter().skip(1) {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("filename") {
+            let value = v.trim().trim_matches('"').trim();
             if !value.is_empty() {
                 return Some(value.to_owned());
             }
@@ -159,10 +184,11 @@ fn content_disposition_filename(header: Option<&str>) -> Option<String> {
     None
 }
 
-fn url_basename(url: &Url) -> Option<&str> {
+fn url_basename(url: &Url) -> Option<String> {
     url.path_segments()
         .and_then(|mut s| s.next_back())
         .filter(|s| !s.is_empty())
+        .map(|seg| percent_decode_utf8(seg).unwrap_or_else(|| seg.to_owned()))
 }
 
 fn mime_to_extension(mime: &str) -> Option<&'static str> {
@@ -230,7 +256,7 @@ fn resolve_extension(
 ) -> Result<String, &'static str> {
     let is_allowed = |ext: &str| allowed.iter().any(|a| a.eq_ignore_ascii_case(ext));
     let cd_ext = cd_filename.and_then(extract_extension);
-    let url_ext = url_basename(url).and_then(extract_extension);
+    let url_ext = url_basename(url).as_deref().and_then(extract_extension);
     let name_ext = extract_extension(requested_name);
 
     // Reject if the remote source explicitly declares a disallowed extension
@@ -265,10 +291,9 @@ fn resolve_extension(
 async fn download_request(url: &Url) -> Result<reqwest::Response, &'static str> {
     let host = url.domain().ok_or("domain_required")?;
     let client = pinned_client(host, None).await?;
-    client
-        .get(url.clone())
-        .send()
+    tokio::time::timeout(CHUNK_IDLE_TIMEOUT, client.get(url.clone()).send())
         .await
+        .map_err(|_| "timeout")?
         .map_err(|_| "request_failed")
 }
 
